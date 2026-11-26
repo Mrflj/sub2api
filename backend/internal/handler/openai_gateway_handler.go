@@ -1383,11 +1383,17 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 						h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, nil), false, nil, err)
 					}
 					agentToolResult := service.OpenAIAgentToolResultContinuation(c.Request.Context())
-					if service.OpenAIAgentRecoveryPreservesHistory(c.Request.Context()) {
+					agentPinnedRetry := failoverErr.IsOpenAIAgentPinnedRetry()
+					if service.OpenAIAgentRecoveryPreservesHistory(c.Request.Context()) && !agentPinnedRetry {
+						reqLog.Warn("openai.failover_stopped",
+							zap.String("reason", "agent_preserved_history"),
+							zap.Int64("account_id", account.ID),
+							zap.Int("upstream_status", failoverErr.StatusCode),
+						)
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
 					}
-					if !failoverErr.RetryAfterOutput && failoverErr.TransportFailure == nil && failoverErr.Reason != service.OpenAIEncryptedContentRetryReason && !forbiddenBudget.canRetry(failoverErr, switchCount) {
+					if !agentPinnedRetry && !failoverErr.RetryAfterOutput && failoverErr.TransportFailure == nil && failoverErr.Reason != service.OpenAIEncryptedContentRetryReason && !forbiddenBudget.canRetry(failoverErr, switchCount) {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
 					}
@@ -1405,6 +1411,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 							sameAccountRetryCount[account.ID]++
 							retryDelay := sameAccountRetryDelayFor(failoverErr, sameAccountRetryCount[account.ID])
 							reqLog.Warn("openai.pool_mode_same_account_retry",
+								zap.String("retry_reason", string(failoverErr.Reason)),
 								zap.Bool("retry_after_output", failoverErr.RetryAfterOutput),
 								zap.Int64("account_id", account.ID),
 								zap.Int("upstream_status", failoverErr.StatusCode),
@@ -1767,10 +1774,9 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
 	requestPlatform := openAICompatibleRequestPlatform(c.Request.Context(), apiKey)
-	dedicatedWebSearch := requestPlatform == service.PlatformOpenAI && apiKey.Group != nil &&
-		apiKey.Group.WebSearchAccountID > 0 && service.IsOpenAIMessagesWebSearchRequest(body)
+	messagesWebSearch := requestPlatform == service.PlatformOpenAI && apiKey.Group != nil && service.IsOpenAIMessagesWebSearchRequest(body)
 	messagesCapability := service.OpenAIEndpointCapabilityChatCompletions
-	if dedicatedWebSearch {
+	if messagesWebSearch {
 		messagesCapability = service.OpenAIEndpointCapabilityAlphaSearch
 	}
 
@@ -1797,7 +1803,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 
 	// 余额模式在途预留（与计费同口径估算；计费任务扣减余额缓存后才释放）。
 	messagesEstimate := tokenInflightEstimate(reqModel, body)
-	if dedicatedWebSearch {
+	if messagesWebSearch {
 		messagesEstimate = service.InflightEstimateRequest{Model: reqModel, Kind: service.InflightEstimatePerRequest, SearchCalls: 1}
 	}
 	inflightDone, inflightErr := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, messagesEstimate)
@@ -1844,7 +1850,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		}
 		reqLog.Debug("openai_messages.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
 		c.Request = c.Request.WithContext(service.WithOpenAIForwardModel(c.Request.Context(), currentRoutingModel, false))
-		if dedicatedWebSearch {
+		if messagesWebSearch {
 			c.Request = c.Request.WithContext(service.WithOpenAIMessagesWebSearch(c.Request.Context(), apiKey.Group.WebSearchAccountID, currentRoutingModel))
 		}
 		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
@@ -1858,10 +1864,10 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			messagesCapability,
 			false,
 			false,
-			!dedicatedWebSearch,
+			!messagesWebSearch,
 			requestPlatform,
 		)
-		if err != nil {
+		if err != nil || (messagesWebSearch && (selection == nil || selection.Account == nil)) {
 			if errors.Is(err, service.ErrPriorityLatencyUnavailable) {
 				h.handleTurnAdmissionError(c, err, streamStarted)
 				return
@@ -1883,8 +1889,9 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 				zap.Int("excluded_account_count", len(failedAccountIDs)),
 			)
 			if len(failedAccountIDs) == 0 {
-				if dedicatedWebSearch {
-					h.anthropicStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "The configured web search account is currently unavailable", streamStarted)
+				if messagesWebSearch {
+					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
+					h.anthropicStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", openAIWebSearchUnavailableMessage(apiKey.Group.WebSearchAccountID), streamStarted)
 					return
 				}
 				if err != nil {

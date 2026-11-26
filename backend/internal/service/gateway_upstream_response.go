@@ -724,6 +724,7 @@ func writeGatewayErrorResponse(c *gin.Context, status int, errType, message stri
 
 // streamingResult 流式响应结果
 type streamingResult struct {
+	usageUnavailable bool // No upstream usage fields were observed; explicit zero remains available.
 	usage            *ClaudeUsage
 	firstTokenMs     *int
 	clientDisconnect bool // 客户端是否在流式传输过程中断开
@@ -853,6 +854,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	usage := &ClaudeUsage{}
 	var firstTokenMs *int
 	scanner := bufio.NewScanner(resp.Body)
+	scanner.Split(anthropicSSELineSplit())
 	// 设置更大的buffer以处理长行
 	maxLineSize := defaultMaxLineSize
 	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
@@ -966,7 +968,9 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 
 	needModelReplace := originalModel != mappedModel
 	clientModel := compositeClientModel(ctx, "")
-	sawTerminalEvent := false
+	status := &anthropicCompatStream{body: resp.Body, maxLineSize: maxLineSize, pump: &anthropicNativeLinePump{interval: streamInterval}}
+	var terminalFrames strings.Builder
+	pendingBytes := 0
 	useNoopDeltaKeepalive := c != nil && c.Request != nil && shouldUseClaudeCodeNoopDeltaKeepalive(c.GetHeader("User-Agent"))
 	noopDeltaKeepaliveBlockIndex := -1
 	noopDeltaKeepaliveDeltaType := ""
@@ -978,35 +982,39 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			return nil, "", nil, nil
 		}
 
-		eventName := ""
-		dataLine := ""
+		var assembler anthropicSSEFrameAssembler
 		for _, line := range lines {
-			trimmed := strings.TrimSpace(line)
-			if strings.HasPrefix(trimmed, "event:") {
-				eventName = strings.TrimSpace(strings.TrimPrefix(trimmed, "event:"))
-				continue
-			}
-			if dataLine == "" && strings.HasPrefix(trimmed, "data:") {
-				dataLine = strings.TrimLeft(strings.TrimPrefix(trimmed, "data:"), " \t\n\f\r")
+			if _, _, _, err := assembler.line(line, maxLineSize); err != nil {
+				return nil, "", nil, err
 			}
 		}
-
-		if eventName == "error" {
-			return nil, dataLine, nil, &sseStreamErrorEventError{RawData: dataLine}
-		}
-
-		if dataLine == "" {
+		eventName, dataLine, ready, _ := assembler.line("", maxLineSize)
+		if !ready {
+			if knownAnthropicStreamEvent(eventName) {
+				return nil, "", nil, nil
+			}
 			return []string{strings.Join(lines, "\n") + "\n\n"}, "", nil, nil
 		}
-
-		if dataLine == "[DONE]" {
-			sawTerminalEvent = true
-			block := ""
-			if eventName != "" {
-				block = "event: " + eventName + "\n"
+		if strings.TrimSpace(dataLine) == "[DONE]" {
+			return nil, "", nil, nil
+		}
+		decoded, known := status.decodeFrame(eventName, dataLine)
+		if status.protocolFailure != "" {
+			return nil, "", nil, errors.New("stream usage incomplete: " + status.protocolFailure)
+		}
+		if !known {
+			return []string{strings.Join(lines, "\n") + "\n\n"}, "", nil, nil
+		}
+		if known {
+			status.observe(&decoded, dataLine)
+			if decoded.Type == "error" {
+				return nil, dataLine, nil, &sseStreamErrorEventError{RawData: dataLine}
 			}
-			block += "data: " + dataLine + "\n\n"
-			return []string{block}, dataLine, nil, nil
+		}
+		// Canonical single data line preserves valid SSE after multi-data input.
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, []byte(dataLine)); err == nil && strings.ContainsAny(dataLine, "\n\r") {
+			dataLine = compact.String()
 		}
 
 		dataLineBytes := []byte(dataLine)
@@ -1018,7 +1026,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			}
 			if strings.EqualFold(eventName, "message_stop") || bytes.Contains(dataLineBytes, sseMessageStopValueBytes) {
 				if anthropicStreamEventIsTerminal(eventName, dataLine) {
-					sawTerminalEvent = true
+					status.sawTerminal = true
 				}
 			}
 			block := ""
@@ -1132,7 +1140,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 
 		usagePatch := s.extractSSEUsagePatch(event)
 		if anthropicStreamEventIsTerminal(eventName, dataLine) {
-			sawTerminalEvent = true
+			status.sawTerminal = true
 		}
 		if !eventChanged {
 			block := ""
@@ -1165,10 +1173,61 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	clientGone := func(cause error) (*streamingResult, error) {
 		logger.LegacyPrintf("service.gateway", "Client disconnected; stopping upstream stream: account=%d observed_input=%d observed_output=%d", account.ID, usage.InputTokens, usage.OutputTokens)
 		result := &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true}
-		if sawTerminalEvent {
-			return result, nil
-		}
 		return result, fmt.Errorf("stream usage incomplete: client disconnected: %w", cause)
+	}
+	consumePending := func() error {
+		if len(pendingEventLines) == 0 {
+			return nil
+		}
+		outputBlocks, data, usagePatch, err := processSSEEvent(pendingEventLines)
+		pendingEventLines = pendingEventLines[:0]
+		pendingBytes = 0
+		if err != nil {
+			var sseErr *sseStreamErrorEventError
+			if !errors.As(err, &sseErr) || c.Writer.Written() || usage.hasObservedTokens() {
+				message := "upstream stream protocol failure"
+				kind := "stream_protocol_error"
+				if sseErr != nil {
+					kind = status.upstreamErrType
+					message = status.upstreamErrMessage
+				}
+				MarkOpsStreamError(c, kind, message, http.StatusBadGateway)
+				MarkResponseCommitted(c)
+				sendErrorEvent(kind, message)
+			}
+			return err
+		}
+		if data != "" {
+			if firstTokenMs == nil && status.semanticContent {
+				ms := int(time.Since(startTime).Milliseconds())
+				firstTokenMs = &ms
+			}
+			if usagePatch != nil {
+				mergeSSEUsagePatch(usage, usagePatch)
+			}
+		}
+		kind := gjson.Get(data, "type").String()
+		hold := kind == "message_stop" || (kind == "message_delta" && gjson.Get(data, "delta.stop_reason").String() != "")
+		for _, block := range outputBlocks {
+			if hold {
+				if len(block) > 2*maxLineSize-terminalFrames.Len() {
+					return errAnthropicSSEFrameTooLarge
+				}
+				_, _ = terminalFrames.WriteString(block)
+				continue
+			}
+			if _, err := io.WriteString(w, reverseToolNamesIfPresentString(c, block)); err != nil {
+				status.clientDisconnected = true
+				return err
+			}
+			if err := FlushGatewayResponse(w); err != nil {
+				status.clientDisconnected = true
+				return err
+			}
+			lastDataAt = time.Now()
+			resetKeepaliveTimer()
+		}
+		return nil
 	}
 	clientCtx := c.Request.Context()
 	for {
@@ -1192,16 +1251,28 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				return clientGone(err)
 			}
 			if !ok {
-				// 上游完成，返回结果
-				if !sawTerminalEvent {
-					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: false}, fmt.Errorf("stream usage incomplete: missing terminal event")
+				if err := consumePending(); err != nil {
+					if status.clientDisconnected {
+						return clientGone(err)
+					}
+					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, err
 				}
-				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: false}, nil
+				status.readErr = io.EOF
+				if failure := status.failure(); failure != nil {
+					MarkOpsStreamError(c, failure.errType, failure.message, http.StatusBadGateway)
+					MarkResponseCommitted(c)
+					sendErrorEvent(failure.errType, failure.message)
+					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, failure.err
+				}
+				if _, err := io.WriteString(w, reverseToolNamesIfPresentString(c, terminalFrames.String())); err != nil {
+					return clientGone(err)
+				}
+				if err := FlushGatewayResponse(w); err != nil {
+					return clientGone(err)
+				}
+				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, nil
 			}
 			if ev.err != nil {
-				if sawTerminalEvent {
-					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: false}, nil
-				}
 				// 检测 context 取消（客户端断开会导致 context 取消，进而影响上游读取）
 				if errors.Is(ev.err, context.Canceled) || errors.Is(ev.err, context.DeadlineExceeded) {
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true}, fmt.Errorf("stream usage incomplete: %w", ev.err)
@@ -1219,7 +1290,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				// 默认 *net.OpError 的 Error() 会泄露内部 IP/端口和上游地址。完整 ev.err
 				// 仅在下方 LegacyPrintf 内部日志中保留供运维诊断。
 				disconnectMsg := "upstream stream disconnected: " + sanitizeStreamError(ev.err)
-				if !c.Writer.Written() {
+				if !c.Writer.Written() && !usage.hasObservedTokens() {
 					logger.LegacyPrintf("service.gateway", "Upstream stream read error before any client output (account=%d), failing over: %v", account.ID, ev.err)
 					body, _ := json.Marshal(map[string]any{
 						"type": "error",
@@ -1238,44 +1309,20 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, fmt.Errorf("stream read error: %w", ev.err)
 			}
 			line := ev.line
-			trimmed := strings.TrimSpace(line)
-
-			if trimmed == "" {
-				if len(pendingEventLines) == 0 {
-					continue
-				}
-
-				outputBlocks, data, usagePatch, err := processSSEEvent(pendingEventLines)
-				pendingEventLines = pendingEventLines[:0]
-				if err != nil {
-					return nil, err
-				}
-
-				// Merge the current event before writing: even a failed write may carry
-				// upstream-metered usage. Do not read future events after disconnect.
-				if data != "" {
-					if firstTokenMs == nil && data != "[DONE]" {
-						ms := int(time.Since(startTime).Milliseconds())
-						firstTokenMs = &ms
-					}
-					if usagePatch != nil {
-						mergeSSEUsagePatch(usage, usagePatch)
-					}
-				}
-				for _, block := range outputBlocks {
-					restored := reverseToolNamesIfPresentString(c, block)
-					if _, werr := io.WriteString(w, restored); werr != nil {
-						return clientGone(werr)
-					}
-					if err := FlushGatewayResponse(w); err != nil {
+			if line == "" {
+				if err := consumePending(); err != nil {
+					if status.clientDisconnected {
 						return clientGone(err)
 					}
-					lastDataAt = time.Now()
-					resetKeepaliveTimer()
+					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, err
 				}
 				continue
 			}
-
+			if len(line)+1 > maxLineSize-pendingBytes {
+				sendErrorEvent("response_too_large", "upstream SSE frame exceeds size limit")
+				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, errAnthropicSSEFrameTooLarge
+			}
+			pendingBytes += len(line) + 1
 			pendingEventLines = append(pendingEventLines, line)
 
 		case <-intervalCh:
@@ -1331,6 +1378,8 @@ func (s *GatewayService) parseSSEUsage(data string, usage *ClaudeUsage) {
 }
 
 type sseUsagePatch struct {
+	promptTokens             int
+	promptCacheMissTokens    *int
 	inputTokens              int
 	hasInputTokens           bool
 	outputTokens             int
@@ -1359,7 +1408,7 @@ func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePat
 			return nil
 		}
 
-		patch := &sseUsagePatch{}
+		patch := extractAnthropicPromptPatch(usageObj)
 		// message_start may already meter output tokens. Preserve them when
 		// the client disconnects before the cumulative message_delta arrives.
 		if v, ok := parseSSEUsageInt(usageObj["output_tokens"]); ok {
@@ -1370,14 +1419,15 @@ func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePat
 		if v, ok := parseSSEUsageInt(usageObj["input_tokens"]); ok {
 			patch.inputTokens = v
 		}
-		patch.hasCacheCreationInput = true
 		if v, ok := parseSSEUsageInt(usageObj["cache_creation_input_tokens"]); ok {
 			patch.cacheCreationInputTokens = v
+			patch.hasCacheCreationInput = true
 		}
-		patch.hasCacheReadInput = true
 		if v, ok := parseSSEUsageInt(usageObj["cache_read_input_tokens"]); ok {
-			patch.cacheReadInputTokens = v
+			patch.cacheReadInputTokens = max(v, 0)
+			patch.hasCacheReadInput = true
 		}
+		applyAnthropicCacheReadAliases(patch, usageObj)
 		if cc, ok := usageObj["cache_creation"].(map[string]any); ok {
 			if v, exists := parseSSEUsageInt(cc["ephemeral_5m_input_tokens"]); exists {
 				patch.cacheCreation5mTokens = v
@@ -1396,7 +1446,7 @@ func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePat
 			return nil
 		}
 
-		patch := &sseUsagePatch{}
+		patch := extractAnthropicPromptPatch(usageObj)
 		if v, ok := parseSSEUsageInt(usageObj["input_tokens"]); ok && v > 0 {
 			patch.inputTokens = v
 			patch.hasInputTokens = true
@@ -1405,14 +1455,15 @@ func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePat
 			patch.outputTokens = v
 			patch.hasOutputTokens = true
 		}
-		if v, ok := parseSSEUsageInt(usageObj["cache_creation_input_tokens"]); ok && v > 0 {
+		if v, ok := parseSSEUsageInt(usageObj["cache_creation_input_tokens"]); ok && v >= 0 {
 			patch.cacheCreationInputTokens = v
 			patch.hasCacheCreationInput = true
 		}
-		if v, ok := parseSSEUsageInt(usageObj["cache_read_input_tokens"]); ok && v > 0 {
-			patch.cacheReadInputTokens = v
+		if v, ok := parseSSEUsageInt(usageObj["cache_read_input_tokens"]); ok {
+			patch.cacheReadInputTokens = max(v, 0)
 			patch.hasCacheReadInput = true
 		}
+		applyAnthropicCacheReadAliases(patch, usageObj)
 		if cc, ok := usageObj["cache_creation"].(map[string]any); ok {
 			if v, exists := parseSSEUsageInt(cc["ephemeral_5m_input_tokens"]); exists {
 				patch.cacheCreation5mTokens = v
@@ -1429,6 +1480,28 @@ func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePat
 	return nil
 }
 
+func extractAnthropicPromptPatch(usageObj map[string]any) *sseUsagePatch {
+	patch := &sseUsagePatch{}
+	patch.promptTokens, _ = parseSSEUsageInt(usageObj["prompt_tokens"])
+	if value, ok := parseSSEUsageInt(usageObj["prompt_cache_miss_tokens"]); ok {
+		patch.promptCacheMissTokens = &value
+	}
+	return patch
+}
+
+func applyAnthropicCacheReadAliases(patch *sseUsagePatch, usageObj map[string]any) {
+	details, _ := usageObj["prompt_tokens_details"].(map[string]any)
+	for _, alias := range []any{usageObj["cached_tokens"], details["cached_tokens"], usageObj["prompt_cache_hit_tokens"]} {
+		if patch.cacheReadInputTokens != 0 {
+			break
+		}
+		if value, ok := parseSSEUsageInt(alias); ok {
+			patch.cacheReadInputTokens = max(value, 0)
+			patch.hasCacheReadInput = true
+		}
+	}
+}
+
 func mergeSSEUsagePatch(usage *ClaudeUsage, patch *sseUsagePatch) {
 	if usage == nil || patch == nil {
 		return
@@ -1437,10 +1510,12 @@ func mergeSSEUsagePatch(usage *ClaudeUsage, patch *sseUsagePatch) {
 	if patch.hasInputTokens {
 		usage.InputTokens = patch.inputTokens
 	}
-	if patch.hasCacheCreationInput {
+	if patch.hasCacheCreationInput && (patch.cacheCreationInputTokens > 0 || usage.CacheCreationInputTokens <= 0) {
 		usage.CacheCreationInputTokens = patch.cacheCreationInputTokens
+		usage.cacheCreationInputTokensPresent = true
+		usage.cacheCreationInputTokensFromDetails = false
 	}
-	if patch.hasCacheReadInput {
+	if patch.hasCacheReadInput && (patch.cacheReadInputTokens > 0 || usage.CacheReadInputTokens <= 0) {
 		usage.CacheReadInputTokens = patch.cacheReadInputTokens
 	}
 	if patch.hasOutputTokens {
@@ -1452,6 +1527,11 @@ func mergeSSEUsagePatch(usage *ClaudeUsage, patch *sseUsagePatch) {
 	if patch.hasCacheCreation1h {
 		usage.CacheCreation1hTokens = patch.cacheCreation1hTokens
 	}
+	if (!usage.cacheCreationInputTokensPresent || usage.cacheCreationInputTokensFromDetails || usage.CacheCreationInputTokens <= 0) && (patch.hasCacheCreation5m || patch.hasCacheCreation1h) {
+		usage.CacheCreationInputTokens = max(usage.CacheCreation5mTokens, 0) + max(usage.CacheCreation1hTokens, 0)
+		usage.cacheCreationInputTokensFromDetails = true
+	}
+	normalizeAnthropicPromptTotal(usage, patch.promptTokens, patch.promptCacheMissTokens)
 }
 
 func parseSSEUsageInt(value any) (int, bool) {
@@ -1484,24 +1564,19 @@ func parseSSEUsageInt(value any) (int, bool) {
 // applyCacheTTLOverride 将所有 cache creation tokens 归入指定的 TTL 类型。
 // target 为 "5m" 或 "1h"。返回 true 表示发生了变更。
 func applyCacheTTLOverride(usage *ClaudeUsage, target string) bool {
-	// Fallback: 如果只有聚合字段但无 5m/1h 明细，将聚合字段归入 5m 默认类别
-	if usage.CacheCreation5mTokens == 0 && usage.CacheCreation1hTokens == 0 && usage.CacheCreationInputTokens > 0 {
-		usage.CacheCreation5mTokens = usage.CacheCreationInputTokens
-	}
-
-	total := usage.CacheCreation5mTokens + usage.CacheCreation1hTokens
+	total := max(usage.CacheCreationInputTokens, 0)
 	if total == 0 {
-		return false
+		total = max(usage.CacheCreation5mTokens, 0) + max(usage.CacheCreation1hTokens, 0)
 	}
 	switch target {
 	case "1h":
-		if usage.CacheCreation1hTokens == total {
+		if usage.CacheCreation1hTokens == total && usage.CacheCreation5mTokens == 0 {
 			return false // 已经全是 1h
 		}
 		usage.CacheCreation1hTokens = total
 		usage.CacheCreation5mTokens = 0
 	default: // "5m"
-		if usage.CacheCreation5mTokens == total {
+		if usage.CacheCreation5mTokens == total && usage.CacheCreation1hTokens == 0 {
 			return false // 已经全是 5m
 		}
 		usage.CacheCreation5mTokens = total
@@ -1513,30 +1588,24 @@ func applyCacheTTLOverride(usage *ClaudeUsage, target string) bool {
 // rewriteCacheCreationJSON 在 JSON usage 对象中重写 cache_creation 嵌套对象的 TTL 分类。
 // usageObj 是 usage JSON 对象（map[string]any）。
 func rewriteCacheCreationJSON(usageObj map[string]any, target string) bool {
-	ccObj, ok := usageObj["cache_creation"].(map[string]any)
-	if !ok {
+	ccObj, _ := usageObj["cache_creation"].(map[string]any)
+	if ccObj == nil {
 		return false
 	}
 	v5m, _ := parseSSEUsageInt(ccObj["ephemeral_5m_input_tokens"])
 	v1h, _ := parseSSEUsageInt(ccObj["ephemeral_1h_input_tokens"])
-	total := v5m + v1h
-	if total == 0 {
+	aggregate, present := parseSSEUsageInt(usageObj["cache_creation_input_tokens"])
+	usage := ClaudeUsage{
+		CacheCreationInputTokens:        aggregate,
+		cacheCreationInputTokensPresent: present,
+		CacheCreation5mTokens:           v5m,
+		CacheCreation1hTokens:           v1h,
+	}
+	if !applyCacheTTLOverride(&usage, target) {
 		return false
 	}
-	switch target {
-	case "1h":
-		if v1h == total {
-			return false
-		}
-		ccObj["ephemeral_1h_input_tokens"] = float64(total)
-		ccObj["ephemeral_5m_input_tokens"] = float64(0)
-	default: // "5m"
-		if v5m == total {
-			return false
-		}
-		ccObj["ephemeral_5m_input_tokens"] = float64(total)
-		ccObj["ephemeral_1h_input_tokens"] = float64(0)
-	}
+	ccObj["ephemeral_5m_input_tokens"] = float64(usage.CacheCreation5mTokens)
+	ccObj["ephemeral_1h_input_tokens"] = float64(usage.CacheCreation1hTokens)
 	return true
 }
 
@@ -1578,13 +1647,8 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 		return nil, fmt.Errorf("parse response: %w", err)
 	}
 
-	// 解析嵌套的 cache_creation 对象中的 5m/1h 明细
-	cc5m := gjson.GetBytes(body, "usage.cache_creation.ephemeral_5m_input_tokens")
-	cc1h := gjson.GetBytes(body, "usage.cache_creation.ephemeral_1h_input_tokens")
-	if cc5m.Exists() || cc1h.Exists() {
-		response.Usage.CacheCreation5mTokens = int(cc5m.Int())
-		response.Usage.CacheCreation1hTokens = int(cc1h.Int())
-	}
+	mergeRawAnthropicCacheCreationUsage(gjson.GetBytes(body, "usage"), &response.Usage)
+	normalizeAnthropicCompatiblePromptUsage(gjson.GetBytes(body, "usage"), &response.Usage)
 
 	// 兼容 Kimi cached_tokens → cache_read_input_tokens
 	if response.Usage.CacheReadInputTokens == 0 {
@@ -1600,7 +1664,7 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	// Cache TTL Override: 重写 non-streaming 响应中的 cache_creation 分类。
 	// 账号级设置优先；全局 1h 请求注入开启时，默认把 usage 计费归回 5m。
 	if overrideTarget, ok := s.resolveCacheTTLUsageOverrideTarget(ctx, account); ok {
-		if applyCacheTTLOverride(&response.Usage, overrideTarget) {
+		if changed := applyCacheTTLOverride(&response.Usage, overrideTarget); changed && gjson.GetBytes(body, "usage.cache_creation").IsObject() {
 			// 同步更新 body JSON 中的嵌套 cache_creation 对象
 			if newBody, err := sjson.SetBytes(body, "usage.cache_creation.ephemeral_5m_input_tokens", response.Usage.CacheCreation5mTokens); err == nil {
 				body = newBody

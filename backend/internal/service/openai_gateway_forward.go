@@ -1457,9 +1457,17 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 
 		// Get proxy URL
-		proxyURL := ""
-		if account.ProxyID != nil && account.Proxy != nil {
-			proxyURL = account.Proxy.URL()
+		proxyURL := openAIAccountProxyURL(account)
+		var retryProxy *openAIAgentRetryProxy
+		if account.IsOpenAIApiKey() && openAIAgentRecoveryPreservesHistory(ctx) {
+			retryProxy = openAIAgentHTTP502RetryProxy(account, proxyURL)
+		}
+		if retry := openAIAgentPinnedRetryFromContext(ctx); retry != nil && retry.proxy != nil &&
+			(retryProxy == nil || *retry.proxy != *retryProxy) {
+			if headerGuard != nil {
+				headerGuard.close()
+			}
+			return nil, openAIAgentRecoveryRefusal(ctx, "route_identity")
 		}
 
 		// Send request
@@ -1546,8 +1554,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			respBody = s.redactAgentIdentitySensitiveBody(ctx, account, respBody)
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 			// Configured pool retries preserve the original encrypted payload.
-			// A preserved-history attempt or an applied 400 recovery must retain
-			// its stricter one-attempt budget; the opt-in recovery below owns it.
+			// Preserved-history requests keep their stricter retry policy below;
+			// the explicit 400 recovery owns its separate one-attempt budget.
 			if !openAIAgentRecoveryPreservesHistory(ctx) {
 				if retry := newOpenAIEncryptedContentRetryError(c, account, resp.StatusCode, resp.Header, respBody, false); retry != nil {
 					return nil, retry
@@ -1580,6 +1588,12 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				return s.handleErrorResponse(ctx, resp, c, account, body, resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel))
 			}
 			if openAIAgentRecoveryPreservesHistory(ctx) {
+				if retry := s.newOpenAIAgentHTTP429RetryError(ctx, c, account, upstreamReq, resp, respBody); retry != nil {
+					return nil, retry
+				}
+				if retry := s.newOpenAIAgentHTTP502RetryError(ctx, c, account, upstreamReq, resp, respBody, retryProxy); retry != nil {
+					return nil, retry
+				}
 				return s.handleErrorResponse(ctx, resp, c, account, body, resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel))
 			}
 			if retryBody, reason, changed, retryErr := normalizeOpenAIResponsesRejectedFieldRetryBody(resp.StatusCode, body, respBody); retryErr != nil {
@@ -1687,6 +1701,12 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				err = nil
 			}
 			if err != nil {
+				var streamFailure *UpstreamFailoverError
+				if errors.As(err, &streamFailure) {
+					if retry := s.newOpenAIAgentSSE429RetryError(ctx, c, account, upstreamReq, resp, streamFailure); retry != nil {
+						return nil, retry
+					}
+				}
 				var encryptedSignal *openAIEncryptedContentRecoverySignal
 				if errors.As(err, &encryptedSignal) {
 					markInvalidEncryptedContentLineage("http", body, encryptedSignal.payload)

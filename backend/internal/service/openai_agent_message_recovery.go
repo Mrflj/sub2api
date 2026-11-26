@@ -256,8 +256,8 @@ func (r *openAIAgentRecoveryRequest) preservesHistory() bool {
 	return r != nil && (r.omitted400History || r.omittedHistory || (r.disableOwnerBinding && len(r.items) > 0))
 }
 
-// OpenAIAgentRecoveryPreservesHistory identifies an opt-out request that permits
-// one intact attempt and must not use even configured same-account retries.
+// OpenAIAgentRecoveryPreservesHistory identifies requests that forbid replay,
+// except for eligible native HTTP or pre-output SSE retries pinned to an intact route.
 func OpenAIAgentRecoveryPreservesHistory(ctx context.Context) bool {
 	return openAIAgentRecoveryPreservesHistory(ctx)
 }
@@ -359,6 +359,10 @@ func (s *OpenAIGatewayService) checkOpenAIAgentRecoveryAccount(ctx context.Conte
 	request := openAIAgentRecoveryFromContext(ctx)
 	if request == nil {
 		return nil
+	}
+	if retry := openAIAgentPinnedRetryFromContext(ctx); retry != nil && (account == nil ||
+		account.ID != retry.route.accountID || openAIAgentRecoveryConfig(account, request.model) != retry.route.config) {
+		return openAIAgentRecoveryRefusal(ctx, "route_identity")
 	}
 	if request.omitted400History && (request.retry400Route == nil || account == nil ||
 		account.ID != request.retry400Route.accountID || openAIAgentRecoveryConfig(account, request.model) != request.retry400Route.config) {
@@ -553,6 +557,9 @@ func (s *OpenAIGatewayService) prepareOpenAIAgentRecoveryAttempt(ctx context.Con
 	}
 	wire := openAIAgentRecoveryWireDigest(req.URL.String(), req.Header, gjson.GetBytes(body, "model").String())
 	binding := openAIAgentRecoveryBinding{accountID: account.ID, config: openAIAgentRecoveryConfig(account, request.model), wire: wire, expiresAt: time.Now().Add(s.openAIWSSessionStickyTTL())}
+	if err := checkOpenAIAgentPinnedRetry(ctx, binding, req); err != nil {
+		return noop, err
+	}
 	if request.omitted400History && (request.retry400Route == nil || !sameOpenAIAgentRecoveryRoute(*request.retry400Route, binding)) {
 		return noop, openAIAgentRecoveryError("wire_changed")
 	}

@@ -2407,6 +2407,9 @@ func (s *defaultOpenAIAccountScheduler) isAccountRequestCompatibleReason(ctx con
 	if account == nil {
 		return false, "account_nil"
 	}
+	if req.RequiredCapability == OpenAIEndpointCapabilityAlphaSearch && req.GroupID != nil && !openAIStickyAccountMatchesGroup(account, req.GroupID) {
+		return false, "group_mismatch"
+	}
 	if s != nil && s.service != nil && !s.service.openAI409AccountRouteSupported(ctx, account, req.RequestedModel) {
 		return false, "readable_rebuild_route_unsupported"
 	}
@@ -2973,12 +2976,16 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 	}
 	platform = NormalizeOpenAICompatiblePlatform(platform)
 	decision := OpenAIAccountScheduleDecision{}
-	if accountID := OpenAIStreamRetryAccountID(ctx); accountID > 0 {
+	retryAccountID := OpenAIStreamRetryAccountID(ctx)
+	if retryAccountID == 0 {
+		retryAccountID = openAIAgentPinnedRetryAccountID(ctx)
+	}
+	if accountID := retryAccountID; accountID > 0 {
 		if s.checkChannelPricingRestriction(ctx, groupID, requestedModel) {
 			return nil, decision, ErrNoAvailableAccounts
 		}
 		// Reuse the normal bound-account checks and concurrency acquisition, but
-		// never escape to another account after downstream content was delivered.
+		// never escape to another account for a route-pinned retry.
 		retryScheduler := &defaultOpenAIAccountScheduler{service: s, stats: newOpenAIAccountRuntimeStats()}
 		retryObservation := priorityObservationFromContext(ctx, requestedModel)
 		effort, effortScoped := observationEffort(ctx)
