@@ -182,9 +182,21 @@ func (s *OpenAIGatewayService) forwardAsAnthropic(
 		compatPromptCacheInjected = promptCacheKey != ""
 	}
 	compatContinuationEnabled := openAICompatContinuationEnabled(account, upstreamModel)
+	anthropicHistoryDigest := ""
+	if compatContinuationEnabled {
+		anthropicHistoryDigest = buildOpenAICompatAnthropicDigestChain(anthropicDigestReq)
+	}
 	previousResponseID := ""
+	historyReplayFallback := false
 	if compatContinuationEnabled && ctx.Value(openAIMessagesContinuationRetryKey{}) == nil {
-		previousResponseID = s.getOpenAICompatSessionResponseID(ctx, c, account, promptCacheKey)
+		if binding, ok := s.getOpenAICompatSessionResponseBinding(ctx, c, account, promptCacheKey); ok {
+			previousResponseID = binding.ResponseID
+			if binding.HistoryDigest != "" && !anthropicDigestChainExtends(anthropicHistoryDigest, binding.HistoryDigest) {
+				previousResponseID = ""
+				historyReplayFallback = true
+				s.invalidateOpenAICompatSessionHistory(ctx, c, account, promptCacheKey)
+			}
+		}
 	}
 	compatTurnState := ""
 
@@ -252,6 +264,9 @@ func (s *OpenAIGatewayService) forwardAsAnthropic(
 	if historyFallback {
 		logFields = append(logFields, zap.Bool("responses_history_visible_fallback", true))
 	}
+	if historyReplayFallback {
+		logFields = append(logFields, zap.Bool("compat_history_anchor_mismatch", true))
+	}
 	if previousResponseID != "" {
 		logFields = append(logFields,
 			zap.Bool("compat_previous_response_id_attached", true),
@@ -313,7 +328,7 @@ func (s *OpenAIGatewayService) forwardAsAnthropic(
 		}
 		s.applyCodexAccountIdentityOrHarvestPinMap(ctx, account, codexAccountIdentitySource(c, account), apiKeyID, upstreamModel, reqBody, codexClientSessionID(c))
 		delete(reqBody, "prompt_cache_key")
-		if !historyFallback && shouldAutoInjectPromptCacheKeyForCompat(upstreamModel) {
+		if !historyFallback && !historyReplayFallback && shouldAutoInjectPromptCacheKeyForCompat(upstreamModel) {
 			compatTurnState = s.getOpenAICompatSessionTurnState(ctx, c, account, promptCacheKey)
 		}
 		// OAuth codex transform forces stream=true upstream, so always use
@@ -458,7 +473,7 @@ func (s *OpenAIGatewayService) forwardAsAnthropic(
 	if account.UsesOpenAICodexProtocol() && promptCacheKey != "" && strings.TrimSpace(c.GetHeader("conversation_id")) == "" {
 		upstreamReq.Header.Del("conversation_id")
 	}
-	if historyFallback {
+	if historyFallback || historyReplayFallback {
 		// Drop stale client-echoed turn state too. The current account's
 		// configured ticket is still applied by the normal path below.
 		upstreamReq.Header.Del(openAICodexTurnStateHeader)
@@ -627,7 +642,7 @@ func (s *OpenAIGatewayService) forwardAsAnthropic(
 	// Propagate ServiceTier and ReasoningEffort to result for billing
 	if handleErr == nil && result != nil {
 		if compatContinuationEnabled && promptCacheKey != "" && result.ResponseID != "" {
-			s.bindOpenAICompatSessionResponseID(ctx, c, account, promptCacheKey, result.ResponseID)
+			s.bindOpenAICompatSessionResponseID(ctx, c, account, promptCacheKey, result.ResponseID, anthropicHistoryDigest)
 		}
 		if promptCacheKey != "" && anthropicDigestChain != "" {
 			s.bindOpenAICompatAnthropicDigestPromptCacheKey(account, apiKeyID, anthropicDigestChain, promptCacheKey, anthropicMatchedDigestChain)

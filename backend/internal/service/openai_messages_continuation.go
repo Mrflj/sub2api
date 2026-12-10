@@ -15,6 +15,7 @@ import (
 
 type openAICompatSessionResponseBinding struct {
 	ResponseID           string
+	HistoryDigest        string
 	TurnState            string
 	ContinuationDisabled bool
 	ExpiresAt            time.Time
@@ -169,38 +170,48 @@ func openAICompatSessionResponseKey(c *gin.Context, account *Account, promptCach
 	}, "\x00")
 }
 
-func (s *OpenAIGatewayService) getOpenAICompatSessionResponseID(_ context.Context, c *gin.Context, account *Account, promptCacheKey string) string {
+func (s *OpenAIGatewayService) getOpenAICompatSessionResponseBinding(_ context.Context, c *gin.Context, account *Account, promptCacheKey string) (openAICompatSessionResponseBinding, bool) {
 	if s == nil {
-		return ""
+		return openAICompatSessionResponseBinding{}, false
 	}
 	key := openAICompatSessionResponseKey(c, account, promptCacheKey)
 	if key == "" {
-		return ""
+		return openAICompatSessionResponseBinding{}, false
 	}
 	raw, ok := s.openaiCompatSessionResponses.Load(key)
 	if !ok {
-		return ""
+		return openAICompatSessionResponseBinding{}, false
 	}
 	binding, ok := raw.(openAICompatSessionResponseBinding)
 	if !ok {
 		s.openaiCompatSessionResponses.Delete(key)
-		return ""
+		return openAICompatSessionResponseBinding{}, false
 	}
 	if !binding.ExpiresAt.IsZero() && time.Now().After(binding.ExpiresAt) {
 		s.openaiCompatSessionResponses.Delete(key)
-		return ""
+		return openAICompatSessionResponseBinding{}, false
 	}
 	if binding.ContinuationDisabled {
-		return ""
+		return openAICompatSessionResponseBinding{}, false
 	}
 	if strings.TrimSpace(binding.ResponseID) == "" {
 		s.openaiCompatSessionResponses.Delete(key)
-		return ""
+		return openAICompatSessionResponseBinding{}, false
 	}
-	return strings.TrimSpace(binding.ResponseID)
+	binding.ResponseID = strings.TrimSpace(binding.ResponseID)
+	binding.HistoryDigest = strings.TrimSpace(binding.HistoryDigest)
+	return binding, true
 }
 
-func (s *OpenAIGatewayService) bindOpenAICompatSessionResponseID(_ context.Context, c *gin.Context, account *Account, promptCacheKey, responseID string) {
+func (s *OpenAIGatewayService) getOpenAICompatSessionResponseID(ctx context.Context, c *gin.Context, account *Account, promptCacheKey string) string {
+	binding, ok := s.getOpenAICompatSessionResponseBinding(ctx, c, account, promptCacheKey)
+	if !ok {
+		return ""
+	}
+	return binding.ResponseID
+}
+
+func (s *OpenAIGatewayService) bindOpenAICompatSessionResponseID(_ context.Context, c *gin.Context, account *Account, promptCacheKey, responseID string, historyDigest ...string) {
 	if s == nil {
 		return
 	}
@@ -213,6 +224,9 @@ func (s *OpenAIGatewayService) bindOpenAICompatSessionResponseID(_ context.Conte
 		ResponseID: id,
 		ExpiresAt:  time.Now().Add(s.openAIWSResponseStickyTTL()),
 	}
+	if len(historyDigest) > 0 {
+		binding.HistoryDigest = strings.TrimSpace(historyDigest[0])
+	}
 	if raw, ok := s.openaiCompatSessionResponses.Load(key); ok {
 		if existing, ok := raw.(openAICompatSessionResponseBinding); ok {
 			if existing.ContinuationDisabled {
@@ -222,9 +236,19 @@ func (s *OpenAIGatewayService) bindOpenAICompatSessionResponseID(_ context.Conte
 				return
 			}
 			binding.TurnState = existing.TurnState
+			if binding.HistoryDigest == "" {
+				binding.HistoryDigest = existing.HistoryDigest
+			}
 		}
 	}
 	s.openaiCompatSessionResponses.Store(key, binding)
+}
+
+func anthropicDigestChainExtends(current, previous string) bool {
+	current = strings.TrimSpace(current)
+	previous = strings.TrimSpace(previous)
+	return current != "" && previous != "" &&
+		(current == previous || strings.HasPrefix(current, previous+"-"))
 }
 
 func (s *OpenAIGatewayService) deleteOpenAICompatSessionResponseID(_ context.Context, c *gin.Context, account *Account, promptCacheKey string) {
@@ -244,7 +268,7 @@ func (s *OpenAIGatewayService) deleteOpenAICompatSessionResponseID(_ context.Con
 		s.openaiCompatSessionResponses.Delete(key)
 		return
 	}
-	binding.ResponseID = ""
+	binding.ResponseID, binding.HistoryDigest = "", ""
 	if strings.TrimSpace(binding.TurnState) == "" && !binding.ContinuationDisabled {
 		s.openaiCompatSessionResponses.Delete(key)
 		return
@@ -273,7 +297,7 @@ func (s *OpenAIGatewayService) invalidateOpenAICompatSessionHistory(_ context.Co
 			s.openaiCompatSessionResponses.Delete(key)
 			return
 		}
-		binding.ResponseID, binding.TurnState = "", ""
+		binding.ResponseID, binding.HistoryDigest, binding.TurnState = "", "", ""
 		if s.openaiCompatSessionResponses.CompareAndSwap(key, raw, binding) {
 			return
 		}
@@ -363,6 +387,7 @@ func (s *OpenAIGatewayService) bindOpenAICompatSessionTurnState(_ context.Contex
 	if raw, ok := s.openaiCompatSessionResponses.Load(key); ok {
 		if existing, ok := raw.(openAICompatSessionResponseBinding); ok {
 			binding.ResponseID = existing.ResponseID
+			binding.HistoryDigest = existing.HistoryDigest
 			binding.ContinuationDisabled = existing.ContinuationDisabled
 		}
 	}
