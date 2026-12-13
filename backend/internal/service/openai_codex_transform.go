@@ -478,6 +478,16 @@ func codexToolsContainFunctionName(rawTools any, name string) bool {
 	return false
 }
 
+// Responses also accepts messages with an omitted type. Roles only belong to
+// messages; another item carrying role metadata must never supply instructions.
+func codexInputMessageRole(item map[string]any) string {
+	if kind, present := item["type"]; present && kind != "message" {
+		return ""
+	}
+	role, _ := item["role"].(string)
+	return role
+}
+
 func normalizeCodexToolRoleMessages(input []any) ([]any, bool) {
 	if len(input) == 0 {
 		return input, false
@@ -491,8 +501,7 @@ func normalizeCodexToolRoleMessages(input []any) ([]any, bool) {
 			normalized = append(normalized, item)
 			continue
 		}
-		role, _ := m["role"].(string)
-		if strings.TrimSpace(role) != "tool" {
+		if strings.TrimSpace(codexInputMessageRole(m)) != "tool" {
 			normalized = append(normalized, item)
 			continue
 		}
@@ -1336,7 +1345,7 @@ func extractSystemMessagesFromInput(reqBody map[string]any, omitPromoted bool) b
 	modified := false
 	for _, item := range input {
 		m, ok := item.(map[string]any)
-		if !ok || m["role"] != "system" {
+		if !ok || codexInputMessageRole(m) != "system" {
 			filteredInput = append(filteredInput, item)
 			continue
 		}
@@ -1415,8 +1424,7 @@ func extractPromptLikeInstructionsFromInput(reqBody map[string]any) string {
 		if !ok {
 			continue
 		}
-		role, _ := m["role"].(string)
-		switch role {
+		switch codexInputMessageRole(m) {
 		case "developer", "system":
 			if text := strings.TrimSpace(extractTextFromContent(m["content"])); text != "" {
 				texts = append(texts, text)
@@ -1708,6 +1716,12 @@ func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []an
 			continue
 		}
 		typ, _ := m["type"].(string)
+
+		// An external input's id is not a tool call_id. Preserve it and its namespace.
+		if IsStandaloneResponseInputMap(m) {
+			filtered = append(filtered, item)
+			continue
+		}
 
 		// chatgpt.com codex (OAuth path) runs with store=false (forced by
 		// applyCodexOAuthTransform). Replaying a reasoning item with its rs_*

@@ -21,6 +21,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/cyberevidence"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
@@ -751,6 +752,10 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		return
 	}
 
+	// Only the original HTTP input can authorize a legacy text projection.
+	if mayContainCodexLegacyContext(body) {
+		c.Request = c.Request.WithContext(apicompat.WithCodexLegacyContextSource(c.Request.Context(), body))
+	}
 	setOpsRequestContext(c, "", false)
 	sessionHashBody := body
 	body, ok = h.normalizeOpenAIResponsesCompactRequest(c, reqLog, body)
@@ -795,11 +800,17 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	} else if changed {
 		body = cappedBody
 	}
-	if normalizedBody, changed := normalizeCodexPageContext(body); changed {
-		body = normalizedBody
-		reqLog.Info("openai.codex_untrusted_context_normalized",
-			zap.String("normalization", "call_output_to_user_message"),
-		)
+	if legacyCompact {
+		if normalizedBody, changed := apicompat.ApplyCodexLegacyContext(c.Request.Context(), body); changed {
+			body = normalizedBody
+			reqLog.Info("openai.codex_untrusted_context_normalized",
+				zap.String("normalization", "call_output_to_user_message"),
+			)
+		}
+		if err := service.ValidateOpenAICompactStandaloneInput(body); err != nil {
+			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			return
+		}
 	}
 	if normalizedBody, changed := normalizeCodexAutomationBootstrap(body); changed {
 		body = normalizedBody
@@ -2282,7 +2293,7 @@ func hasCompactionContextForUnreferencedCallOutputs(body []byte) bool {
 		itemType := strings.TrimSpace(item.Get("type").String())
 		switch itemType {
 		case "compaction":
-			if strings.TrimSpace(item.Get("encrypted_content").String()) != "" {
+			if encrypted := item.Get("encrypted_content"); encrypted.Type == gjson.String && strings.TrimSpace(encrypted.Str) != "" {
 				compactionSeen = true
 			}
 		case "item_reference":
@@ -2290,7 +2301,7 @@ func hasCompactionContextForUnreferencedCallOutputs(body []byte) bool {
 				references[id] = struct{}{}
 			}
 		default:
-			if isResponsesCallOutputType(itemType) {
+			if isResponsesCallOutputType(itemType) && !service.IsStandaloneResponseInput(item) {
 				outputs = append(outputs, outputReference{
 					callID:               strings.TrimSpace(item.Get("call_id").String()),
 					hasCompactionContext: compactionSeen,
@@ -2407,6 +2418,10 @@ func normalizeCodexCallOutputBootstrap(body []byte, isCandidate func(map[string]
 			}
 			continue
 		}
+		// Native agent context can accompany an automation or delegation message.
+		if service.IsStandaloneResponseInputMap(item) {
+			continue
+		}
 		if typ == "item_reference" {
 			if allowHistoricalContext && strings.TrimSpace(stringField(item, "id")) != "" {
 				continue
@@ -2452,57 +2467,7 @@ func normalizeCodexCallOutputBootstrap(body []byte, isCandidate func(map[string]
 }
 
 func hasUniqueJSONMembers(body []byte) bool {
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	if !consumeUniqueJSONValue(decoder) {
-		return false
-	}
-	_, err := decoder.Token()
-	return err == io.EOF
-}
-
-func consumeUniqueJSONValue(decoder *json.Decoder) bool {
-	token, err := decoder.Token()
-	if err != nil {
-		return false
-	}
-	delim, ok := token.(json.Delim)
-	if !ok {
-		return true
-	}
-
-	switch delim {
-	case '{':
-		members := make(map[string]struct{})
-		for decoder.More() {
-			keyToken, err := decoder.Token()
-			if err != nil {
-				return false
-			}
-			key, ok := keyToken.(string)
-			if !ok {
-				return false
-			}
-			if _, duplicate := members[key]; duplicate {
-				return false
-			}
-			members[key] = struct{}{}
-			if !consumeUniqueJSONValue(decoder) {
-				return false
-			}
-		}
-		end, err := decoder.Token()
-		return err == nil && end == json.Delim('}')
-	case '[':
-		for decoder.More() {
-			if !consumeUniqueJSONValue(decoder) {
-				return false
-			}
-		}
-		end, err := decoder.Token()
-		return err == nil && end == json.Delim(']')
-	default:
-		return false
-	}
+	return apicompat.HasUniqueJSONMembers(body)
 }
 
 func isResponsesCallOutputType(typ string) bool {

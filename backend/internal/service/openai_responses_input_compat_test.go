@@ -28,6 +28,21 @@ func TestSanitizeOpenAIResponsesOrphanToolOutputs(t *testing.T) {
 		require.Equal(t, []any{named}, reqBody["input"])
 	})
 
+	t.Run("only earlier nonempty compacted history covers identified results", func(t *testing.T) {
+		orphan := map[string]any{"type": "function_call_output", "call_id": "fc_early", "output": "early"}
+		empty := map[string]any{"type": "compaction", "encrypted_content": "  "}
+		malformed := map[string]any{"type": "compaction", "encrypted_content": 12}
+		compact := map[string]any{"type": "compaction", "encrypted_content": "opaque"}
+		external := map[string]any{"type": "function_call_output", "namespace": "agent", "name": "ide_context", "output": "context"}
+		missing := map[string]any{"type": "function_call_output", "output": "missing"}
+		result := map[string]any{"type": "function_call_output", "call_id": "fc_late", "output": "after"}
+		input := []any{empty, malformed, orphan, compact, external, missing, result}
+		req := map[string]any{"input": input}
+		require.True(t, sanitizeOpenAIResponsesOrphanToolOutputs(req, input, false))
+		require.Equal(t, []any{empty, malformed, compact, external, result}, req["input"])
+		require.False(t, sanitizeOpenAIResponsesOrphanToolOutputs(req, req["input"].([]any), false))
+	})
+
 	t.Run("preserves matches regardless of item order", func(t *testing.T) {
 		input := []any{
 			map[string]any{"type": "tool_search_output", "call_id": "search_1", "output": "first"},

@@ -27,7 +27,7 @@ func openAIResponsesMayNeedOrphanCleanupWithTypes(body []byte, outputTypes []str
 }
 
 // sanitizeOpenAIResponsesOrphanToolOutputs removes tool-output items that have
-// no matching call or item reference anywhere in the current input. Named
+// no matching call, item reference or earlier compacted history. Named
 // function outputs without a call ID are standalone inputs, not orphan results.
 func sanitizeOpenAIResponsesOrphanToolOutputs(reqBody map[string]any, input []any, hasPreviousResponseID bool) bool {
 	if len(input) == 0 || hasPreviousResponseID {
@@ -36,12 +36,19 @@ func sanitizeOpenAIResponsesOrphanToolOutputs(reqBody map[string]any, input []an
 
 	toolCallIDs := make(map[string]struct{}, len(input))
 	referenceIDs := make(map[string]struct{}, len(input))
-	for _, rawItem := range input {
+	firstCompaction := len(input)
+	for index, rawItem := range input {
 		item, ok := rawItem.(map[string]any)
 		if !ok {
 			continue
 		}
 		itemType := strings.TrimSpace(firstNonEmptyString(item["type"]))
+		// The HTTP validator also accepts a real result whose invocation was
+		// compacted out of input. Only a preceding opaque history can cover it.
+		if itemType == "compaction" && firstCompaction == len(input) && firstNonEmptyString(item["encrypted_content"]) != "" {
+			firstCompaction = index
+			continue
+		}
 		if itemType == "item_reference" {
 			if id := strings.TrimSpace(firstNonEmptyString(item["id"])); id != "" {
 				referenceIDs[id] = struct{}{}
@@ -58,7 +65,7 @@ func sanitizeOpenAIResponsesOrphanToolOutputs(reqBody map[string]any, input []an
 
 	modified := false
 	normalized := make([]any, 0, len(input))
-	for _, rawItem := range input {
+	for index, rawItem := range input {
 		item, ok := rawItem.(map[string]any)
 		if !ok || !isCodexToolCallOutputItemType(strings.TrimSpace(firstNonEmptyString(item["type"]))) {
 			normalized = append(normalized, rawItem)
@@ -77,7 +84,7 @@ func sanitizeOpenAIResponsesOrphanToolOutputs(reqBody map[string]any, input []an
 		}
 		_, hasToolCall := toolCallIDs[callID]
 		_, hasReference := referenceIDs[callID]
-		if callID != "" && (hasToolCall || hasReference) {
+		if callID != "" && (hasToolCall || hasReference || index > firstCompaction) {
 			normalized = append(normalized, rawItem)
 			continue
 		}

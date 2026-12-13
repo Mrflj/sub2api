@@ -202,6 +202,15 @@ func flattenOpenAIResponsesNamespaces(c *gin.Context, body []byte) ([]byte, erro
 // namespace，让 Codex 调用能按上游要求原样回传；判定见
 // shouldKeepOpenAIResponsesToolCallNamespaces。
 func stripOpenAIResponsesInputNamespaces(body []byte, keepToolCallNamespaces bool) ([]byte, error) {
+	return stripOpenAIResponsesInputNamespacesForEndpoint(body, keepToolCallNamespaces, false)
+}
+
+func stripOpenAIResponsesInputNamespacesForEndpoint(body []byte, keepToolCallNamespaces, compactPath bool) ([]byte, error) {
+	if compactPath {
+		if err := ValidateOpenAICompactStandaloneInput(body); err != nil {
+			return body, err
+		}
+	}
 	if !bytes.Contains(body, []byte(`"namespace"`)) {
 		return body, nil
 	}
@@ -219,6 +228,7 @@ func stripOpenAIResponsesInputNamespaces(body []byte, keepToolCallNamespaces boo
 	var stripErr error
 	input.ForEach(func(_, item gjson.Result) bool {
 		if !item.IsObject() || !item.Get("namespace").Exists() ||
+			(!compactPath && IsStandaloneResponseInput(item)) ||
 			(keepToolCallNamespaces && isOpenAIResponsesToolCallItemType(item.Get("type").String())) {
 			return true
 		}
