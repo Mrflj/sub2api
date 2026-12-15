@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -29,6 +30,7 @@ const GatewayStreamHeartbeatBytesKey = "gateway_stream_heartbeat_bytes"
 type openAICompactSSEKeepalive struct {
 	mu      sync.Mutex
 	writer  gin.ResponseWriter
+	failed  *atomic.Bool
 	started bool
 	stopped bool
 	// paused 仅供持续测试流使用：Header 返回可变 map，写回/Flush 前必须暂停心跳。
@@ -66,6 +68,7 @@ func startOpenAISSEKeepalive(c *gin.Context, interval time.Duration) func() {
 	originalWriter := c.Writer
 	k := &openAICompactSSEKeepalive{
 		writer: originalWriter,
+		failed: openAIWriteFailedFlag(c),
 		stop:   make(chan struct{}),
 	}
 	c.Set(openAICompactSSEKeepaliveKey, k)
@@ -125,11 +128,14 @@ func (k *openAICompactSSEKeepalive) beat() bool {
 	}
 	n, err := k.writer.Write([]byte(": keepalive\n\n"))
 	k.bytes += n
-	if err != nil {
-		k.stopped = true
-		return false
+	if err == nil {
+		err = FlushGatewayResponse(k.writer)
 	}
-	if err := FlushGatewayResponse(k.writer); err != nil {
+	if err != nil {
+		// The account-test writer reuses this heartbeat with its own cancellation.
+		if k.failed != nil {
+			k.failed.Store(true)
+		}
 		k.markStoppedLocked()
 		return false
 	}

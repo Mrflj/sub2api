@@ -117,6 +117,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	ctx, errorScope := withPriorityAttemptScope(ctx, gjson.GetBytes(body, "model").String(), endpoint)
 	defer func() { errorScope.finish(result) }()
 	ctx = s.withOpenAIHTTPBudget(ctx, c)
+	ctx = withOpenAIRetryClient(ctx, c)
 	var finishMeter func(*OpenAIForwardResult, error) error
 	var meterErr error
 	ctx, finishMeter, meterErr = s.beginRegionalMeter(ctx, c, account, body)
@@ -1219,7 +1220,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				return nil, wsErr
 			}
 			streamRejectedEncryptedContent := takeOpenAIStreamInvalidEncryptedContent(c)
-			if (c != nil && c.Writer != nil && c.Writer.Written()) || accelerateHTTPSSE {
+			if (c != nil && c.Writer != nil && c.Writer.Written()) || accelerateHTTPSSE || openAIRetryStopped(ctx) {
 				// 下方的剥离重试在这里不可达，只补记 lineage 供下一轮进场预剥离。
 				if streamRejectedEncryptedContent && codexWSAnchorFromContext(ctx) == nil {
 					markInvalidEncryptedContentLineage("ws", openAIEncryptedAttemptBody(wsReqBody), openAIStreamEncryptedRejection(c))
@@ -1400,8 +1401,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
 	// HTTP 400 and pre-output SSE rejection share one same-account retry.
 	recoverInvalidEncryptedContentHTTP := func(resp *http.Response, rejection []byte) (bool, error) {
-		if isControlledExperiment(ctx) || openAIAgentRecoveryPreservesHistory(ctx) || httpInvalidEncryptedContentRetryTried || ctx.Err() != nil ||
-			(c != nil && c.Request != nil && c.Request.Context().Err() != nil) || openAIStreamClientOutputStarted(c, false) {
+		if isControlledExperiment(ctx) || openAIAgentRecoveryPreservesHistory(ctx) || httpInvalidEncryptedContentRetryTried ||
+			openAIResponsesAttemptError(ctx, c) != nil || openAIStreamClientOutputStarted(c, false) {
 			return false, nil
 		}
 		decoded, decodeErr := ensureReqBody()
@@ -1435,6 +1436,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		return true, nil
 	}
 	for {
+		if err := openAIResponsesAttemptError(ctx, c); err != nil {
+			return nil, err
+		}
 		latest, admissionErr := s.admitOpenAITurn(ctx, c, account, extractOpenAICodexTicketModel(body), body)
 		if admissionErr != nil {
 			return nil, admissionErr
@@ -1493,6 +1497,15 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			return nil, recoveryErr
 		}
 		defer completeAgentRecovery(false) // revoke pending exposure on every early return
+		if err := openAIResponsesAttemptError(ctx, c); err != nil {
+			if headerGuard != nil {
+				headerGuard.close()
+			}
+			if upstreamReq.Body != nil {
+				_ = upstreamReq.Body.Close()
+			}
+			return nil, err
+		}
 		upstreamStart := time.Now()
 		resp, err := func() (*http.Response, error) {
 			stop := s.startOpenAIHeaderWaitKeepalive(c, reqStream)
@@ -1552,6 +1565,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
 			upstreamCode := extractUpstreamErrorCode(respBody)
 			if !isControlledExperiment(ctx) && !openAIAgentRecoveryPreservesHistory(ctx) && !agentTaskRecoveryTried && s.isAgentIdentityAccount(ctx, account) && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, respBody) {
+				if stop := openAIResponsesAttemptError(ctx, c); stop != nil {
+					return nil, stop
+				}
 				agentTaskRecoveryTried = true
 				expectedTaskID := account.GetCredential("task_id")
 				if err := s.recoverAgentIdentityTask(ctx, account, expectedTaskID); err != nil {
@@ -1604,9 +1620,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				}
 				return s.handleErrorResponse(ctx, resp, c, account, body, resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel))
 			}
-			if retryBody, reason, changed, retryErr := normalizeOpenAIResponsesRejectedFieldRetryBody(resp.StatusCode, body, respBody); retryErr != nil {
+			if retryBody, reason, changed, retryErr := openAIResponsesFieldRetry(ctx, c, resp.StatusCode, body, respBody); retryErr != nil {
 				return nil, fmt.Errorf("normalize rejected Responses field retry body: %w", retryErr)
-			} else if !isControlledExperiment(ctx) && changed && rejectedFieldRetryState.Allow(retryBody) {
+			} else if !isControlledExperiment(ctx) && changed && openAIResponsesAttemptError(ctx, c) == nil && rejectedFieldRetryState.Allow(retryBody) {
 				body = retryBody
 				requestView = newOpenAIRequestView(body)
 				reqBody = nil
@@ -1616,6 +1632,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			if retryBody, fallbackModel, retry := s.prepareOpenAICompactFallbackRetry(
 				c, account, requestedModel, body, resp.StatusCode, upstreamMsg, respBody, compactModelFallbackRetried,
 			); retry && !isControlledExperiment(ctx) {
+				if stop := openAIResponsesAttemptError(ctx, c); stop != nil {
+					return nil, stop
+				}
 				s.appendOpenAICompactFallbackRetryOps(c, account, resp, respBody, upstreamMsg, false)
 				fromModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
 				body = retryBody
@@ -1663,6 +1682,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 					shouldDisable,
 					!shouldDisable && account.IsPoolMode() && (account.IsPoolModeRetryableStatus(resp.StatusCode) || isOpenAITransientProcessingError(resp.StatusCode, upstreamMsg, respBody)),
 				)
+			}
+			if stop := openAIResponsesAttemptError(ctx, c); stop != nil {
+				return nil, stop
 			}
 			return s.handleErrorResponse(ctx, resp, c, account, body, resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel))
 		}
@@ -1742,6 +1764,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 					markInvalidEncryptedContentLineage("http", body, openAIStreamEncryptedRejection(c))
 				}
 				if signal, ok := asOpenAICompactFallbackSignal(err); ok {
+					if stop := openAIResponsesAttemptError(ctx, c); stop != nil {
+						return nil, stop
+					}
 					if retryBody, fallbackModel, retry := s.prepareOpenAICompactFallbackRetry(
 						c, account, requestedModel, body, http.StatusBadRequest, signal.message, signal.payload, compactModelFallbackRetried,
 					); retry && !openAIAgentRecoveryPreservesHistory(ctx) {
@@ -1799,6 +1824,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				clientDisconnected = !errors.As(err, &recoveryErr)
 			} else if err != nil {
 				if signal, ok := asOpenAICompactFallbackSignal(err); ok {
+					if stop := openAIResponsesAttemptError(ctx, c); stop != nil {
+						return nil, stop
+					}
 					if retryBody, fallbackModel, retry := s.prepareOpenAICompactFallbackRetry(
 						c, account, requestedModel, body, http.StatusBadRequest, signal.message, signal.payload, compactModelFallbackRetried,
 					); retry && !openAIAgentRecoveryPreservesHistory(ctx) {

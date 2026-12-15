@@ -377,6 +377,9 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	imageCount := 0
 	var imageOutputSizes []string
 	for {
+		if err := openAIResponsesAttemptError(ctx, c); err != nil {
+			return nil, err
+		}
 		actualModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
 		if actualModel == "" {
 			actualModel = reqModel
@@ -409,6 +412,12 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		}
 
 		if err := s.applyOpenAICodexTicket(ctx, account, actualModel, upstreamReq.Header); err != nil {
+			return nil, err
+		}
+		if err := openAIResponsesAttemptError(ctx, c); err != nil {
+			if upstreamReq.Body != nil {
+				_ = upstreamReq.Body.Close()
+			}
 			return nil, err
 		}
 		upstreamStart := time.Now()
@@ -444,14 +453,17 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			if retry := newOpenAIEncryptedContentRetryError(c, account, resp.StatusCode, resp.Header, probeBody, true); retry != nil {
 				return nil, retry
 			}
-			if retryBody, reason, changed, retryErr := normalizeOpenAIResponsesRejectedFieldRetryBody(resp.StatusCode, body, probeBody); retryErr != nil {
+			if retryBody, reason, changed, retryErr := openAIResponsesFieldRetry(ctx, c, resp.StatusCode, body, probeBody); retryErr != nil {
 				return nil, fmt.Errorf("normalize passthrough rejected Responses field retry body: %w", retryErr)
-			} else if changed && rejectedFieldRetryState.Allow(retryBody) {
+			} else if changed && openAIResponsesAttemptError(ctx, c) == nil && rejectedFieldRetryState.Allow(retryBody) {
 				body = retryBody
 				logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Retrying passthrough request after %s (account: %s)", reason, account.Name)
 				continue
 			}
 			if !agentTaskRecoveryTried && s.isAgentIdentityAccount(ctx, account) && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, probeBody) {
+				if stop := openAIResponsesAttemptError(ctx, c); stop != nil {
+					return nil, stop
+				}
 				agentTaskRecoveryTried = true
 				expectedTaskID := account.GetCredential("task_id")
 				if recoveryErr := s.recoverAgentIdentityTask(ctx, account, expectedTaskID); recoveryErr != nil {
@@ -463,6 +475,9 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			if retryBody, fallbackModel, retry := s.prepareOpenAICompactFallbackRetry(
 				c, account, requestedModel, body, resp.StatusCode, upstreamMsg, probeBody, compactModelFallbackRetried,
 			); retry {
+				if stop := openAIResponsesAttemptError(ctx, c); stop != nil {
+					return nil, stop
+				}
 				s.appendOpenAICompactFallbackRetryOps(c, account, resp, probeBody, upstreamMsg, true)
 				fromModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
 				body = retryBody
@@ -482,6 +497,9 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			// probeBody 已在上方任务探测时读取过一次，直接复用避免重复读取。
 			if shouldFailoverOpenAIPassthroughResponse(account, resp.StatusCode, probeBody) {
 				return nil, s.handleFailoverErrorResponsePassthrough(ctx, resp, c, account, body, probeBody)
+			}
+			if stop := openAIResponsesAttemptError(ctx, c); stop != nil {
+				return nil, stop
 			}
 			return nil, s.handleErrorResponsePassthrough(ctx, resp, c, account, body, probeBody)
 		}
@@ -511,15 +529,19 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				return nil, handleOpenAIHTTPPhaseError(c, account, phaseErr)
 			}
 			if handleErr != nil {
-				if retryBody, fallbackModel, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
-					c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
-				); retry {
-					body = retryBody
-					upstreamPassthroughModel = fallbackModel
-					compactModelFallbackRetried = true
-					continue
-				}
 				if signal, ok := asOpenAICompactFallbackSignal(handleErr); ok {
+					if stop := openAIResponsesAttemptError(ctx, c); stop != nil {
+						_ = resp.Body.Close()
+						return nil, stop
+					}
+					if retryBody, fallbackModel, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
+						c, account, requestedModel, body, signal, compactModelFallbackRetried, resp,
+					); retry {
+						body = retryBody
+						upstreamPassthroughModel = fallbackModel
+						compactModelFallbackRetried = true
+						continue
+					}
 					_ = resp.Body.Close()
 					compactResp, compactBody := openAICompactFallbackErrorResponse(resp, signal)
 					if shouldFailoverOpenAIPassthroughResponse(account, compactResp.StatusCode, compactBody) {
@@ -560,15 +582,19 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				return nil, handleOpenAIHTTPPhaseError(c, account, phaseErr)
 			}
 			if handleErr != nil {
-				if retryBody, fallbackModel, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
-					c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
-				); retry {
-					body = retryBody
-					upstreamPassthroughModel = fallbackModel
-					compactModelFallbackRetried = true
-					continue
-				}
 				if signal, ok := asOpenAICompactFallbackSignal(handleErr); ok {
+					if stop := openAIResponsesAttemptError(ctx, c); stop != nil {
+						_ = resp.Body.Close()
+						return nil, stop
+					}
+					if retryBody, fallbackModel, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
+						c, account, requestedModel, body, signal, compactModelFallbackRetried, resp,
+					); retry {
+						body = retryBody
+						upstreamPassthroughModel = fallbackModel
+						compactModelFallbackRetried = true
+						continue
+					}
 					_ = resp.Body.Close()
 					compactResp, compactBody := openAICompactFallbackErrorResponse(resp, signal)
 					if shouldFailoverOpenAIPassthroughResponse(account, compactResp.StatusCode, compactBody) {

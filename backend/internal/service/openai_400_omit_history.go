@@ -34,8 +34,8 @@ func (s *OpenAIGatewayService) prepareOpenAI400HistoryRecovery(ctx context.Conte
 		}
 		return ctx, body, false
 	}
-	if isControlledExperiment(ctx) || ctx.Err() != nil || c == nil || c.Request == nil ||
-		(c.Request != nil && c.Request.Context().Err() != nil) || openAIStreamClientOutputStarted(c, false) {
+	if isControlledExperiment(ctx) || c == nil || c.Request == nil ||
+		openAIResponsesAttemptError(ctx, c) != nil || openAIStreamClientOutputStarted(c, false) {
 		return refuse("canceled_or_output_started")
 	}
 	if d.Applied || attempts >= 3 {
@@ -80,7 +80,7 @@ func (s *OpenAIGatewayService) prepareOpenAI400HistoryRecovery(ctx context.Conte
 	if !changed {
 		return refuse("no_eligible_history")
 	}
-	if ctx.Err() != nil || (c.Request != nil && c.Request.Context().Err() != nil) {
+	if openAIResponsesAttemptError(ctx, c) != nil {
 		return refuse("canceled_or_output_started")
 	}
 	r.delivery.finish(false)

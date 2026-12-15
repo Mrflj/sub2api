@@ -56,9 +56,16 @@ func APIKeySlotLeaseLost(ctx context.Context) bool {
 	return errors.Is(context.Cause(owner.ctx), ErrAPIKeySlotLeaseLost)
 }
 
+// The original client signal vetoes new attempts only. It must not cancel
+// an in-flight transport or replace the admission owner's lease-loss cause.
+type upstreamClientDoneKey struct{}
+
 // Detach client cancellation, but never detach the capacity owner's stop signal.
 func detachAPIKeyUpstreamContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	base := context.WithoutCancel(ctx)
+	if done := ctx.Done(); done != nil && ctx.Value(upstreamClientDoneKey{}) == nil {
+		base = context.WithValue(base, upstreamClientDoneKey{}, done)
+	}
 	owner, ok := apiKeyAdmissionOwnerFromContext(ctx)
 	if !ok {
 		return base, func() {}

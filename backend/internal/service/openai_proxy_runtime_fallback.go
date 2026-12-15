@@ -22,6 +22,7 @@ type runtimeProxyEgress struct {
 	url       string
 	proxyID   int64 // zero explicitly means direct, not the account's bound proxy
 	proxyName string
+	replay    bool
 }
 
 // A request-local cursor shares the lookup/cycle budget across all attempts.
@@ -46,7 +47,7 @@ func newRuntimeProxyFallbackChain(primary *Proxy) *runtimeProxyFallbackChain {
 }
 
 func (chain *runtimeProxyFallbackChain) next(ctx context.Context, s *OpenAIGatewayService) (runtimeProxyEgress, bool) {
-	for chain.current != nil && ctx.Err() == nil {
+	for chain.current != nil && !openAIRetryStopped(ctx) {
 		current := chain.current
 		chain.current = nil
 		switch current.FallbackMode {
@@ -163,6 +164,14 @@ func (s *OpenAIGatewayService) doOpenAIProxyAttempt(req *http.Request, account *
 	if err = s.fenceAuthConnectionEgress(req.Context(), req, account); err != nil {
 		return nil, err
 	}
+	// RPM admission and egress fencing can block after the body was rebuilt.
+	// Keep detached first sends on other adapters unchanged.
+	if (target.replay || req.Context().Value(openAIRetryClientKey{}) != nil) && openAIRetryStopped(req.Context()) {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, context.Canceled
+	}
 	if s.pluginManager != nil && !account.OpenAIRequestProxyEnabled() && account.AuthConnectionID == "" && !s.codexTicketRequestBound(req, account) {
 		resp, handled, err := s.pluginManager.RoundTripOpenAIOAuth(req.Context(), req, target.url, account)
 		if handled {
@@ -220,7 +229,7 @@ func (s *OpenAIGatewayService) doUpstreamWithProxyFallback(ctx context.Context, 
 	for {
 		resp, err, unsent := s.doOpenAIProxyAttemptWithTrace(attemptReq, account, target)
 		if err == nil || resp != nil || !unsent || target.proxyID == 0 ||
-			ctx.Err() != nil || req.Context().Err() != nil || req.GetBody == nil ||
+			openAIRetryStopped(ctx) || req.Context().Err() != nil || req.GetBody == nil ||
 			!classifyUpstreamTransportError(err).Persistent {
 			return resp, err
 		}
@@ -231,11 +240,19 @@ func (s *OpenAIGatewayService) doUpstreamWithProxyFallback(ctx context.Context, 
 			return resp, err
 		}
 		next, ok := chain.next(ctx, s)
-		if !ok {
+		if !ok || openAIRetryStopped(ctx) {
 			return resp, err
 		}
 		retry, cloneErr := cloneUpstreamRequestForRetry(req.Context(), req)
 		if cloneErr != nil {
+			return resp, err
+		}
+		// Both lookup and GetBody can block. Never submit a newly rewound
+		// request if the client disconnected while either was running.
+		if openAIRetryStopped(ctx) || retry.Context().Err() != nil {
+			if retry.Body != nil {
+				_ = retry.Body.Close()
+			}
 			return resp, err
 		}
 		logger.L().With(zap.String("component", "service.openai_gateway")).Warn(
@@ -247,6 +264,7 @@ func (s *OpenAIGatewayService) doUpstreamWithProxyFallback(ctx context.Context, 
 			zap.Bool("fallback_direct", next.proxyID == 0),
 			zap.String("reason", "persistent_connection_failure_before_http"),
 		)
+		next.replay = true
 		attemptReq, target = retry, next
 	}
 }
