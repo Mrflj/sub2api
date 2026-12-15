@@ -36,7 +36,6 @@ func (s *OpenAIGatewayService) resolveOpenAIHTTPWSSSEDecision(
 		account.IsOpenAIOAuthWSSSEAccelerationEnabled() && !account.IsOpenAIPassthroughEnabled() &&
 		c.Request != nil && c.Request.Method == http.MethodPost &&
 		strings.HasSuffix(strings.TrimRight(c.Request.URL.Path, "/"), "/responses") &&
-		!isOpenAINativeCompactionV2(c) && // explicit HTTP checkpoints must be validated before delivery
 		!isOpenAICompatMessagesBridgeBody(body) &&
 		gjson.GetBytes(body, "stream").Type == gjson.True &&
 		strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String()) == "" &&

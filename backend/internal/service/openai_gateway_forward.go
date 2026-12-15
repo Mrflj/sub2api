@@ -1396,7 +1396,6 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	httpInvalidEncryptedContentRetryTried := false
 	nativeHTTPAttempts := 0
 	compactModelFallbackRetried := false
-	compactResultRetried := false
 	agentTaskRecoveryTried := false
 	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
 	// HTTP 400 and pre-output SSE rejection share one same-account retry.
@@ -1666,17 +1665,6 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				)
 			}
 			return s.handleErrorResponse(ctx, resp, c, account, body, resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel))
-		}
-		if reqStream && account.Platform == PlatformOpenAI && isOpenAINativeCompactionV2(c) {
-			retry, checkErr := s.checkNativeCompact(ctx, c, account, resp, compactResultRetried, false, startTime, originalModel, reasoningEffortValue)
-			if checkErr != nil {
-				return nil, checkErr
-			}
-			if retry {
-				completeAgentRecovery(false)
-				compactResultRetried = true
-				continue
-			}
 		}
 		defer func() { _ = resp.Body.Close() }()
 

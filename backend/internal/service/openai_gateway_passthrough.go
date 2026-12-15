@@ -367,12 +367,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 
 	agentTaskRecoveryTried := false
 	compactModelFallbackRetried := false
-	compactResultRetried := false
 	execScopes := codexExecForRequest(c)
-	effort := ""
-	if reasoningEffort != nil {
-		effort = *reasoningEffort
-	}
 	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
 	var resp *http.Response
 	var usage *OpenAIUsage
@@ -491,16 +486,6 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			return nil, s.handleErrorResponsePassthrough(ctx, resp, c, account, body, probeBody)
 		}
 
-		if reqStream && account.Platform == PlatformOpenAI && isOpenAINativeCompactionV2(c) {
-			retry, checkErr := s.checkNativeCompact(ctx, c, account, resp, compactResultRetried, true, startTime, reqModel, effort)
-			if checkErr != nil {
-				return nil, checkErr
-			}
-			if retry {
-				compactResultRetried = true
-				continue
-			}
-		}
 		if mapping, ok := openAIResponsesClientToolMapping(c); (ok || len(execScopes) > 0) && isEventStreamResponse(resp.Header) {
 			maxLineSize := defaultMaxLineSize
 			if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
@@ -517,6 +502,10 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		}
 
 		if reqStream {
+			effort := ""
+			if reasoningEffort != nil {
+				effort = *reasoningEffort
+			}
 			result, handleErr := s.handleStreamingResponsePassthroughWithImage(ctx, resp, c, account, startTime, reqModel, upstreamPassthroughModel, imageBillingModel, effort)
 			if phaseErr := openAIHTTPPhaseError(resp); phaseErr != nil {
 				return nil, handleOpenAIHTTPPhaseError(c, account, phaseErr)
@@ -2479,7 +2468,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 	}
 	documentScanner := newOpenAISSEReadPump(resp.Body, maxLineSize)
 	defer documentScanner.Close()
-	if _, replay := resp.Body.(nativeCompactReplay); !replay && account != nil && account.Platform == PlatformOpenAI {
+	if account != nil && account.Platform == PlatformOpenAI {
 		effort := ""
 		if len(reasoningEfforts) > 0 {
 			effort = reasoningEfforts[0]

@@ -62,7 +62,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		observer = beginUpstreamResponseModelObservation(c)
 	}
 	firstOutputTimeout := time.Duration(0)
-	if _, replay := resp.Body.(nativeCompactReplay); !replay && account != nil && account.Platform == PlatformOpenAI {
+	if account != nil && account.Platform == PlatformOpenAI {
 		firstOutputTimeout = s.openAIFirstOutputTimeout(reasoningEffort)
 	}
 	guardFirstOutput := firstOutputTimeout > 0
@@ -2755,7 +2755,21 @@ func (r *responsesStreamOutputItems) BuildOutput() ([]byte, bool) {
 	return encoded, true
 }
 
+var (
+	sseResponseCompletedBytes  = []byte("response.completed")
+	sseResponseDoneBytes       = []byte("response.done")
+	sseResponseIncompleteBytes = []byte("response.incomplete")
+	sseResponseCancelBytes     = []byte("response.cancel")
+)
+
 func normalizeResponsesStreamingTerminalOutput(data []byte, acc *apicompat.BufferedResponseAccumulator, doneItems *responsesStreamOutputItems, imageOutputs []json.RawMessage) ([]byte, bool) {
+	if len(data) == 0 ||
+		(!bytes.Contains(data, sseResponseCompletedBytes) &&
+			!bytes.Contains(data, sseResponseDoneBytes) &&
+			!bytes.Contains(data, sseResponseIncompleteBytes) &&
+			!bytes.Contains(data, sseResponseCancelBytes) && bytes.IndexByte(data, '\\') < 0) {
+		return data, false
+	}
 	eventType := strings.TrimSpace(gjson.GetBytes(data, "type").String())
 	switch eventType {
 	case "response.completed", "response.done", "response.incomplete", "response.cancelled", "response.canceled":
@@ -2766,31 +2780,7 @@ func normalizeResponsesStreamingTerminalOutput(data []byte, acc *apicompat.Buffe
 	output := gjson.GetBytes(data, "response.output")
 	hasAccumulatedOutput := (acc != nil && acc.HasContent()) || len(imageOutputs) > 0 || doneItems.HasItems()
 	if output.Exists() && output.IsArray() {
-		terminal := output.Array()
-		terminalCount := len(terminal)
-		// Item counts cannot distinguish a checkpoint from an ordinary message.
-		// Keep terminal extensions; only supplement an unambiguous missing item.
-		if terminalCount > 0 && doneItems.HasItems() {
-			for _, item := range terminal {
-				if isResponsesCompactionItemType(item.Get("type").String()) {
-					return data, false
-				}
-			}
-			var checkpoint json.RawMessage
-			for _, item := range doneItems.items {
-				if isResponsesCompactionItemType(gjson.GetBytes(item, "type").String()) {
-					if checkpoint != nil {
-						return data, false
-					}
-					checkpoint = item
-				}
-			}
-			if checkpoint != nil {
-				if updated, err := sjson.SetRawBytes(data, "response.output.-1", checkpoint); err == nil {
-					return updated, true
-				}
-			}
-		}
+		terminalCount := len(output.Array())
 		// A terminal output carrying at least as many items as the stream
 		// reported is left untouched. Carrying fewer means the terminal
 		// dropped items the stream already reported as done, and those

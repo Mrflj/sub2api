@@ -20,9 +20,9 @@ import (
 
 type nativeCompactFixture struct {
 	service.HTTPUpstream
-	replies []string
-	ids     []int64
-	bodies  [][]byte
+	reply  string
+	ids    []int64
+	bodies [][]byte
 }
 
 func (u *nativeCompactFixture) Do(req *http.Request, _ string, id int64, _ int) (*http.Response, error) {
@@ -32,12 +32,12 @@ func (u *nativeCompactFixture) Do(req *http.Request, _ string, id int64, _ int) 
 	}
 	u.ids = append(u.ids, id)
 	u.bodies = append(u.bodies, b)
-	i := min(len(u.ids), len(u.replies)) - 1
-	return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(u.replies[i]))}, nil
+	return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(u.reply))}, nil
 }
 
 func TestNativeCompactionContractHTTP(t *testing.T) {
 	const cmp = `{"type":"compaction","id":"cmp_fixture","encrypted_content":"opaque-fixture"}`
+	const summary = `{"type":"compaction_summary","summary":"resume here"}`
 	const msg = `{"type":"message","id":"msg_echo","role":"assistant","content":[{"type":"output_text","text":"OK"}]}`
 	const user = `{"type":"message","role":"user","content":"track fixture-724"}`
 	const rs = `{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"r-fixture"}`
@@ -65,20 +65,23 @@ func TestNativeCompactionContractHTTP(t *testing.T) {
 		for _, pass := range []bool{false, true} {
 			for _, tc := range []struct {
 				name, in string
-				replies  []string
+				reply    string
 				want     string
 			}{
-				{"valid", compact, []string{valid}, "compact"},
-				{"one_retry", compact, []string{ok, valid}, "compact"},
-				{"persistent_invalid", compact, []string{ok, ok}, "error"},
-				{"done_only", compact, []string{evt(0, cmp) + terminal(msg)}, "compact"},
-				{"terminal_only", compact, []string{evt(0, rs) + evt(1, msg) + terminal(cmp)}, "compact"},
-				{"ordinary_ok", cmp + "," + user, []string{ok}, "ordinary"},
-				{"wrapped_exec", cmp + "," + user, []string{evt(0, tool(wrapped)) + terminal(tool(wrapped))}, "exec"},
-				{"function_exec", cmp + "," + user, []string{evt(0, function) + terminal(function)}, "exec"},
+				{"valid", compact, valid, "compact"},
+				{"compact_ok", compact, ok, "ordinary"},
+				{"plaintext_summary", compact, terminal(summary), "summary"},
+				{"conflicting_ids", compact, evt(0, cmp) + terminal(strings.Replace(cmp, "cmp_fixture", "cmp_other", 1)), "conflict"},
+				{"multiple_checkpoints", compact, terminal(cmp + "," + cmp), "multiple"},
+				{"done_only", compact, evt(0, cmp) + terminal(msg), "done_only"},
+				{"terminal_only", compact, terminal(cmp), "terminal_only"},
+				{"shorter_terminal", compact, evt(0, rs) + evt(1, msg) + terminal(cmp), "shorter"},
+				{"ordinary_ok", cmp + "," + user, ok, "ordinary"},
+				{"wrapped_exec", cmp + "," + user, evt(0, tool(wrapped)) + terminal(tool(wrapped)), "exec"},
+				{"function_exec", cmp + "," + user, evt(0, function) + terminal(function), "exec"},
 			} {
 				t.Run(fmt.Sprintf("%s/passthrough=%t/%s", accountType, pass, tc.name), func(t *testing.T) {
-					u := &nativeCompactFixture{replies: tc.replies}
+					u := &nativeCompactFixture{reply: tc.reply}
 					h := newOpenAIResponsesFailoverTestHandler(t, u, service.Account{ID: 1, Platform: service.PlatformOpenAI, Type: accountType, Status: service.StatusActive, Schedulable: true, Credentials: map[string]any{"api_key": "synthetic", "access_token": "synthetic"}, Extra: map[string]any{"openai_passthrough": pass, "openai_responses_supported": true}})
 					model := "gpt-6.2-sol"
 					b := `{"model":"` + model + `","store":false,"stream":true,"instructions":"finish the task","reasoning":{"effort":"high"},"tools":` + tools + `,"input":[` + tc.in + `]}`
@@ -93,16 +96,9 @@ func TestNativeCompactionContractHTTP(t *testing.T) {
 					c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 100})
 					h.Responses(c)
 
-					require.Len(t, u.ids, len(tc.replies), w.Body.String())
-					for i, id := range u.ids {
-						require.Equal(t, int64(1), id)
-						require.JSONEq(t, string(u.bodies[0]), string(u.bodies[i]))
-					}
-					if tc.want == "error" {
-						require.Equal(t, http.StatusBadGateway, w.Code, w.Body.String())
-						require.NotContains(t, w.Body.String(), "response.completed")
-						require.Contains(t, w.Body.String(), "compaction")
-						return
+					require.Equal(t, []int64{1}, u.ids, w.Body.String())
+					if tc.in == compact {
+						require.True(t, service.HasCompactionTriggerInInput(u.bodies[0]))
 					}
 					require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 					var final, done gjson.Result
@@ -128,11 +124,30 @@ func TestNativeCompactionContractHTTP(t *testing.T) {
 					case "compact":
 						require.Equal(t, 1, checkpoints)
 						require.Equal(t, "opaque-fixture", final.Get(`output.#(type=="compaction").encrypted_content`).String())
-						if tc.name == "one_retry" {
-							require.NotContains(t, w.Body.String(), "msg_echo")
+					case "done_only":
+						require.Equal(t, 1, checkpoints)
+						require.JSONEq(t, "["+msg+"]", final.Get("output").Raw)
+					case "terminal_only":
+						require.Zero(t, checkpoints)
+						require.JSONEq(t, "["+cmp+"]", final.Get("output").Raw)
+					case "shorter":
+						// Upstream only rebuilds short terminals in normal forwarding.
+						require.Zero(t, checkpoints)
+						if pass {
+							require.JSONEq(t, "["+cmp+"]", final.Get("output").Raw)
+						} else {
+							require.JSONEq(t, "["+rs+","+msg+"]", final.Get("output").Raw)
 						}
 					case "ordinary":
 						require.Equal(t, "OK", final.Get("output.0.content.0.text").String())
+						require.Zero(t, checkpoints)
+					case "summary":
+						require.JSONEq(t, summary, final.Get("output.0").Raw)
+					case "conflict":
+						require.Equal(t, "cmp_fixture", done.Get("id").String())
+						require.Equal(t, "cmp_other", final.Get("output.0.id").String())
+					case "multiple":
+						require.JSONEq(t, "["+cmp+","+cmp+"]", final.Get("output").Raw)
 					case "exec":
 						for _, call := range []gjson.Result{done, final.Get("output.0")} {
 							require.Equal(t, "custom_tool_call", call.Get("type").String())
