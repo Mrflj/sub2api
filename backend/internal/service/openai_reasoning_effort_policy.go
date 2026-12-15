@@ -30,8 +30,10 @@ var openAIReasoningEffortValues = []string{"minimal", "low", "medium", "high", "
 var anthropicReasoningEffortValues = []string{"low", "medium", "high", "xhigh", "max"}
 
 func normalizeReasoningEffortMappingSource(raw string) string {
-	if strings.EqualFold(strings.TrimSpace(raw), "none") {
-		return "none"
+	// Both spellings are request-only, not ranked efforts or forwarding targets.
+	switch value := strings.ToLower(strings.TrimSpace(raw)); value {
+	case "none", "disabled":
+		return value
 	}
 	return NormalizeMaxReasoningEffort(raw)
 }
@@ -359,15 +361,22 @@ func NormalizeReasoningEffortMappings(platform string, raw []ReasoningEffortMapp
 		if len(from) > maxReasoningEffortValueLen || len(to) > maxReasoningEffortValueLen {
 			return nil, fmt.Errorf("reasoning effort mapping %d values cannot exceed %d characters", i+1, maxReasoningEffortValueLen)
 		}
-		if from != "none" {
+		switch from {
+		case "disabled":
+			if platform != PlatformOpenAI && platform != PlatformComposite {
+				return nil, fmt.Errorf("reasoning effort mapping %d source: disabled is only supported for OpenAI accounts in openai or composite groups", i+1)
+			}
+		case "none":
+			if len(reasoningEffortValuesForPlatform(platform)) == 0 {
+				return nil, fmt.Errorf(
+					"reasoning effort mapping %d source: reasoning effort policy is only supported for platforms %q, %q, and %q",
+					i+1, PlatformAnthropic, PlatformOpenAI, PlatformComposite,
+				)
+			}
+		default:
 			if _, err := normalizeMaxReasoningEffortForPlatform(platform, from); err != nil {
 				return nil, fmt.Errorf("reasoning effort mapping %d source: %w", i+1, err)
 			}
-		} else if len(reasoningEffortValuesForPlatform(platform)) == 0 {
-			return nil, fmt.Errorf(
-				"reasoning effort mapping %d source: reasoning effort policy is only supported for platforms %q and %q",
-				i+1, PlatformOpenAI, PlatformComposite,
-			)
 		}
 		if to != ReasoningEffortMappingDeny {
 			if _, err := normalizeMaxReasoningEffortForPlatform(platform, to); err != nil {
@@ -458,9 +467,22 @@ func WithOpenAIReasoningEffortPolicy(ctx context.Context, maxEffort string, mapp
 // WithOpenAIReasoningEffortPolicyForMessages preserves ordinary bridge defaults,
 // but retains ceilings and none mappings for explicitly disabled thinking.
 func WithOpenAIReasoningEffortPolicyForMessages(ctx context.Context, body []byte, maxEffort string, mappings []ReasoningEffortMapping, overLimit string, requestModels ...string) context.Context {
+	disabled := gjson.GetBytes(body, "thinking.type").String() == "disabled"
+	if disabled && len(mappings) > 0 {
+		// The GPT bridge converts disabled thinking to none. Resolve the original
+		// preference first, without matching a literal none or remapping twice.
+		model := firstNonEmpty(requestModels...)
+		if model == "" {
+			model = gjson.GetBytes(body, "model").String()
+		}
+		if rule, ok := selectReasoningEffortMapping(mappings, "disabled", model); ok {
+			bridgeRule := []ReasoningEffortMapping{{From: "none", To: rule.To}}
+			return WithOpenAIReasoningEffortPolicy(ctx, maxEffort, bridgeRule, overLimit, model)
+		}
+	}
 	effort := gjson.GetBytes(body, "output_config.effort")
 	if effort.Type != gjson.String || strings.TrimSpace(effort.String()) == "" {
-		if gjson.GetBytes(body, "thinking.type").String() != "disabled" {
+		if !disabled {
 			maxEffort = ""
 		}
 		noneMappings := make([]ReasoningEffortMapping, 0, len(mappings))

@@ -263,6 +263,46 @@ func TestAnthropicReasoningEffortPolicyForConcreteAndCompositeTargets(t *testing
 	require.Equal(t, body, got)
 }
 
+func TestDisabledReasoningEffortOnlyForOpenAITarget(t *testing.T) {
+	for _, group := range []string{service.PlatformOpenAI, service.PlatformComposite, service.PlatformAnthropic} {
+		for _, target := range []string{service.PlatformOpenAI, service.PlatformAnthropic, service.PlatformGrok} {
+			if group != service.PlatformComposite && target != group {
+				continue
+			}
+			t.Run(group+"/"+target, func(t *testing.T) {
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest("POST", "/v1/responses", nil)
+				if group == service.PlatformComposite {
+					c.Request = c.Request.WithContext(service.WithResolvedTargetPlatform(c.Request.Context(), target))
+				}
+				key := &service.APIKey{Group: &service.Group{Platform: group, ReasoningEffortMappings: []service.ReasoningEffortMapping{
+					{From: "disabled", To: "low"}, {From: "high", To: "medium"},
+				}}}
+				body := []byte(`{"model":"public-alias","reasoning":{"effort":"disabled"}}`)
+				got, changed, err := applyOpenAIReasoningEffortPolicyForRequest(c, key, body)
+				require.NoError(t, err)
+				require.Equal(t, target == service.PlatformOpenAI, changed)
+				if target == service.PlatformOpenAI {
+					require.Equal(t, "low", gjson.GetBytes(got, "reasoning.effort").String())
+				} else {
+					require.Equal(t, body, got)
+				}
+				if target == service.PlatformAnthropic {
+					body = []byte(`{"thinking":{"type":"disabled"},"output_config":{"effort":"disabled"}}`)
+					got, changed, err = applyAnthropicReasoningEffortPolicyForRequest(c, key, body)
+					require.NoError(t, err)
+					require.False(t, changed)
+					require.Equal(t, body, got)
+					got, _, err = applyAnthropicReasoningEffortPolicyForRequest(c, key, []byte(`{"output_config":{"effort":"high"}}`))
+					require.NoError(t, err)
+					require.Equal(t, "medium", gjson.GetBytes(got, "output_config.effort").String())
+				}
+				require.Equal(t, "disabled", key.Group.ReasoningEffortMappings[0].From)
+			})
+		}
+	}
+}
+
 func TestAnthropicCompositePolicyClampsUnsupportedMinimalToLow(t *testing.T) {
 	maxEffort, mappings := anthropicCompatibleReasoningEffortPolicy("minimal", []service.ReasoningEffortMapping{{From: "max", To: "minimal"}})
 	require.Equal(t, "low", maxEffort)

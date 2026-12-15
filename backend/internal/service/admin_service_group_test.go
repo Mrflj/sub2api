@@ -1070,6 +1070,13 @@ func TestAdminService_UpdateGroup_ReasoningEffortMappingsTriState(t *testing.T) 
 			want: []ReasoningEffortMapping{{From: "xhigh", To: "high"}},
 		},
 		{
+			name: "disabled and none are stored independently",
+			input: &UpdateGroupInput{ReasoningEffortMappings: &[]ReasoningEffortMapping{
+				{From: " DISABLED ", To: "LOW"}, {From: "none", To: "medium"},
+			}},
+			want: []ReasoningEffortMapping{{From: "disabled", To: "low"}, {From: "none", To: "medium"}},
+		},
+		{
 			name: "model scoped mappings are canonicalized independently",
 			input: func() *UpdateGroupInput {
 				replacement := []ReasoningEffortMapping{

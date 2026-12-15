@@ -54,13 +54,18 @@ export function reasoningEffortOptionsForPlatform(platform: GroupPlatform) {
   }));
 }
 
+function reasoningEffortSourcesForPlatform(platform: GroupPlatform): string[] {
+  if (!supportsReasoningEffortPolicyPlatform(platform)) return [];
+  const sources = platform === "openai" || platform === "composite"
+    ? ["none", "disabled"]
+    : ["none"];
+  return [...sources, ...reasoningEffortValuesForPlatform(platform)];
+}
+
 export function reasoningEffortSourceOptionsForPlatform(
   platform: GroupPlatform,
 ) {
-  return (supportsReasoningEffortPolicyPlatform(platform)
-    ? ["none", ...reasoningEffortValuesForPlatform(platform)]
-    : []
-  ).map((value) => ({ value, label: value }));
+  return reasoningEffortSourcesForPlatform(platform).map((value) => ({ value, label: value }));
 }
 
 export function reasoningEffortTargetOptionsForPlatform(
@@ -91,10 +96,9 @@ export function normalizeReasoningEffortSourceForPlatform(
   value: string | null | undefined,
 ): string {
   const normalized = value?.trim().toLowerCase() ?? "";
-  return supportsReasoningEffortPolicyPlatform(platform) &&
-    normalized === "none"
-    ? "none"
-    : normalizeReasoningEffortForPlatform(platform, value);
+  return reasoningEffortSourcesForPlatform(platform).includes(normalized)
+    ? normalized
+    : "";
 }
 
 export function normalizeReasoningEffortTargetForPlatform(

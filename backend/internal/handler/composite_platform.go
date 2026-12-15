@@ -99,13 +99,20 @@ func anthropicCompatibleReasoningEffortPolicy(maxEffort string, mappings []servi
 	} else if service.NormalizeMaxReasoningEffort(maxEffort) == "ultra" {
 		maxEffort = "max"
 	}
-	normalizedMappings := append([]service.ReasoningEffortMapping(nil), mappings...)
-	for i := range normalizedMappings {
-		if service.NormalizeMaxReasoningEffort(normalizedMappings[i].To) == "minimal" {
-			normalizedMappings[i].To = "low"
-		} else if service.NormalizeMaxReasoningEffort(normalizedMappings[i].To) == "ultra" {
-			normalizedMappings[i].To = "max"
+	normalizedMappings := make([]service.ReasoningEffortMapping, 0, len(mappings))
+	for _, mapping := range mappings {
+		// Composite groups share rules across routes. Never apply the GPT-only
+		// disabled source to Claude, even for OpenAI-shaped requests.
+		if strings.EqualFold(strings.TrimSpace(mapping.From), "disabled") {
+			continue
 		}
+		switch service.NormalizeMaxReasoningEffort(mapping.To) {
+		case "minimal":
+			mapping.To = "low"
+		case "ultra":
+			mapping.To = "max"
+		}
+		normalizedMappings = append(normalizedMappings, mapping)
 	}
 	return maxEffort, normalizedMappings
 }
