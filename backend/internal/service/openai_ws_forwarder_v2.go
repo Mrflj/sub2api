@@ -603,6 +603,10 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	needModelReplace := clientModel != ""
 	bufferedStreamEvents := make([][]byte, 0, 4)
 	flushEarlyEvents := reqStream && decision.Reason == openAIOAuthWSSSEAccelerationReason
+	var execStream *codexExecStream
+	if scopes := codexExecForRequest(c); flushEarlyEvents && len(scopes) > 0 {
+		execStream = &codexExecStream{scopes: scopes, pending: make(map[int64]*codexExecCall)}
+	}
 	bufferedControlMetadataBytes := 0
 	eventCount := 0
 	tokenEventCount := 0
@@ -1089,7 +1093,20 @@ readLoop:
 				}
 			} else {
 				flushBufferedStreamEvents(eventType)
-				emitStreamMessage(message, isTerminalEvent || flushEarlyEvents)
+				if execStream != nil {
+					// Same client contract as the native HTTP path. Restore only at
+					// delivery, after upstream usage and failure classification.
+					frames, err := execStream.restore(message, nil)
+					if err != nil {
+						lease.MarkBroken()
+						return partialResultWithUsage(), err
+					}
+					for _, frame := range frames {
+						emitStreamMessage(frame.payload, true)
+					}
+				} else {
+					emitStreamMessage(message, isTerminalEvent || flushEarlyEvents)
+				}
 			}
 		} else {
 			if responseField.Exists() && responseField.Type == gjson.JSON {

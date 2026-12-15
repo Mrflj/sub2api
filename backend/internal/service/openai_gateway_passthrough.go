@@ -367,6 +367,12 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 
 	agentTaskRecoveryTried := false
 	compactModelFallbackRetried := false
+	compactResultRetried := false
+	execScopes := codexExecForRequest(c)
+	effort := ""
+	if reasoningEffort != nil {
+		effort = *reasoningEffort
+	}
 	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
 	var resp *http.Response
 	var usage *OpenAIUsage
@@ -485,12 +491,22 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			return nil, s.handleErrorResponsePassthrough(ctx, resp, c, account, body, probeBody)
 		}
 
-		if mapping, ok := openAIResponsesClientToolMapping(c); ok && isEventStreamResponse(resp.Header) {
+		if reqStream && account.Platform == PlatformOpenAI && isOpenAINativeCompactionV2(c) {
+			retry, checkErr := s.checkNativeCompact(ctx, c, account, resp, compactResultRetried, true, startTime, reqModel, effort)
+			if checkErr != nil {
+				return nil, checkErr
+			}
+			if retry {
+				compactResultRetried = true
+				continue
+			}
+		}
+		if mapping, ok := openAIResponsesClientToolMapping(c); (ok || len(execScopes) > 0) && isEventStreamResponse(resp.Header) {
 			maxLineSize := defaultMaxLineSize
 			if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
 				maxLineSize = s.cfg.Gateway.MaxLineSize
 			}
-			resp.Body = newGrokResponsesClientToolStreamBody(resp.Body, mapping, maxLineSize)
+			resp.Body = newResponsesToolStream(resp.Body, mapping, execScopes, maxLineSize)
 		}
 
 		// x-codex-turn-state 溯源：下游回传由 writeOpenAIPassthroughResponseHeaders
@@ -501,10 +517,6 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		}
 
 		if reqStream {
-			effort := ""
-			if reasoningEffort != nil {
-				effort = *reasoningEffort
-			}
 			result, handleErr := s.handleStreamingResponsePassthroughWithImage(ctx, resp, c, account, startTime, reqModel, upstreamPassthroughModel, imageBillingModel, effort)
 			if phaseErr := openAIHTTPPhaseError(resp); phaseErr != nil {
 				return nil, handleOpenAIHTTPPhaseError(c, account, phaseErr)
@@ -2467,7 +2479,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 	}
 	documentScanner := newOpenAISSEReadPump(resp.Body, maxLineSize)
 	defer documentScanner.Close()
-	if account != nil && account.Platform == PlatformOpenAI {
+	if _, replay := resp.Body.(nativeCompactReplay); !replay && account != nil && account.Platform == PlatformOpenAI {
 		effort := ""
 		if len(reasoningEfforts) > 0 {
 			effort = reasoningEfforts[0]
@@ -2722,12 +2734,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 				semanticOutputSeen = true
 				budgetProgressPending = true
 			}
-			// OpenAI Responses streams that terminate with an empty
-			// response.completed (no output, no usage, no error, nothing sent
-			// to the client) are silent upstream refusals: fail over instead of
-			// recording a successful 0/0 usage turn (issue #5009).
+			// Do not fail over while draining usage for a disconnected client.
 			if (eventType == "response.completed" || eventType == "response.done") &&
-				!sawFailedEvent && !semanticOutputSeen && !completedOpaqueOutputSeen && !clientOutputStarted &&
+				!clientDisconnected && !sawFailedEvent && !semanticOutputSeen && !completedOpaqueOutputSeen && !clientOutputStarted &&
 				openAIResponsesCompletedEventIsEmpty(dataBytes, usage) {
 				return resultWithUsage(), newOpenAIResponsesEmptyCompletedFailoverError(c, account, upstreamRequestID)
 			}
@@ -3031,6 +3040,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 	if err != nil {
 		return nil, fmt.Errorf("restore OpenAI Responses client tools: %w", err)
 	}
+	body = codexExecForRequest(c).fixOutput(body, "output")
 	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
 		if upstreamIsEventStream {
 			// Gin's Data renderer will not replace the copied upstream header.
@@ -3107,7 +3117,7 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c
 			return nil, fmt.Errorf("restore OpenAI passthrough namespace response: %w", restoreErr)
 		}
 		restoredBody = restoreCodexToolNamesFromContext(c, restoredBody)
-		body = restoredBody
+		body = codexExecForRequest(c).fixOutput(restoredBody, "output")
 	} else {
 		if originalModel != "" {
 			bodyText = s.replaceModelInSSEBody(bodyText, mappedModel, originalModel)

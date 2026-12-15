@@ -178,6 +178,12 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	body = filteredBody
 	clearGrokResponsesClientToolMapping(c)
 	clearOpenAIResponsesClientToolMapping(c)
+	var execScopes codexExecScopes
+	codexClient := openai.IsCodexOfficialClientByHeaders(c.GetHeader("User-Agent"), c.GetHeader("originator"))
+	if codexClient && account.Platform == PlatformOpenAI && !isExplicitOpenAICompactContext(c) {
+		execScopes = declaredCodexExec(body)
+	}
+	c.Set(codexExecKey, execScopes)
 	clearOpenAIResponsesNamespaceNames(c)
 	setCodexToolNameReverse(c, nil)
 	var projectionErr error
@@ -468,7 +474,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	compatMessagesBridge := isOpenAICompatMessagesBridgeBody(body)
 	setOpenAICompatMessagesBridgeContext(c, compatMessagesBridge)
 
-	isCodexCLI := openai.IsCodexOfficialClientByHeaders(c.GetHeader("User-Agent"), c.GetHeader("originator")) || (s.cfg != nil && s.cfg.Gateway.ForceCodexCLI)
+	isCodexCLI := codexClient || (s.cfg != nil && s.cfg.Gateway.ForceCodexCLI)
 	codexImageGenerationExplicitToolPolicy := codexImageGenerationExplicitToolPolicyAllow
 	if isCodexCLI {
 		codexImageGenerationExplicitToolPolicy = account.CodexImageGenerationExplicitToolPolicy()
@@ -1390,6 +1396,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	httpInvalidEncryptedContentRetryTried := false
 	nativeHTTPAttempts := 0
 	compactModelFallbackRetried := false
+	compactResultRetried := false
 	agentTaskRecoveryTried := false
 	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
 	// HTTP 400 and pre-output SSE rejection share one same-account retry.
@@ -1660,14 +1667,25 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 			return s.handleErrorResponse(ctx, resp, c, account, body, resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel))
 		}
+		if reqStream && account.Platform == PlatformOpenAI && isOpenAINativeCompactionV2(c) {
+			retry, checkErr := s.checkNativeCompact(ctx, c, account, resp, compactResultRetried, false, startTime, originalModel, reasoningEffortValue)
+			if checkErr != nil {
+				return nil, checkErr
+			}
+			if retry {
+				completeAgentRecovery(false)
+				compactResultRetried = true
+				continue
+			}
+		}
 		defer func() { _ = resp.Body.Close() }()
 
-		if mapping, ok := openAIResponsesClientToolMapping(c); ok && isEventStreamResponse(resp.Header) {
+		if mapping, ok := openAIResponsesClientToolMapping(c); (ok || len(execScopes) > 0) && isEventStreamResponse(resp.Header) {
 			maxLineSize := defaultMaxLineSize
 			if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
 				maxLineSize = s.cfg.Gateway.MaxLineSize
 			}
-			resp.Body = newResponsesClientToolStreamBody(resp.Body, mapping, maxLineSize, requesttiming.ResponseContext(ctx, resp))
+			resp.Body = newResponsesToolStream(resp.Body, mapping, execScopes, maxLineSize, requesttiming.ResponseContext(ctx, resp))
 		}
 
 		serviceTier := extractOpenAIServiceTierFromBody(body)
