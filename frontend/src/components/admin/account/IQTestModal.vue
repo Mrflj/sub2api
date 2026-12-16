@@ -310,7 +310,8 @@ import { useAuthStore } from '@/stores/auth'
 import { currentPelicanQuestionRound, preparePelicanQuestionRound } from '@/utils/pelicanQuestionRound'
 import { buildApiUrl } from '@/api/client'
 import { ADMIN_UI_REQUEST_HEADER } from '@/api/adminUIRequest'
-import { getAvailableModels, getModelReasoning, probeOpenAICodexState, type OpenAICodexStateProbeResult, type OpenAICodexStateVerdict } from '@/api/admin/accounts'
+import { useAccountTestReasoning } from '@/composables/useAccountTestReasoning'
+import { getAvailableModels, probeOpenAICodexState, type OpenAICodexStateProbeResult, type OpenAICodexStateVerdict } from '@/api/admin/accounts'
 import type { Account, AccountListItem, PelicanQuestion, PelicanTestConfig, ScheduledTestResult } from '@/types'
 import ScheduledTestsPanel from './ScheduledTestsPanel.vue'
 import PelicanRecordsDashboard from './PelicanRecordsDashboard.vue'
@@ -391,7 +392,9 @@ function selectPromptMode(mode: 'custom' | 'random') {
 const defaultModel = computed(() => props.account?.platform === 'anthropic' ? 'claude-opus-5-5' : 'gpt-6-astra')
 const modelId = ref(defaultModel.value)
 const reasoningEffort = ref('medium')
-const reasoningLevels = ref<string[]>(['low', 'medium', 'high'])
+const { reasoningLevels, reasoningOptions } = useAccountTestReasoning(
+  () => props.show ? props.account?.id : undefined, () => modelId.value, reasoningEffort, 'manual'
+)
 const availableModels = ref<Array<{ id: string; display_name?: string }>>([])
 const modelOptions = computed(() => {
   const models = new Map(availableModels.value.map((model) => [model.id, model.display_name?.trim()]))
@@ -427,10 +430,6 @@ function selectQuestion(value: string | number | boolean | null) {
   promptMode.value = 'custom'
   prompt.value = questionPrompt(value)
 }
-const reasoningOptions = computed(() => reasoningLevels.value.map((value) => ({
-  value,
-  label: ({ low: t('admin.accounts.pelicanTest.reasoningLow'), medium: t('admin.accounts.pelicanTest.reasoningMedium'), high: t('admin.accounts.pelicanTest.reasoningHigh'), none: t('admin.accounts.pelicanTest.reasoningNone'), minimal: t('admin.accounts.pelicanTest.reasoningMinimal'), xhigh: t('admin.accounts.pelicanTest.reasoningXHigh'), max: t('admin.accounts.pelicanTest.reasoningMax'), ultra: t('admin.accounts.pelicanTest.reasoningUltra') } as Record<string, string>)[value] || value
-})))
 const canStart = computed(() => Boolean(props.account && !preparingQuestion.value && (promptMode.value === 'random' ? (questionSnapshot.value?.actual_prompt && questionSnapshot.value.pelican_question?.round_id.startsWith('manual:')) : prompt.value.trim()) && modelId.value.trim() && normalizeCount() > 0))
 const hasDownloadable = computed(() => runs.value.some((run) => Boolean(run.output)))
 const probeSupported = computed(() => props.account?.platform === 'openai' && (props.account.type === 'oauth' || props.account.type === 'setup-token'))
@@ -454,21 +453,6 @@ async function loadModels() {
     if (token === modelLoadToken && props.account?.id === accountId) availableModels.value = []
   }
 }
-let reasoningLoadToken = 0
-async function loadReasoning() {
-  if (!props.account || !modelId.value.trim()) return
-  const token = ++reasoningLoadToken
-  try {
-    const result = await getModelReasoning(props.account.id, modelId.value.trim())
-    if (token !== reasoningLoadToken) return
-    reasoningLevels.value = result.supported_reasoning_levels.length > 0 ? result.supported_reasoning_levels : ['none']
-    reasoningEffort.value = reasoningLevels.value.includes(result.default_reasoning_level) ? result.default_reasoning_level : reasoningLevels.value[0]
-  } catch {
-    reasoningLevels.value = ['low', 'medium', 'high']
-    if (!reasoningLevels.value.includes(reasoningEffort.value)) reasoningEffort.value = 'medium'
-  }
-}
-
 function selectMode(mode: TestMode) {
   if (running.value) return
   testMode.value = mode
@@ -764,8 +748,6 @@ function downloadAll() {
 
 onBeforeUnmount(() => { for (const controller of controllers.values()) controller.abort() })
 
-watch(modelId, () => { if (props.show) loadReasoning() })
-
 watch(() => [props.show, props.account?.id] as const, ([show]) => {
   // The records window never outlives the dialog or carries over to another account.
   recordsView.value = null
@@ -788,7 +770,6 @@ watch(() => [props.show, props.account?.id] as const, ([show]) => {
     probeResults.value = []
     probeError.value = ''
     void loadModels()
-    void loadReasoning()
   } else {
     for (const controller of controllers.values()) controller.abort()
     controllers.clear()

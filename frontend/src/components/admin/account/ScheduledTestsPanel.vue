@@ -112,7 +112,7 @@
             </div>
           </div>
         </div>
-        <PelicanTestFields v-if="pelicanConfig" v-model="newPelican" class="mt-3" />
+        <PelicanTestFields v-if="pelicanConfig" v-model="newPelican" :account-id="accountId" :model-id="newPlan.model_id" class="mt-3" />
         <div class="mt-3 flex justify-end gap-2">
           <button
             @click="showAddForm = false; resetNewPlan()"
@@ -331,7 +331,7 @@
                 </div>
               </div>
             </div>
-            <PelicanTestFields v-if="pelicanConfig" v-model="editPelican" class="mt-3" />
+            <PelicanTestFields v-if="pelicanConfig" v-model="editPelican" :account-id="accountId" :model-id="editForm.model_id" class="mt-3" />
             <div class="mt-3 flex justify-end gap-2">
               <button
                 @click="cancelEdit"

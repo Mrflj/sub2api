@@ -27,6 +27,9 @@ func normalizeKnownOpenAICodexModel(model string) string {
 	if normalized == "" {
 		return ""
 	}
+	if base := normalizeOpenAIGPT63Model(normalized); base != "" {
+		return base
+	}
 	if base := normalizeOpenAIGPT62Model(normalized); base != "" {
 		return base
 	}
@@ -95,6 +98,20 @@ func normalizeKnownOpenAICodexModel(model string) string {
 	default:
 		return ""
 	}
+}
+
+// Only Astra and its known suffixes are registered, not the whole 6.3 family.
+func normalizeOpenAIGPT63Model(model string) string {
+	const base = openai.GPT63Astra
+	canonical := canonicalizeOpenAIModelAliasSpelling(model)
+	if canonical == base {
+		return base
+	}
+	if suffix, ok := strings.CutPrefix(canonical, base+"-"); ok &&
+		(suffix == "max" || suffix == "ultra" || suffix == "openai-compact" || isKnownCodexModelSuffix(suffix)) {
+		return base
+	}
+	return ""
 }
 
 // normalizeOpenAIGPT62Model keeps the three 6.2 models distinct, including Pro.

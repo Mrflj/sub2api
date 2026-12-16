@@ -1,3 +1,5 @@
+import { PELICAN_EFFORTS } from '@/utils/intelligenceTest'
+
 /** Lazily loaded HTML of one gallery item; `invalid` means the output holds no HTML/SVG. */
 export interface PelicanBody {
   status: 'loading' | 'ready' | 'invalid' | 'error'
@@ -6,11 +8,9 @@ export interface PelicanBody {
 
 type Translate = (key: string, named: Record<string, unknown>) => string
 
-const EFFORTS = new Set(['minimal', 'low', 'medium', 'high', 'xhigh'])
-
 export function pelicanEffortLabel(t: Translate, effort?: string): string {
   const key = (effort || '').trim().toLowerCase()
-  if (!EFFORTS.has(key)) return ''
+  if (!PELICAN_EFFORTS.includes(key)) return ''
   return t('pelicanShowcase.reasoning', { effort: t(`pelicanShowcase.efforts.${key}`, {}) })
 }
 

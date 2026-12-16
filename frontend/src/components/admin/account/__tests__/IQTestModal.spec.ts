@@ -152,6 +152,29 @@ describe('IQTestModal', () => {
     wrapper.unmount()
   })
 
+  it('shows all Astra 6.3 levels and submits the selected effort, ignoring an old failure', async () => {
+    const levels = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']
+    let rejectOld!: (error: Error) => void
+    getModelReasoning.mockReturnValueOnce(new Promise((_, reject) => { rejectOld = reject }))
+      .mockResolvedValue({ supported_reasoning_levels: levels, default_reasoning_level: 'medium' })
+    getAvailableModels.mockResolvedValue([{ id: 'gpt-6.3-astra' }])
+    const wrapper = mountModal()
+    await flushPromises()
+    const vm = wrapper.vm as any
+    expect(getModelReasoning).toHaveBeenLastCalledWith(42, 'gpt-6.3-astra')
+    expect(vm.reasoningOptions.map((option: { value: string }) => option.value)).toEqual(levels)
+    expect(vm.reasoningEffort).toBe('medium')
+    vm.reasoningEffort = 'ultra'
+    rejectOld(new Error('stale response'))
+    await flushPromises()
+    expect(vm.reasoningLevels).toEqual(levels)
+    await vm.startTest()
+    expect(JSON.parse((global.fetch as any).mock.calls[0][1].body)).toMatchObject({
+      model_id: 'gpt-6.3-astra', reasoning_effort: 'ultra'
+    })
+    wrapper.unmount()
+  })
+
   it('retains configured choices when discovery fails', async () => {
     getAvailableModels.mockRejectedValue(new Error('discovery unavailable'))
     const wrapper = mountModal({ credentials: { model_mapping: { 'gpt-6.1-sol': 'gpt-6.1-sol' } } })

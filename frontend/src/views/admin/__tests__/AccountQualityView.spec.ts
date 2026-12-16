@@ -870,6 +870,22 @@ describe('quality operations', () => {
     wrapper.unmount()
   })
 
+  it('shows the full effort range only for Astra 6.3 quality targets', async () => {
+    const wrapper = mountView(); await flushPromises()
+    const vm = wrapper.vm as any
+    vm.newPlan(); vm.form.model_id = ''; await flushPromises()
+    const shortcut = wrapper.findAll('[data-testid="quality-model-shortcut"]').find(button => button.text() === 'gpt-6.3-astra')!
+    await shortcut.trigger('click')
+    const effort = wrapper.get('[data-testid="quality-effort"]')
+    expect(effort.findAll('option').map(option => option.text())).toEqual(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
+    await effort.setValue('ultra')
+    expect(vm.form.pelican_config.reasoning_effort).toBe('ultra')
+    vm.form.pelican_config.model_ids = ['gpt-6.2-sol']; await flushPromises()
+    expect(effort.findAll('option').map(option => option.text())).toEqual(['minimal', 'low', 'medium', 'high', 'xhigh'])
+    expect(vm.form.pelican_config.reasoning_effort).toBe('high')
+    wrapper.unmount()
+  })
+
   it('adds built-in shortcuts without duplicates, reuses blank rows and saves the selected models', async () => {
     const plan = rules()[0]
     plan.model_id = 'gpt-6-astra'
@@ -881,7 +897,7 @@ describe('quality operations', () => {
     const wrapper = mountView(); await flushPromises()
     await wrapper.get('.rule-actions button:nth-child(2)').trigger('click'); await flushPromises()
     const shortcuts = () => wrapper.findAll('[data-testid="quality-model-shortcut"]')
-    expect(shortcuts().map(button => button.text())).toEqual(['gpt-6-astra', 'gpt-6.1-sol', 'gpt-5.6-sol'])
+    expect(shortcuts().map(button => button.text())).toEqual(['gpt-6-astra', 'gpt-6.1-sol', 'gpt-5.6-sol', 'gpt-6.3-astra'])
     expect(shortcuts()[0].attributes('disabled')).toBeDefined()
     await wrapper.get('[data-testid="quality-add-model"]').trigger('click')
     await shortcuts()[1].trigger('click')
@@ -927,7 +943,7 @@ describe('quality operations', () => {
     expect(wrapper.find('[data-testid="quality-model-shortcuts"]').exists()).toBe(false)
     ;(wrapper.vm as any).newPlan(); await flushPromises()
     expect(wrapper.get('[data-testid="quality-model-shortcuts"]').text()).not.toContain('private-model')
-    expect(wrapper.findAll('[data-testid="quality-model-shortcut"]')).toHaveLength(3)
+    expect(wrapper.findAll('[data-testid="quality-model-shortcut"]')).toHaveLength(4)
     wrapper.unmount()
   })
 
@@ -965,12 +981,12 @@ describe('quality operations', () => {
     localStorage.setItem('sub2api-quality-model-shortcuts:1', '{invalid json')
     const wrapper = mountView(); await flushPromises()
     ;(wrapper.vm as any).newPlan(); await flushPromises()
-    expect(wrapper.findAll('[data-testid="quality-model-shortcut"]')).toHaveLength(3)
+    expect(wrapper.findAll('[data-testid="quality-model-shortcut"]')).toHaveLength(4)
     expect(wrapper.get('[data-testid="quality-model-shortcuts-error"]').text()).toBe('qualityOps.modelShortcutsLoadFailed')
     await wrapper.get('[data-testid="quality-model-shortcuts-input"]').setValue(`valid-model,${'x'.repeat(101)}`)
     await wrapper.get('[data-testid="quality-save-model-shortcuts"]').trigger('click')
     expect(wrapper.get('[data-testid="quality-model-shortcuts-error"]').text()).toBe('qualityOps.modelShortcutTooLong')
-    expect(wrapper.findAll('[data-testid="quality-model-shortcut"]')).toHaveLength(3)
+    expect(wrapper.findAll('[data-testid="quality-model-shortcut"]')).toHaveLength(4)
     wrapper.unmount()
   })
 

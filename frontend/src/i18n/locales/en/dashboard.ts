@@ -698,11 +698,14 @@ export default {
     duration: '{seconds}s',
     reasoning: 'Reasoning {effort}',
     efforts: {
+      none: 'none',
       minimal: 'minimal',
       low: 'low',
       medium: 'medium',
       high: 'high',
-      xhigh: 'xhigh'
+      xhigh: 'xhigh',
+      max: 'max',
+      ultra: 'ultra'
     },
     preview: 'View full size',
     previewTitle: '{group} · {model}',

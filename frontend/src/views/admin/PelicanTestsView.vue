@@ -365,7 +365,7 @@ import { getPersistedPageSize } from '@/composables/usePersistedPageSize'
 import type { AdminGroup, GroupPlatform } from '@/types'
 import { extractApiErrorCode, extractApiErrorMessage } from '@/utils/apiError'
 import { formatDateTimeToMinute } from '@/utils/format'
-import { PELICAN_PROMPT } from '@/utils/intelligenceTest'
+import { PELICAN_EFFORTS, PELICAN_PROMPT, pelicanPlanEfforts } from '@/utils/intelligenceTest'
 import { extractPelicanHtml } from '@/utils/pelicanHtml'
 import { platformBadgeLightClass, platformLabel } from '@/utils/platformColors'
 
@@ -377,7 +377,6 @@ const SCHEDULES = [
   { key: 'every6h', cron: '0 */6 * * *' },
   { key: 'daily', cron: '0 9 * * *' },
 ] as const
-const EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh']
 const POLL_MS = 15000
 
 const { t } = useI18n()
@@ -421,7 +420,17 @@ const groupOptions = computed(() => {
   }
   return options
 })
-const effortOptions = computed(() => EFFORTS.map((value) => ({ value, label: effortLabel(value) })))
+const planEfforts = computed(() => {
+  const form = editor.value?.form
+  const platform = groups.value.find(group => group.id === form?.group_id)?.platform
+    ?? plans.value.find(plan => plan.group_id === form?.group_id)?.group_platform
+  return pelicanPlanEfforts(form && (platform === 'openai' || platform === 'composite') ? [form.model_id] : [])
+})
+const effortOptions = computed(() => planEfforts.value.map(value => ({ value, label: effortLabel(value) })))
+watch(planEfforts, levels => {
+  const form = editor.value?.form
+  if (form && !levels.includes(form.reasoning_effort)) form.reasoning_effort = 'medium'
+})
 const scheduleOptions = computed(() => [
   ...SCHEDULES.map((schedule) => ({ value: schedule.cron, label: t(`pelicanTests.schedules.${schedule.key}`) })),
   { value: 'custom', label: t('pelicanTests.schedules.custom') },
@@ -436,7 +445,7 @@ watch(() => editor.value?.schedule, (schedule) => {
 })
 
 function effortLabel(effort?: string) {
-  return effort && EFFORTS.includes(effort) ? t(`pelicanShowcase.efforts.${effort}`) : '—'
+  return effort && PELICAN_EFFORTS.includes(effort) ? t(`pelicanShowcase.efforts.${effort}`) : '—'
 }
 
 function scheduleLabel(cron: string) {

@@ -648,6 +648,14 @@ func claudeCodexDefaultReasoningLevel(levels []configuredCodexReasoningLevel) st
 }
 
 func configuredCodexGPTReasoningLevels(modelID string) []configuredCodexReasoningLevel {
+	if normalizeOpenAIGPT63Model(modelID) != "" {
+		efforts := openai.GPT63AstraReasoningEfforts()
+		levels := make([]configuredCodexReasoningLevel, 0, len(efforts))
+		for _, effort := range efforts {
+			levels = append(levels, configuredCodexReasoningLevel{Effort: effort, Description: configuredCodexReasoningLevelDescription(effort)})
+		}
+		return levels
+	}
 	levels := []configuredCodexReasoningLevel{
 		{Effort: "low", Description: "Fast responses with lighter reasoning"},
 		{Effort: "medium", Description: "Balanced reasoning for most coding tasks"},
@@ -724,14 +732,15 @@ func isOpenAICodexGPTModel(modelID string) bool {
 
 func isOpenAICodexReasoningGPTModel(modelID string) bool {
 	normalized := canonicalizeOpenAIModelAliasSpelling(modelID)
-	return isOpenAIGPT6Model(normalized) || normalizeOpenAIGPT62Model(normalized) != "" || strings.HasPrefix(normalized, "gpt-5")
+	return isOpenAIGPT6Model(normalized) || normalizeOpenAIGPT62Model(normalized) != "" ||
+		normalizeOpenAIGPT63Model(normalized) != "" || strings.HasPrefix(normalized, "gpt-5")
 }
 
 const codexImageInputModalities = `["text","image"]`
 
 // Project-declared GPT image input takes precedence over live and synced catalogs.
 func isOpenAICodexImageInputModel(modelID string) bool {
-	return normalizeGPT63PricingModel(modelID) != "" || isOpenAIGPT62SolOrAstra(modelID) ||
+	return normalizeOpenAIGPT63Model(modelID) != "" || isOpenAIGPT62SolOrAstra(modelID) ||
 		isOpenAICodexOriginalDetailModel(modelID)
 }
 

@@ -1,7 +1,6 @@
 package service
 
 import (
-	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
@@ -41,19 +40,9 @@ func gpt6DefaultPricing(model string) *LiteLLMModelPricing {
 	return pricing
 }
 
-// normalizeGPT63PricingModel only recognizes Astra and known billing aliases.
-// Routing, reasoning and tier support remain governed by their own policies.
+// The Astra aliases share one standard card, not the 6.2 tier policies.
 func normalizeGPT63PricingModel(model string) string {
-	const base = "gpt-6.3-astra"
-	canonical := canonicalizeOpenAIModelAliasSpelling(model)
-	if canonical == base {
-		return base
-	}
-	if suffix, ok := strings.CutPrefix(canonical, base+"-"); ok &&
-		(suffix == "max" || suffix == "openai-compact" || isKnownCodexModelSuffix(suffix)) {
-		return base
-	}
-	return ""
+	return normalizeOpenAIGPT63Model(model)
 }
 
 func isOpenAIGPT62SolOrAstra(model string) bool {

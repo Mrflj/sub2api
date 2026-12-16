@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -12,7 +13,7 @@ import (
 )
 
 func TestBuildExcelBPSAccountTestBodyUsesResponsesContract(t *testing.T) {
-	raw, err := buildExcelBPSAccountTestBody("gpt-6-astra", "糖果题")
+	raw, err := buildExcelBPSAccountTestBody(context.Background(), "gpt-6-astra", "糖果题")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,6 +34,17 @@ func TestBuildExcelBPSAccountTestBodyUsesResponsesContract(t *testing.T) {
 	reasoning, ok := body["reasoning"].(map[string]any)
 	if !ok || reasoning["effort"] != "medium" {
 		t.Fatalf("missing reasoning effort: %#v", body["reasoning"])
+	}
+}
+
+func TestPelicanGPT63AstraBPSUsesSelectedEffort(t *testing.T) {
+	for _, effort := range []string{"none", "minimal", "max", "ultra"} {
+		ctx := withPelicanTestOptions(context.Background(), pelicanTestOptions{reasoningEffort: effort})
+		raw, err := buildExcelBPSAccountTestBody(ctx, "gpt-6.3-astra", "hello")
+		require.NoError(t, err)
+		var body map[string]any
+		require.NoError(t, json.Unmarshal(raw, &body))
+		require.Equal(t, map[string]any{"effort": effort}, body["reasoning"])
 	}
 }
 

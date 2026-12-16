@@ -9,7 +9,7 @@
       <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <div>
           <label class="mb-1 block text-xs text-gray-600 dark:text-gray-400">{{ t('admin.accounts.pelicanTest.reasoning') }}</label>
-          <Select :model-value="modelValue.reasoning_effort" :options="reasoningOptions" @update:model-value="update('reasoning_effort', $event)" />
+          <Select v-model="reasoningEffort" :options="reasoningOptions" />
         </div>
         <Input :model-value="String(modelValue.parallel_count)" type="number" :label="t('admin.accounts.pelicanTest.parallel')" :hint="t('admin.accounts.pelicanTest.parallelHint')" @update:model-value="update('parallel_count', Number($event))" />
       </div>
@@ -18,6 +18,7 @@
 </template>
 <script setup lang="ts">
 import { computed } from 'vue'
+import { useAccountTestReasoning } from '@/composables/useAccountTestReasoning'
 import PelicanPromptMode from './PelicanPromptMode.vue'
 import { questionPrompt, STATE_PROBE_QUESTION } from '@/utils/intelligenceTest'
 import { useI18n } from 'vue-i18n'
@@ -25,11 +26,17 @@ import Input from '@/components/common/Input.vue'
 import Select from '@/components/common/Select.vue'
 import TextArea from '@/components/common/TextArea.vue'
 import type { PelicanTestConfig } from '@/types'
-const props = defineProps<{ modelValue: PelicanTestConfig }>()
+const props = defineProps<{ modelValue: PelicanTestConfig; accountId: number | null; modelId: string }>()
 const emit = defineEmits<{ 'update:modelValue': [value: PelicanTestConfig] }>()
 const { t } = useI18n()
 const isProbe = computed(() => props.modelValue.question_kind === STATE_PROBE_QUESTION)
-const reasoningOptions = computed(() => ['low', 'medium', 'high'].map(value => ({ value, label: t(`admin.accounts.pelicanTest.reasoning${value[0].toUpperCase()}${value.slice(1)}`) })))
+const reasoningEffort = computed({
+  get: () => props.modelValue.reasoning_effort,
+  set: (value: string) => update('reasoning_effort', value)
+})
+const { reasoningOptions } = useAccountTestReasoning(
+  () => isProbe.value ? null : props.accountId, () => props.modelId, reasoningEffort, 'scheduled'
+)
 const questionOptions = computed(() => [
   ...['candy', 'pelican'].map(value => ({ value, label: t(`admin.accounts.pelicanTest.${value}Question`) })),
   { value: STATE_PROBE_QUESTION, label: t('admin.accounts.pelicanTest.stateProbeQuestion') }

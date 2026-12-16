@@ -31,7 +31,7 @@ import Icon from '@/components/icons/Icon.vue'
 const props = defineProps<{ selectedModels: string[]; userId?: number; disabled?: boolean }>()
 const emit = defineEmits<{ select: [model: string] }>()
 const { t } = useI18n()
-const builtins = ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-5.6-sol']
+const builtins = ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-5.6-sol', 'gpt-6.3-astra']
 const custom = ref<string[]>([]), draft = ref(''), error = ref('')
 const shortcuts = computed(() => [...builtins, ...custom.value])
 const storageKey = computed(() => props.userId ? `sub2api-quality-model-shortcuts:${props.userId}` : null)

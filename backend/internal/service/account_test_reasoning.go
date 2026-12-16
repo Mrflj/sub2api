@@ -3,6 +3,8 @@ package service
 import (
 	"context"
 	"strings"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 )
 
 // AccountTestReasoning describes only the effort values accepted by the model.
@@ -12,10 +14,22 @@ type AccountTestReasoning struct {
 	DefaultReasoningLevel    string   `json:"default_reasoning_level"`
 }
 
+// Use the same model for the picker, the Pelican request, and its usage evidence.
+func pelicanTargetModel(account *Account, modelID string) string {
+	modelID = strings.TrimSpace(modelID)
+	if account.IsOpenAIPassthroughEnabled() {
+		return modelID
+	}
+	return account.GetMappedModel(modelID)
+}
+
 func (s *AccountTestService) GetAccountTestReasoning(ctx context.Context, account *Account, modelID string) AccountTestReasoning {
-	target := strings.TrimSpace(modelID)
-	if !account.IsOpenAIPassthroughEnabled() {
-		target = account.GetMappedModel(target)
+	target := pelicanTargetModel(account, modelID)
+	// Match the effective target, not a public alias. A partial or stale
+	// upstream catalog must not hide the locally declared Astra options.
+	astra63 := normalizeOpenAIGPT63Model(target) != ""
+	if account.IsOpenAI() && astra63 {
+		return AccountTestReasoning{SupportedReasoningLevels: openai.GPT63AstraReasoningEfforts(), DefaultReasoningLevel: "medium"}
 	}
 	// Use the same account-keyed cache as the model picker. Read the manifest
 	// before its public-list projection, which intentionally removes capabilities.
@@ -45,8 +59,12 @@ func (s *AccountTestService) GetAccountTestReasoning(ctx context.Context, accoun
 			return result
 		}
 	}
-	descriptor := newConfiguredCodexModelDescriptor(target)
 	result := AccountTestReasoning{SupportedReasoningLevels: []string{}}
+	if astra63 {
+		// Non-OpenAI accounts only use their own metadata for this name.
+		return result
+	}
+	descriptor := newConfiguredCodexModelDescriptor(target)
 	// The generic descriptor's synthetic "none" is not evidence that an unknown
 	// model accepts reasoning.effort. Leave unsupported/unknown models unset.
 	for _, level := range descriptor.SupportedReasoningLevels {

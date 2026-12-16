@@ -461,7 +461,7 @@ func (s *PelicanGroupTestService) runSample(ctx context.Context, plan *PelicanGr
 		}
 		var sample *ScheduledTestResult
 		attempted = true
-		usage := &pelicanTestUsageCollector{model: route.account.GetMappedModel(route.model)}
+		usage := &pelicanTestUsageCollector{model: pelicanTargetModel(route.account, route.model)}
 		func() {
 			defer route.release()
 			defer func() {

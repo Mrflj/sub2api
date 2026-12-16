@@ -703,11 +703,14 @@ export default {
     duration: '耗时 {seconds} 秒',
     reasoning: '思考强度 {effort}',
     efforts: {
+      none: '无',
       minimal: '最低',
       low: '低',
       medium: '中',
       high: '高',
-      xhigh: '极高'
+      xhigh: '极高',
+      max: '最大',
+      ultra: 'Ultra'
     },
     preview: '查看大图',
     previewTitle: '{group} · {model}',

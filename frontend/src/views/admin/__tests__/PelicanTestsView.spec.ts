@@ -184,6 +184,33 @@ describe('PelicanTestsView', () => {
     expect(wrapper.find('[data-testid="pelican-showcase-api-requires-gallery"]').exists()).toBe(false)
   })
 
+  it('offers all eight efforts for GPT-6.3 Astra group tests without extending Claude or unknown models', async () => {
+    api.createPlan.mockResolvedValue(plan())
+    wrapper = mountView()
+    await flushPromises()
+    await wrapper.get('[data-testid="pelican-tests-create"]').trigger('click')
+    await flushPromises()
+    const editor = wrapper.get('[data-testid="pelican-test-editor"]')
+    const group = editor.findAll('select')[0]
+    const model = editor.get('[data-testid="pelican-test-model"]')
+    const effort = editor.get('select[aria-label="pelicanTests.editor.effort"]')
+    const levels = () => effort.findAll('option').map(option => option.attributes('value'))
+    await group.setValue('4')
+    await model.setValue('gpt-6.3-astra-pro')
+    expect(levels()).not.toContain('ultra')
+    await model.setValue('gpt-6.3-astra')
+    expect(levels()).toEqual(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
+    await effort.setValue('max')
+    await group.setValue('6')
+    expect(levels()).toEqual(['minimal', 'low', 'medium', 'high', 'xhigh'])
+    expect((effort.element as HTMLSelectElement).value).toBe('medium')
+    await group.setValue('4')
+    await effort.setValue('ultra')
+    await editor.trigger('submit')
+    await flushPromises()
+    expect(api.createPlan).toHaveBeenCalledWith(expect.objectContaining({ model_id: 'gpt-6.3-astra', reasoning_effort: 'ultra' }))
+  })
+
   it('creates a group test on a preset schedule', async () => {
     api.createPlan.mockResolvedValue(plan({ id: 9 }))
     wrapper = mountView()

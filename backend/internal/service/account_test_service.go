@@ -967,7 +967,11 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	// account model mapping. Native remote compaction v2 rides the ordinary
 	// /responses wire and does NOT apply the legacy compact-only mapping
 	// (post-#5641 semantics: compact_model_mapping is /responses/compact-only).
-	testModelID = account.GetMappedModel(testModelID)
+	if pelicanTestRequested(c) {
+		testModelID = pelicanTargetModel(account, testModelID)
+	} else {
+		testModelID = account.GetMappedModel(testModelID)
+	}
 	if mode == AccountTestModeCompact {
 		return s.testOpenAICompactConnection(c, account, testModelID)
 	}
@@ -1187,11 +1191,15 @@ func (s *AccountTestService) testResponsesGatewayAccountConnection(c *gin.Contex
 	if model == "" {
 		model = openai.DefaultTestModel
 	}
-	model = account.GetMappedModel(model)
+	if pelicanTestRequested(c) {
+		model = pelicanTargetModel(account, model)
+	} else {
+		model = account.GetMappedModel(model)
+	}
 	prompt = promptOrDefault(prompt)
 	s.sendEvent(c, TestEvent{Type: "test_start", Model: model})
 
-	body, err := buildExcelBPSAccountTestBody(model, prompt)
+	body, err := buildExcelBPSAccountTestBody(c.Request.Context(), model, prompt)
 	if err != nil {
 		return s.sendErrorAndEnd(c, "Failed to create Excel BPS test payload")
 	}
@@ -1263,13 +1271,19 @@ func (s *AccountTestService) testResponsesGatewayAccountConnection(c *gin.Contex
 	return nil
 }
 
-func buildExcelBPSAccountTestBody(model, prompt string) ([]byte, error) {
+func buildExcelBPSAccountTestBody(ctx context.Context, model, prompt string) ([]byte, error) {
+	// Keep the connectivity probe default. The BPS bridge applies its own
+	// supported range after recording the requested Pelican effort.
+	effort := "medium"
+	if options, ok := pelicanTestOptionsFromContext(ctx); ok && options.reasoningEffort != "" {
+		effort = options.reasoningEffort
+	}
 	return json.Marshal(map[string]any{
 		"model": model, "stream": true, "store": false,
 		"input": []any{map[string]any{"type": "message", "role": "user", "content": []any{
 			map[string]any{"type": "input_text", "text": promptOrDefault(prompt)},
 		}}},
-		"reasoning": map[string]any{"effort": "medium"},
+		"reasoning": map[string]any{"effort": effort},
 	})
 }
 
