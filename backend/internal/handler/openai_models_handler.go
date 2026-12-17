@@ -47,12 +47,11 @@ func writeOpenAIModelsError(c *gin.Context, status int, errorType, message strin
 	c.JSON(status, gin.H{"error": gin.H{"type": errorType, "message": message}})
 }
 
-func writeOpenAIModelsResponse(c *gin.Context, manifest *service.OpenAIModelsResponse) {
+func normalizeOpenAIModelsResponse(c *gin.Context, manifest *service.OpenAIModelsResponse) (*service.OpenAIModelsResponse, error) {
 	if manifest != nil && len(manifest.Body) > 0 {
 		body, err := normalizeCodexModelReasoningLevels(manifest.Body)
 		if err != nil {
-			writeOpenAIModelsError(c, http.StatusBadGateway, "upstream_error", "Invalid Codex model manifest")
-			return
+			return nil, err
 		}
 		if !bytes.Equal(body, manifest.Body) {
 			updated := *manifest
@@ -62,6 +61,16 @@ func writeOpenAIModelsResponse(c *gin.Context, manifest *service.OpenAIModelsRes
 				service.CodexModelsManifestETagMatches(c.GetHeader("If-None-Match"), updated.ETag)
 			manifest = &updated
 		}
+	}
+	return manifest, nil
+}
+
+func writeOpenAIModelsResponse(c *gin.Context, manifest *service.OpenAIModelsResponse) {
+	var err error
+	manifest, err = normalizeOpenAIModelsResponse(c, manifest)
+	if err != nil {
+		writeOpenAIModelsError(c, http.StatusBadGateway, "upstream_error", "Invalid Codex model manifest")
+		return
 	}
 	if denied := deniedModelsForRequest(c); len(denied) > 0 && len(manifest.Body) > 0 {
 		body, err := removeDeniedCatalogEntries(manifest.Body, denied)

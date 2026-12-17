@@ -12,15 +12,18 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const recoveryActiveKey = "sub2api.recovery.active"
-
 // Recovery converts panics into the project's standard JSON error envelope.
 //
 // It preserves Gin's broken-pipe handling by not attempting to write a response
 // when the client connection is already gone.
 func Recovery() gin.HandlerFunc {
-	recoverRequest := gin.CustomRecoveryWithWriter(gin.DefaultErrorWriter, func(c *gin.Context, recovered any) {
+	return gin.CustomRecoveryWithWriter(gin.DefaultErrorWriter, func(c *gin.Context, recovered any) {
 		recoveredErr, _ := recovered.(error)
+		// net/http must see this sentinel to reset an incomplete HTTP/2 stream
+		// or close HTTP/1 without writing a terminating chunk.
+		if errors.Is(recoveredErr, http.ErrAbortHandler) {
+			panic(http.ErrAbortHandler)
+		}
 
 		if isBrokenPipe(recoveredErr) {
 			if recoveredErr != nil {
@@ -44,13 +47,6 @@ func Recovery() gin.HandlerFunc {
 		)
 		c.Abort()
 	})
-	return func(c *gin.Context) {
-		c.Set(recoveryActiveKey, true)
-		// This must surround Gin's entire recovery handler, including its own
-		// broken-pipe path which does not invoke the custom callback above.
-		defer finishTrafficAfterRecovery(c)
-		recoverRequest(c)
-	}
 }
 
 func isBrokenPipe(err error) bool {

@@ -1,9 +1,10 @@
 package handler
 
 import (
-	"bytes"
 	"context"
+	"unsafe"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -14,24 +15,76 @@ type inflightReservationEstimator interface {
 	EstimateInflightReservation(ctx context.Context, apiKey *service.APIKey, req service.InflightEstimateRequest) (float64, bool)
 }
 
-var inflightOutputLimitPaths = [...]string{
-	"max_tokens",
-	"max_completion_tokens",
-	"max_output_tokens",
-	"generationConfig.maxOutputTokens",
-	"generation_config.max_output_tokens",
-}
+var inflightOutputLimitPaths = [...]string{"max_tokens", "max_completion_tokens", "max_output_tokens", "generationConfig.maxOutputTokens", "generation_config.max_output_tokens"}
 
-// requestMaxOutputTokens 从请求体中提取输出 token 上限（兼容 Anthropic / OpenAI Chat / Responses / Gemini）。
+// requestMaxOutputTokens 从请求体中提取输出 token 上限（兼容 Anthropic / OpenAI Chat / Responses / Gemini），
+// 单遍零拷贝遍历顶层键，保持 max_tokens → max_completion_tokens → max_output_tokens → generationConfig.maxOutputTokens → generation_config.max_output_tokens 优先级。
 func requestMaxOutputTokens(body []byte) int {
-	// Every supported field contains "max". Escaped keys must still be
-	// decoded by gjson, so only skip the lookups when neither can occur.
-	if !bytes.Contains(body, []byte("max")) && !bytes.Contains(body, []byte(`\u`)) {
+	if len(body) == 0 {
 		return 0
 	}
-	for _, path := range inflightOutputLimitPaths {
-		if v := gjson.GetBytes(body, path); v.Exists() && v.Type == gjson.Number && v.Int() > 0 {
-			return int(v.Int())
+	const (
+		maxTokensBit uint8 = 1 << iota
+		maxCompletionTokensBit
+		maxOutputTokensBit
+		genConfigCamelBit
+		genConfigSnakeBit
+		allMaxTokenBits = maxTokensBit | maxCompletionTokensBit | maxOutputTokensBit | genConfigCamelBit | genConfigSnakeBit
+	)
+	var seen uint8
+	var vals [5]int
+	root := gjson.Parse(unsafe.String(unsafe.SliceData(body), len(body)))
+	if !root.IsObject() {
+		return 0
+	}
+	root.ForEach(func(key, value gjson.Result) bool {
+		switch key.Str {
+		case "max_tokens":
+			if seen&maxTokensBit == 0 {
+				seen |= maxTokensBit
+				if value.Type == gjson.Number && value.Int() > 0 {
+					vals[0] = int(value.Int())
+					return false
+				}
+			}
+		case "max_completion_tokens":
+			if seen&maxCompletionTokensBit == 0 {
+				seen |= maxCompletionTokensBit
+				if value.Type == gjson.Number && value.Int() > 0 {
+					vals[1] = int(value.Int())
+				}
+			}
+		case "max_output_tokens":
+			if seen&maxOutputTokensBit == 0 {
+				seen |= maxOutputTokensBit
+				if value.Type == gjson.Number && value.Int() > 0 {
+					vals[2] = int(value.Int())
+				}
+			}
+		case "generationConfig":
+			if seen&genConfigCamelBit == 0 {
+				if v := value.Get("maxOutputTokens"); v.Exists() {
+					seen |= genConfigCamelBit
+					if v.Type == gjson.Number && v.Int() > 0 {
+						vals[3] = int(v.Int())
+					}
+				}
+			}
+		case "generation_config":
+			if seen&genConfigSnakeBit == 0 {
+				if v := value.Get("max_output_tokens"); v.Exists() {
+					seen |= genConfigSnakeBit
+					if v.Type == gjson.Number && v.Int() > 0 {
+						vals[4] = int(v.Int())
+					}
+				}
+			}
+		}
+		return seen != allMaxTokenBits
+	})
+	for _, v := range vals {
+		if v > 0 {
+			return v
 		}
 	}
 	return 0
@@ -44,6 +97,28 @@ func tokenInflightEstimate(model string, body []byte) service.InflightEstimateRe
 		BodyBytes: len(body),
 		MaxTokens: requestMaxOutputTokens(body),
 		Kind:      service.InflightEstimateToken,
+	}
+}
+
+// videoReadInflightEstimate 为服务端多轮 video_read 循环估算在途预留输入（最多 5 轮 + 16 MiB 抽帧预算）。
+// Codex OAuth 转换在每轮转发前都会剥离客户端传入的 max_output_tokens，因此忽略客户端输出上限，统一按配置的默认输出估算。
+func videoReadInflightEstimate(model string, body []byte) service.InflightEstimateRequest {
+	var serviceTier, reasoningEffort string
+	if len(body) > 0 {
+		serviceTier = gjson.GetBytes(body, "service_tier").String()
+		if effort := service.CanonicalRequestedReasoningEffort(body, model); effort != nil {
+			reasoningEffort = *effort
+		}
+	}
+	return service.InflightEstimateRequest{
+		Model:              model,
+		BodyBytes:          len(body),
+		MaxTokens:          0,
+		Kind:               service.InflightEstimateToken,
+		Turns:              openaivideo.MaxInferenceTurns,
+		ExtraTurnBodyBytes: openaivideo.DefaultMaxTurnFrameBytes,
+		ServiceTier:        serviceTier,
+		ReasoningEffort:    reasoningEffort,
 	}
 }
 
@@ -72,8 +147,27 @@ func reserveInflightBalance(
 	if err != nil {
 		return inflightNoop, err
 	}
+	// Only a pinned HTTP subscription with no alternate balance route can
+	// bound personal liability at zero. Estimates (including Redis caps) and
+	// multi-turn WebSockets are never proof of a personal spending ceiling.
+	if lease := service.TeamRequestFromContext(ctx); lease.Personal() && req.Kind == service.InflightEstimateToken && personalSubscriptionOnly(apiKey, subscription) {
+		if err := lease.ReservePersonalCharge(ctx, apiKey.UserID, 0); err != nil {
+			done()
+			return inflightNoop, err
+		}
+	}
 	c.Request = c.Request.WithContext(ctx)
 	return done, nil
+}
+
+func personalSubscriptionOnly(key *service.APIKey, sub *service.UserSubscription) bool {
+	if key == nil || key.TeamID != nil || key.AgentPricing != nil || sub == nil || sub.ID <= 0 ||
+		key.UserID != sub.UserID || key.Group == nil || !key.Group.IsSubscriptionType() ||
+		key.Group.ID != sub.GroupID || key.Group.FallbackGroupID != nil || key.Group.FallbackGroupIDOnInvalidRequest != nil {
+		return false
+	}
+	ids := key.ConfiguredGroupIDs()
+	return len(ids) == 1 && ids[0] == sub.GroupID
 }
 
 // reserveInflightBalanceCtx 同 reserveInflightBalance，但返回携带预留句柄的新 context
@@ -86,6 +180,22 @@ func reserveInflightBalanceCtx(
 	subscription *service.UserSubscription,
 	req service.InflightEstimateRequest,
 ) (context.Context, func(), error) {
+	if apiKey != nil && apiKey.TeamID != nil {
+		if req.Model == "" {
+			return ctx, inflightNoop, nil
+		}
+		if billing == nil || estimator == nil {
+			return ctx, inflightNoop, service.ErrServiceUnavailable
+		}
+		amount, priced := estimator.EstimateInflightReservation(ctx, apiKey, req)
+		if !priced {
+			return ctx, inflightNoop, service.ErrBillingServiceUnavailable
+		}
+		if err := service.TeamRequestFromContext(ctx).Reserve(ctx, amount); err != nil {
+			return ctx, inflightNoop, err
+		}
+		return ctx, inflightNoop, nil
+	}
 	if provider, ok := estimator.(interface {
 		RegionalFundsReadiness() *service.RegionalMetering
 	}); ok {
@@ -129,12 +239,13 @@ func grokMediaInflightEstimate(endpoint service.GrokMediaEndpoint, model string,
 		return service.InflightEstimateRequest{Model: model, BodyBytes: len(body), Kind: service.InflightEstimateImage, Units: info.N}
 	default:
 		return service.InflightEstimateRequest{
-			Model:                model,
-			BodyBytes:            len(body),
-			Kind:                 service.InflightEstimateVideo,
-			Units:                1,
-			VideoResolution:      info.Resolution,
-			VideoDurationSeconds: info.DurationSeconds,
+			Model:                     model,
+			BodyBytes:                 len(body),
+			Kind:                      service.InflightEstimateVideo,
+			Units:                     1,
+			VideoResolution:           info.Resolution,
+			VideoDurationSeconds:      info.DurationSeconds,
+			UseRequestedVideoDuration: endpoint == service.OpenAIVideoEndpointCreate,
 		}
 	}
 }

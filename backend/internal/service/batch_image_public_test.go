@@ -848,6 +848,17 @@ func requireBatchImagePublicJSONHasNoInternals(t *testing.T, body string) {
 	}
 }
 
+func TestAPIKeyAccountBatchImageCandidates(t *testing.T) {
+	repo := &publicBatchImageAccountRepo{accounts: []Account{{ID: 10, Platform: PlatformOpenAI}, {ID: 20, Platform: PlatformOpenAI}}}
+	svc := &BatchImagePublicService{AccountRepo: repo}
+	group := int64(1)
+	ctx := WithAPIKeyGroupConstraint(context.Background(), &APIKey{AllowedAccountIDs: []int64{20}})
+	accounts, err := svc.listCandidateAccounts(ctx, &group, PlatformOpenAI)
+	require.NoError(t, err)
+	require.Len(t, accounts, 1)
+	require.Equal(t, int64(20), accounts[0].ID)
+}
+
 type publicBatchImageAccountRepo struct {
 	accounts []Account
 }
@@ -869,6 +880,16 @@ func (r *publicBatchImageAccountRepo) ListSchedulableByPlatform(_ context.Contex
 		}
 	}
 	return out, nil
+}
+
+func (r *publicBatchImageAccountRepo) ListSchedulableUngroupedByPlatform(_ context.Context, platform string) ([]Account, error) {
+	var accounts []Account
+	for _, acc := range r.accounts {
+		if acc.Platform == platform && acc.matchesSchedulingGroup(nil) {
+			accounts = append(accounts, acc)
+		}
+	}
+	return accounts, nil
 }
 
 func (r *publicBatchImageAccountRepo) ListSchedulableByGroupIDAndPlatform(ctx context.Context, _ int64, platform string) ([]Account, error) {

@@ -1,14 +1,14 @@
 <template>
   <AppLayout>
     <div class="pelican-tests">
-      <SmartOpsNav />
-      <header class="ops-heading">
-        <div>
-          <p class="eyebrow">{{ t('accountOps.smartTitle') }}</p>
-          <h2>{{ t('pelicanTests.title') }}</h2>
-          <p class="subtitle">{{ t('pelicanTests.description') }}</p>
-        </div>
-        <div class="flex flex-wrap items-center gap-2">
+      <SmartOpsPageHeader class="mb-5" :title="t('pelicanTests.title')" :description="t('pelicanTests.description')">
+        <template #actions>
+          <span class="inline-flex items-center gap-1.5">
+            <button class="btn btn-secondary inline-flex items-center gap-2" data-testid="pelican-bank-open" @click="showBank = true">
+              <Icon name="book" size="sm" />{{ t('pelicanTests.bank.title') }}
+            </button>
+            <NewFeatureBadge :notice-id="NEW_FEATURE_NOTICES.pelicanQuestionBankEditor" :user-id="auth.user?.id" />
+          </span>
           <RouterLink to="/pelican-showcase" class="btn btn-secondary inline-flex items-center gap-2">
             <Icon name="eye" size="sm" />{{ t('pelicanTests.viewShowcase') }}
           </RouterLink>
@@ -18,8 +18,8 @@
           <button class="btn btn-primary inline-flex items-center gap-2" data-testid="pelican-tests-create" @click="openEditor()">
             <Icon name="plus" size="sm" />{{ t('pelicanTests.create') }}
           </button>
-        </div>
-      </header>
+        </template>
+      </SmartOpsPageHeader>
 
       <p v-if="error" role="alert" class="error-banner">{{ error }}</p>
       <p v-if="notice" role="status" class="success-banner">{{ notice }}</p>
@@ -246,7 +246,7 @@
         <div>
           <div class="flex items-center justify-between">
             <label class="field-label mt-0" for="pelican-test-prompt">{{ t('pelicanTests.editor.prompt') }}</label>
-            <button type="button" class="link-button text-xs" @click="editor.form.prompt = PELICAN_PROMPT">{{ t('pelicanTests.editor.resetPrompt') }}</button>
+            <button v-if="editor.form.prompt_mode !== 'random'" type="button" class="link-button text-xs" @click="editor.form.prompt = PELICAN_PROMPT">{{ t('pelicanTests.editor.resetPrompt') }}</button>
           </div>
           <PelicanPromptMode v-model="editor.form.prompt_mode" />
           <textarea v-if="editor.form.prompt_mode !== 'random'" id="pelican-test-prompt" v-model="editor.form.prompt" rows="3" maxlength="32000" class="input w-full" data-testid="pelican-test-prompt" />
@@ -315,6 +315,8 @@
       </template>
     </BaseDialog>
 
+    <PelicanQuestionBankDialog v-if="showBank" @close="showBank = false" />
+
     <PelicanShowcaseApiDialog
       :show="showApiInfo"
       :enabled="!!settings?.enabled && settings?.api_enabled === true"
@@ -334,13 +336,17 @@
 </template>
 
 <script setup lang="ts">
+import PelicanQuestionBankDialog from '@/components/admin/account/PelicanQuestionBankDialog.vue'
+import NewFeatureBadge from '@/components/common/NewFeatureBadge.vue'
+import { NEW_FEATURE_NOTICES } from '@/constants/newFeatureNotices'
+import { useAuthStore } from '@/stores/auth'
 import PelicanPromptMode from '@/components/admin/account/PelicanPromptMode.vue'
 import PelicanQuestionSnapshot from '@/components/admin/account/PelicanQuestionSnapshot.vue'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import AppLayout from '@/components/layout/AppLayout.vue'
-import SmartOpsNav from '@/components/admin/operations/SmartOpsNav.vue'
+import SmartOpsPageHeader from '@/components/admin/operations/SmartOpsPageHeader.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import Pagination from '@/components/common/Pagination.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
@@ -381,6 +387,7 @@ const POLL_MS = 15000
 
 const { t } = useI18n()
 const appStore = useAppStore()
+const auth = useAuthStore()
 
 const plans = ref<PelicanGroupTestPlan[]>([])
 const plansLoaded = ref(false)
@@ -397,6 +404,7 @@ const groupsLoadFailed = ref(false)
 const loading = ref(false)
 const savingSettings = ref(false)
 const showApiInfo = ref(false)
+const showBank = ref(false)
 const savingPlan = ref(false)
 const error = ref('')
 const notice = ref('')
@@ -714,10 +722,6 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .pelican-tests { @apply w-full min-w-0 text-gray-900 dark:text-gray-100; }
-.ops-heading { @apply mb-6 flex flex-wrap items-center justify-between gap-4; }
-.eyebrow { @apply mb-1 text-[11px] font-semibold tracking-widest text-primary-600; }
-.ops-heading h2 { @apply text-2xl font-semibold tracking-tight; }
-.subtitle { @apply mt-2 max-w-3xl text-sm leading-6 text-gray-500 dark:text-gray-400; }
 .ops-columns { display: grid; grid-template-columns: minmax(300px, .32fr) minmax(0, .68fr); gap: 20px; align-items: start; }
 .settings-card, .plans-card, .history-card { @apply min-w-0 overflow-hidden rounded-2xl border border-gray-200/80 bg-white shadow-sm dark:border-dark-700 dark:bg-dark-900; }
 .history-card { @apply mt-5; }

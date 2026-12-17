@@ -43,6 +43,12 @@ func normalizeKnownOpenAICodexModel(model string) string {
 		}
 	}
 
+	if base := openai.GPT63ModelID(normalized); base != "" {
+		return base
+	}
+	if base := openai.GPT62ModelID(normalized); base != "" {
+		return base
+	}
 	if openai.IsGPT61TerraModelSpelling(normalized) {
 		return "gpt-6.1-terra"
 	}
@@ -100,18 +106,10 @@ func normalizeKnownOpenAICodexModel(model string) string {
 	}
 }
 
-// Only Astra and its known suffixes are registered, not the whole 6.3 family.
+// normalizeOpenAIGPT63Model keeps the published GPT-6.3 Astra model distinct
+// while allowing the effort, compact, and dated suffixes used by Codex clients.
 func normalizeOpenAIGPT63Model(model string) string {
-	const base = openai.GPT63Astra
-	canonical := canonicalizeOpenAIModelAliasSpelling(model)
-	if canonical == base {
-		return base
-	}
-	if suffix, ok := strings.CutPrefix(canonical, base+"-"); ok &&
-		(suffix == "max" || suffix == "ultra" || suffix == "openai-compact" || isKnownCodexModelSuffix(suffix)) {
-		return base
-	}
-	return ""
+	return openai.GPT63ModelID(model)
 }
 
 // normalizeOpenAIGPT62Model keeps the three 6.2 models distinct, including Pro.
@@ -202,5 +200,5 @@ func firstUsageBillingModel(candidates []string) string {
 }
 
 func isOpenAIGPT6Model(model string) bool {
-	return openai.IsGPT61TerraModelSpelling(model) || isOpenAIGPT6AstraModel(model) || openai.IsGPT6SolOrLunaModelSpelling(model) || openai.IsGPT61SolModelSpelling(model)
+	return openai.GPT63ModelID(model) != "" || openai.GPT62ModelID(model) != "" || openai.IsGPT61TerraModelSpelling(model) || isOpenAIGPT6AstraModel(model) || openai.IsGPT6SolOrLunaModelSpelling(model) || openai.IsGPT61SolModelSpelling(model)
 }

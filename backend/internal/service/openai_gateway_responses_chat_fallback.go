@@ -21,6 +21,49 @@ import (
 	"go.uber.org/zap"
 )
 
+const OpenAIResponsesToolsUnsupportedReason GatewayFailureReason = "openai_responses_tools_unsupported"
+
+// Check the request, not the mapped model. A chat-only account can hide the
+// original model's requirements behind an alias. Never inspect tool schemas
+// or strings containing serialized JSON as if they were media parts.
+func responsesNativeMedia(tools []apicompat.ResponsesTool, input json.RawMessage) string {
+	for _, tool := range tools {
+		if tool.Type == "video_read" {
+			return "video input"
+		}
+	}
+	items := parseRawJSONView(input)
+	if !items.IsArray() {
+		return ""
+	}
+	var feature string
+	visit := func(part gjson.Result) {
+		typ := part.Get("type").String()
+		switch {
+		case isCodexVideoCallItemType(typ), typ == "input_video_reference":
+			feature = "video input"
+		case typ == "input_audio", typ == "content_part_buffer_reference":
+			feature = "audio input"
+		}
+	}
+	items.ForEach(func(_, item gjson.Result) bool {
+		visit(item)
+		for _, key := range []string{"content", "output"} {
+			parts := item.Get(key)
+			if parts.IsObject() {
+				visit(parts)
+			} else if parts.IsArray() {
+				parts.ForEach(func(_, part gjson.Result) bool { visit(part); return feature == "" })
+			}
+			if feature != "" {
+				return false
+			}
+		}
+		return true
+	})
+	return feature
+}
+
 // forwardResponsesViaRawChatCompletions serves /v1/responses clients through an
 // upstream that only supports /v1/chat/completions.
 func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
@@ -30,6 +73,20 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	body []byte,
 	startTime time.Time,
 ) (*OpenAIForwardResult, error) {
+	return s.forwardResponsesViaRawChatCompletionsWithModel(ctx, c, account, body, startTime, "")
+}
+
+func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletionsWithModel(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	body []byte,
+	startTime time.Time,
+	compactFallback string,
+) (*OpenAIForwardResult, error) {
+
+	compactSource := body
+	body, _ = apicompat.ApplyCodexLegacyContext(ctx, body)
 
 	body, _ = apicompat.ApplyCodexLegacyContext(ctx, body)
 
@@ -52,13 +109,11 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 
 	var responsesReq apicompat.ResponsesRequest
 	if err := json.Unmarshal(body, &responsesReq); err != nil {
-		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
-		return nil, fmt.Errorf("parse responses request: %w", err)
+		return nil, rejectGatewayRequest(c, writeOpenAIResponsesFallbackError, "Failed to parse request body", fmt.Errorf("parse responses request: %w", err))
 	}
 	originalModel := strings.TrimSpace(responsesReq.Model)
 	if originalModel == "" {
-		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", "model is required")
-		return nil, fmt.Errorf("missing model in request")
+		return nil, rejectGatewayRequest(c, writeOpenAIResponsesFallbackError, "model is required", fmt.Errorf("missing model in request"))
 	}
 
 	clientStream := responsesReq.Stream
@@ -71,8 +126,48 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	// 为带 namespace 字段的 function_call 项。
 	effectiveTools, err := apicompat.EffectiveResponsesTools(&responsesReq)
 	if err != nil {
-		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-		return nil, fmt.Errorf("resolve responses tools: %w", err)
+		return nil, rejectGatewayRequest(c, writeOpenAIResponsesFallbackError, err.Error(), fmt.Errorf("resolve responses tools: %w", err))
+	}
+	billingModel := resolveOpenAIForwardModel(account, originalModel, "")
+	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
+	if compactFallback != "" {
+		upstreamModel = normalizeOpenAIModelForUpstream(account, compactFallback)
+	}
+	if cappedBody, changed, policyErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, upstreamModel, body); policyErr != nil {
+		if IsReasoningEffortPolicyDenied(policyErr) {
+			writeOpenAIReasoningEffortPolicyDeniedResponse(c, policyErr)
+		}
+		return nil, policyErr
+	} else if changed {
+		body = cappedBody
+		if responsesReq.Reasoning != nil {
+			responsesReq.Reasoning.Effort = gjson.GetBytes(body, "reasoning.effort").String()
+		}
+	}
+	if err := validateGPT61CompatRequest(body, upstreamModel); err != nil {
+		return nil, rejectGatewayRequest(c, writeOpenAIResponsesFallbackError, err.Error(), err)
+	}
+	feature := responsesNativeMedia(effectiveTools, responsesReq.Input)
+	if feature != "" || (openai.RequiresResponsesForToolCalls(upstreamModel) && len(effectiveTools) > 0) {
+		if feature == "" {
+			feature = "tool calls"
+		}
+		err := fmt.Errorf("%s requires Responses for %s; this account only supports Chat Completions", normalizeKnownOpenAICodexModel(upstreamModel), feature)
+		// A managed gateway can select another account. Do not commit an error or
+		// attempt a lossy Chat conversion before the existing failover loop runs.
+		// Direct/single-account callers have no selector and keep their JSON 400.
+		if s.accountRepo != nil {
+			return nil, &UpstreamFailoverError{
+				StatusCode:        http.StatusBadRequest,
+				Stage:             GatewayFailureStageRequestCompatibility,
+				Scope:             GatewayFailureScopeRequest,
+				Reason:            OpenAIResponsesToolsUnsupportedReason,
+				NextAccountAction: NextAccountRetry,
+				ClientStatusCode:  http.StatusBadRequest,
+				ClientMessage:     err.Error(),
+			}
+		}
+		return nil, rejectGatewayRequest(c, writeOpenAIResponsesFallbackError, err.Error(), err)
 	}
 	customTools := apicompat.CustomToolNames(effectiveTools)
 	functionTools := apicompat.FunctionToolNames(effectiveTools)
@@ -84,28 +179,19 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	s.recacheReasoningItemsFromInput(responsesReq.Input)
 
 	chatReq, err := apicompat.ResponsesToChatCompletionsRequestWithOptions(&responsesReq, &apicompat.ResponsesToChatOptions{
+		PreserveFileIDs:      supportsDeepSeekFileIDs(account),
+		LegacyToolMedia:      account.IsDeepseek(),
 		ReasoningContentByID: s.reasoningContentByID,
 	})
 	if err != nil {
-		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-		return nil, fmt.Errorf("convert responses to chat completions: %w", err)
+		return nil, rejectGatewayRequest(c, writeOpenAIResponsesFallbackError, err.Error(), fmt.Errorf("convert responses to chat completions: %w", err))
 	}
 
-	billingModel := resolveOpenAIForwardModel(account, originalModel, "")
-	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
-	if err := validateGPT61CompatRequest(body, upstreamModel); err != nil {
-		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-		return nil, err
-	}
-	if openai.RequiresResponsesForToolCalls(upstreamModel) && len(effectiveTools) > 0 {
-		err := fmt.Errorf("%s requires Responses for tool calls; this account only supports Chat Completions", normalizeKnownOpenAICodexModel(upstreamModel))
-		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-		return nil, err
-	}
-	reasoningEffort := extractOpenAIReasoningEffortFromBody(body, upstreamModel, billingModel, originalModel)
-	// 国产模型默认 effort 补充：需要 mappedModel 判定，推迟到 billingModel 算出之后。
-	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, body, billingModel)
 	chatReq.Model = upstreamModel
+	if openai.GPT63ModelID(upstreamModel) != "" || openai.GPT62ModelID(upstreamModel) != "" {
+		chatReq.Temperature = nil
+		chatReq.TopP = nil
+	}
 	if clientStream {
 		chatReq.StreamOptions = &apicompat.ChatStreamOptions{IncludeUsage: true}
 	}
@@ -124,6 +210,9 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	}
 	// /v1/responses 降级到 raw CC 的出站与 forwardAsRawChatCompletions 共用同一个
 	// 独立 Ollama Cloud token 钩子；chatReq.Model 已是模型映射后的 upstreamModel。
+	// reasoning 归一化与 raw 路径同序：先归一化 request（历史 assistant 消息的
+	// reasoning_content → reasoning）再 clamp max_tokens。
+	chatBody = applyRawChatCompletionsReasoningCompatRequest(account, upstreamModel, chatBody)
 	chatBody = clampOllamaCloudUpstreamMaxTokens(account, chatBody)
 	// DeepSeek 的 /chat/completions 不接受 response_format=json_schema（400
 	// "This response_format type is unavailable now"）。Responses 的 text.format
@@ -132,12 +221,15 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	chatBody = stripDeepSeekUnsupportedChatResponseFormat(account, chatBody)
 	chatBody, err = normalizeMistralChatRequest(account, chatBody)
 	if err != nil {
-		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-		return nil, err
+		return nil, rejectGatewayRequest(c, writeOpenAIResponsesFallbackError, err.Error(), err)
 	}
+	// Responses configuration_update items do not survive the Chat conversion.
+	// Read the serialized effort, retaining the original thinking hint for providers that use it.
+	reasoningEffort := extractOpenAIReasoningEffortFromBody(chatBody, upstreamModel, billingModel, originalModel)
 	if account.Platform == PlatformMistral {
-		reasoningEffort = extractOpenAIReasoningEffortFromBody(chatBody, upstreamModel, billingModel, originalModel)
 		reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, chatBody, upstreamModel)
+	} else {
+		reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, body, billingModel)
 	}
 	// Keep the final outbound tier for usage-time reconciliation. A policy
 	// filter that removes the field therefore leaves this nil.
@@ -167,13 +259,21 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode >= 400 {
-		respBody, upstreamMsg := s.readOpenAIUpstreamError(resp)
+		respBody, upstreamMsg, errorBodyComplete := s.readOpenAIUpstreamErrorWithCompleteness(resp)
 		if compact {
 			logger.L().Warn("openai responses chat fallback: deepseek compact upstream error",
 				zap.Int64("account_id", account.ID),
 				zap.Int("status", resp.StatusCode),
 				zap.String("message", upstreamMsg),
 			)
+			if compactFallback == "" && errorBodyComplete && !isControlledExperiment(ctx) && !openAIAgentRecoveryPreservesHistory(ctx) &&
+				isOpenAICompactModelFailure(resp.StatusCode, upstreamMsg, respBody) {
+				fallback := s.resolveOpenAICompactFallbackModel(account, originalModel)
+				if fallback != "" && !strings.EqualFold(normalizeOpenAIModelForUpstream(account, fallback), upstreamModel) {
+					s.appendOpenAICompactFallbackRetryOps(c, account, resp, respBody, upstreamMsg, false)
+					return s.forwardResponsesViaRawChatCompletionsWithModel(ctx, c, account, compactSource, startTime, fallback)
+				}
+			}
 		}
 		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
 			return nil, foErr
@@ -210,7 +310,7 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsResponses(
 	toolTextDecoder *apicompat.DeepSeekToolTextDecoder,
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
-	ccResp, usage, err := s.readCCUpstreamJSONResponse(c, resp, account, writeOpenAIResponsesFallbackError)
+	ccResp, usage, err := s.readCCUpstreamJSONResponse(c, resp, account, upstreamModel, writeOpenAIResponsesFallbackError)
 	if err != nil {
 		return nil, err
 	}
@@ -346,7 +446,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 		}
 	}
 
-	scan := s.scanCCStream(c, resp, account, "openai responses chat fallback", requestID, startTime, func(chunk *apicompat.ChatCompletionsChunk) {
+	scan := s.scanCCStream(c, resp, account, upstreamModel, "openai responses chat fallback", requestID, startTime, func(chunk *apicompat.ChatCompletionsChunk) {
 		if toolTextDecoder != nil {
 			chunk = toolTextDecoder.Push(chunk)
 		}
@@ -719,8 +819,8 @@ func ensureDeepSeekChatReasoningPlaceholders(account *Account, body []byte) []by
 	if !messages.IsArray() {
 		return body
 	}
-	updated := body
-	changed := false
+	var edits []jsonObjectStringFieldEdit
+	var indexes []int
 	for i, msg := range messages.Array() {
 		if strings.TrimSpace(msg.Get("role").String()) != "assistant" {
 			continue
@@ -728,15 +828,23 @@ func ensureDeepSeekChatReasoningPlaceholders(account *Account, body []byte) []by
 		if msg.Get("reasoning_content").String() != "" {
 			continue
 		}
+		edits = append(edits, jsonObjectStringFieldEdit{object: msg, value: deepSeekChatReasoningPlaceholderText})
+		indexes = append(indexes, i)
+	}
+	if len(edits) == 0 {
+		return body
+	}
+	if updated, ok := setStringFieldInJSONObjects(body, "reasoning_content", edits); ok {
+		return updated
+	}
+	// 无法可靠定位时逐条改写（输出相同，只是每条都复制一次请求体）。
+	updated := body
+	for _, i := range indexes {
 		next, err := sjson.SetBytes(updated, "messages."+strconv.Itoa(i)+".reasoning_content", deepSeekChatReasoningPlaceholderText)
 		if err != nil {
 			return body
 		}
 		updated = next
-		changed = true
-	}
-	if !changed {
-		return body
 	}
 	return updated
 }

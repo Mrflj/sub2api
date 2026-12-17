@@ -1,4 +1,12 @@
 import { apiClient } from '../client'
+export async function refreshAccountOpsBalance(id: number): Promise<{ account_id: number; balance_status: AccountOpsObservationStatus }> {
+  const { data } = await apiClient.post(`/admin/account-ops/accounts/${id}/balance/refresh`, undefined, { timeout: 45_000 })
+  return data
+}
+export async function setAccountOpsBalanceLowNotification(id: number, enabled: boolean): Promise<AccountOpsConfig> {
+  const { data } = await apiClient.put(`/admin/account-ops/accounts/${id}/balance-notification`, { enabled })
+  return data
+}
 export type AccountOpsWebhookProvider = 'wecom' | 'dingtalk' | 'feishu' | 'custom'
 export interface AccountOpsWebhook {
   id: string
@@ -80,6 +88,7 @@ export interface AccountOpsConfig {
   recipient: string
   email_name?: string
   balance_low: boolean
+  balance_low_disabled_account_ids?: number[]
   weekly_quota: boolean
   cooldown_minutes: number
   webhooks?: AccountOpsWebhook[]

@@ -262,13 +262,40 @@ func (r *autoCreditRepository) EvaluateAdmission(ctx context.Context, uid, keyID
 	return r.evaluate(ctx, uid, keyID)
 }
 func (r *autoCreditRepository) evaluate(ctx context.Context, uid, keyID int64) (*service.AutoCreditResult, error) {
+	// A negative eligibility snapshot cannot issue money. Read it without a
+	// write-conflicting user/key lock so ordinary low-balance rejections do not
+	// queue behind (or contend with) recharge. Preserve missing-user/key errors
+	// and the current balance returned for inactive or otherwise invalid keys.
+	var balance, status string
+	var enabled, keyAllowed bool
+	var foundKey sql.NullInt64
+	err := r.db.QueryRowContext(ctx, `SELECT u.balance::text,u.status,COALESCE(c.enabled,false),k.id,
+		COALESCE(k.status='active' AND (k.expires_at IS NULL OR k.expires_at>NOW()) AND (k.quota<=0 OR k.quota_used<k.quota),false)
+		FROM users u LEFT JOIN auto_credit_config c ON c.user_id=u.id
+		LEFT JOIN api_keys k ON k.id=$2 AND k.user_id=u.id AND k.deleted_at IS NULL
+		WHERE u.id=$1 AND u.deleted_at IS NULL`, uid, keyID).Scan(&balance, &status, &enabled, &foundKey, &keyAllowed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, service.ErrUserNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if keyID > 0 && !foundKey.Valid {
+		return nil, service.ErrAPIKeyNotFound
+	}
+	if !enabled || status != "active" || keyID > 0 && !keyAllowed {
+		return &service.AutoCreditResult{Balance: balance}, nil
+	}
+	// Positive snapshots are only hints. Keep the existing user-root lock and
+	// re-read user/key eligibility, enabled/configuration, epoch and cap under
+	// that lock; a concurrent disable or recharge must win before any issue.
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 
 	defer func() { _ = tx.Rollback() }()
-	balance, status, err := lockAutoCreditUser(ctx, tx, uid)
+	balance, status, err = lockAutoCreditUser(ctx, tx, uid)
 	if err != nil {
 		return nil, err
 	}
@@ -373,7 +400,17 @@ func (r *autoCreditRepository) OutstandingByUsers(ctx context.Context, ids []int
 
 func (r *autoCreditRepository) CanRecover(ctx context.Context, uid int64, minimum string) (bool, error) {
 	var allowed bool
-	err := r.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM users u LEFT JOIN auto_credit_config c ON c.user_id=u.id WHERE u.id=$1 AND u.status='active' AND u.deleted_at IS NULL AND ((u.balance>0 AND u.balance >= $2::numeric) OR (c.enabled AND u.balance+c.amount>0 AND u.balance+c.amount >= $2::numeric AND u.balance<c.threshold AND NOT EXISTS(SELECT 1 FROM auto_credit_ledger l WHERE l.user_id=u.id AND l.epoch=c.debit_epoch) AND COALESCE((SELECT SUM(l.amount) FROM auto_credit_ledger l WHERE l.user_id=u.id AND l.status='pending'),0)+c.amount<=c.cap)))`, uid, minimum).Scan(&allowed)
+	err := r.db.QueryRowContext(ctx, `WITH wallet AS (
+        SELECT u.id,u.balance-p.pending AS available,p.pending FROM users u
+        CROSS JOIN (SELECT COALESCE(sum(amount_usd),0) AS pending FROM billing_balance_pending WHERE user_id=$1) p
+        WHERE u.id=$1 AND u.status='active' AND u.deleted_at IS NULL
+    ) SELECT EXISTS (SELECT 1 FROM wallet w LEFT JOIN auto_credit_config c ON c.user_id=w.id
+        WHERE (w.available>0 AND w.available >= $2::numeric)
+        OR (c.enabled AND w.available+c.amount>0 AND w.available+c.amount >= $2::numeric
+            AND w.available<c.threshold AND (w.pending>0 OR NOT EXISTS(
+                SELECT 1 FROM auto_credit_ledger l WHERE l.user_id=w.id AND l.epoch=c.debit_epoch))
+            AND COALESCE((SELECT SUM(l.amount) FROM auto_credit_ledger l
+                WHERE l.user_id=w.id AND l.status='pending'),0)+c.amount<=c.cap))`, uid, minimum).Scan(&allowed)
 	return allowed, err
 }
 

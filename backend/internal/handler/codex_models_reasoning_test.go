@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -85,7 +86,7 @@ func TestCodexModelsAlwaysAdvertiseAllReasoningLevelsAndLocalImageInput(t *testi
 			}
 			etag := first.Header().Get("ETag")
 			require.Equal(t, service.CodexModelsManifestETag(first.Body.Bytes()), etag)
-			cached := request("W/" + etag)
+			cached := request("W/" + strings.TrimPrefix(etag, "W/"))
 			require.Equal(t, http.StatusNotModified, cached.Code)
 			require.Empty(t, cached.Body.String())
 			stale := request(service.CodexModelsManifestETag([]byte(source)))

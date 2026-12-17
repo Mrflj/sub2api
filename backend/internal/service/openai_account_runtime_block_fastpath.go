@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/tidwall/gjson"
 )
 
 const (
@@ -35,10 +37,84 @@ const (
 	openAIOAuth429Quota5h
 	openAIOAuth429Quota7d
 	openAIOAuth429QuotaReset
+	openAIOAuth429QuotaExhausted
 )
 
-// classifyOpenAIOAuth429 区分账号配额耗尽信号与普通瞬时 429。只有窗口达到
-// 100% 或响应体明确给出 reset 时间时，才视为配额限流信号。
+// Only a complete, explicit upstream wallet rejection can authorize replay.
+// Do not search arbitrary text: relays may echo input or a prior error.
+func isOpenAIWallet403(account *Account, status int, body []byte) bool {
+	if status != http.StatusForbidden || account == nil || account.Platform != PlatformOpenAI ||
+		account.Type != AccountTypeAPIKey || len(body) > 32*1024 || !openAIEncryptedJSONUnambiguous(body) {
+		return false
+	}
+	envelope := gjson.ParseBytes(body)
+	if !envelope.IsObject() || envelope.Get("response").Exists() || envelope.Get("output").Exists() || envelope.Get("usage").Exists() {
+		return false
+	}
+	for _, path := range []string{"status", "id", "result", "completed_at", "choices", "response_id", "input", "data"} {
+		if envelope.Get(path).Exists() {
+			return false
+		}
+	}
+	for _, path := range []string{"error.code", "code", "error.type", "type"} {
+		switch strings.ToLower(strings.TrimSpace(envelope.Get(path).String())) {
+		case "", "insufficient_balance", "account_balance_insufficient", "insufficient_account_balance", "billing_error", "insufficient_quota", "permission_error", "forbidden", "error", "invalid_request_error", "upstream_error":
+		default:
+			return false
+		}
+	}
+	detail := envelope.Get("error")
+	msg := envelope.Get("message")
+	if detail.Exists() {
+		if detail.IsObject() {
+			msg = detail.Get("message")
+		} else {
+			msg = detail
+		}
+	}
+	if msg.Type != gjson.String {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(msg.String())) {
+	case "insufficient account balance", "insufficient balance":
+		return !isOpenAIRequestScoped403(account, status, body) && !isCloudflareBotBlockResponse(body)
+	}
+	return false
+}
+
+// isOpenAIQuotaExhaustedResponse recognizes explicit quota codes even when the
+// provider omits a reset time. Use the same evidence for retry and replay proof.
+func isOpenAIQuotaExhaustedResponse(body []byte) bool {
+	if !openAIEncryptedJSONUnambiguous(body) {
+		return false
+	}
+	for _, path := range []string{"error.type", "error.code", "response.error.type", "response.error.code"} {
+		switch gjson.GetBytes(body, path).String() {
+		case "usage_limit_reached", "insufficient_quota", "quota_exceeded":
+			return true
+		}
+	}
+	return false
+}
+
+// isOpenAITerminalQuotaExhaustedResponse shares normalized SSE quota evidence
+// between semantic classification and the final retry veto. It does not prove
+// that an HTTP 200 stream rejected the request before execution.
+func isOpenAITerminalQuotaExhaustedResponse(body []byte) bool {
+	if gjson.GetBytes(body, "type").String() != "response.failed" || !openAIEncryptedJSONUnambiguous(body) {
+		return false
+	}
+	switch openAIStreamFailedEventErrorCode(body) {
+	case "usage_limit_reached", "insufficient_quota", "quota_exceeded":
+		return true
+	case "":
+		return isOpenAIQuotaExhaustedResponse(body)
+	default:
+		return false // An unrelated explicit code keeps its own policy.
+	}
+}
+
+// classifyOpenAIOAuth429 distinguishes exhausted quota from transient throttling.
 func classifyOpenAIOAuth429(headers http.Header, responseBody []byte) (openAIOAuth429Disposition, *time.Time) {
 	if snapshot := ParseCodexRateLimitHeaders(headers); snapshot != nil {
 		if normalized := snapshot.Normalize(); normalized != nil {
@@ -66,6 +142,12 @@ func classifyOpenAIOAuth429(headers http.Header, responseBody []byte) (openAIOAu
 	if resetUnix := parseOpenAIRateLimitResetTime(responseBody); resetUnix != nil {
 		resetAt := time.Unix(*resetUnix, 0)
 		return openAIOAuth429QuotaReset, &resetAt
+	}
+	if isOpenAIQuotaExhaustedResponse(responseBody) {
+		return openAIOAuth429QuotaExhausted, nil
+	}
+	if isOpenAITerminalQuotaExhaustedResponse(responseBody) {
+		return openAIOAuth429QuotaExhausted, nil
 	}
 	return openAIOAuth429Transient, nil
 }
@@ -115,7 +197,10 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 	}
 	// Apply the same exemption before access-state and custom cooldown fast
 	// paths, which can otherwise block the credential before the shared handler.
-	if isOpenAIRequestScoped403(account, statusCode, responseBody) {
+	if isOpenAIRequestScoped403(account, statusCode, responseBody) || isOpenAIWrappedConcurrency401(account, statusCode, responseBody) {
+		if s != nil && s.rateLimitService != nil {
+			s.rateLimitService.resetOpenAIIPUnauthorizedStreak(account)
+		}
 		return false
 	}
 	// Capacity shedding describes this request, not account health. Keep the
@@ -695,4 +780,13 @@ func (s *OpenAIGatewayService) ShouldStopOpenAIOAuth429Failover(account *Account
 	// retry window before reaching this switch point. A global storm is useful
 	// telemetry, but must not prevent trying the bounded next-account budget.
 	return failedSwitches >= openAIOAuth429MaxAccountAttempts
+}
+
+// A complete JSON prefix followed by a transport error cannot prove rejection.
+// Keep a generic 403 for the existing policy without trusting the wallet signal.
+func guardIncompleteWallet403(account *Account, status int, body []byte, complete bool) []byte {
+	if !complete && isOpenAIWallet403(account, status, body) {
+		return []byte(`{"error":{"message":"Upstream request failed"}}`)
+	}
+	return body
 }

@@ -71,6 +71,7 @@ function mountView() {
   return mount(GroupsView, {
     global: {
       stubs: {
+        NewFeatureBadge: true,
         AppLayout: defineComponent({ template: '<main><slot /></main>' }),
         TablePageLayout: defineComponent({ template: '<section><slot name="filters" /><slot name="table" /><slot name="pagination" /></section>' }),
         DataTable: DataTableStub,

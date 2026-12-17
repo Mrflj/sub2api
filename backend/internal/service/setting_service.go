@@ -134,6 +134,7 @@ type WebSearchManagerBuilder func(cfg *WebSearchEmulationConfig, proxyURLs map[i
 // SettingService 系统设置服务
 type SettingService struct {
 	groupPromptCache                   sync.Map // group ID -> cachedGroupPrompt
+	groupQualityPolicyCache            groupQualityPolicyCache
 	scopedAdminKeyRepo                 ScopedAdminKeyRepository
 	IPRisk                             *iprisk.Manager     // Initialized before requests start.
 	Serverless                         *serverless.Manager // Initialized before requests start.
@@ -141,7 +142,6 @@ type SettingService struct {
 	prioritySchedulingConfig           priorityConfigCache
 	requestCapture                     *requestcapture.Manager
 	astraRoutingMu                     sync.Mutex
-	astraRoutingOnSaved                func(config.AstraRoutingSettings)
 	astraRoutingCache                  *config.AstraRoutingSettings
 	astraRoutingExpires                time.Time
 	settingRepo                        SettingRepository
@@ -420,6 +420,14 @@ func (s *SettingService) LoadForwardedClientIPSettings(ctx context.Context) erro
 
 	s.cfg.SetForwardedClientIPSettings(enabled, headers)
 	return headersErr
+}
+
+var qqConnectSettingKeys = []string{
+	SettingKeyQQConnectEnabled,
+	SettingKeyQQConnectAppID,
+	SettingKeyQQConnectAppKey,
+	SettingKeyQQConnectRedirectURL,
+	SettingKeyQQConnectFrontendRedirectURL,
 }
 
 // GetAllSettings 获取所有系统设置

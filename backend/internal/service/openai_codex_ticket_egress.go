@@ -88,7 +88,7 @@ func restoreBoundCodexTicketHarvestIdentity(h http.Header, ticket *openAICodexTi
 	for _, key := range boundCodexTicketHarvestStrippedHeaders {
 		h.Del(key)
 	}
-	applyOpenAICodexTicketHarvestIdentity(h, ticket.Model)
+	applyOpenAICodexLiteTicketHarvestIdentity(h, ticket.Model)
 	for _, key := range boundCodexTicketHarvestStrippedHeaders {
 		h.Del(key)
 	}
@@ -265,11 +265,7 @@ func (s *OpenAIGatewayService) stickBoundCodexTicketRequest(req *http.Request, a
 	if ticket == nil {
 		return req
 	}
-	boundAstra := ticket.Length == 780 && s.UnifiedAstraTicketsEnabled(req.Context())
 	ctx := req.Context()
-	if boundAstra {
-		ctx = context.WithValue(ctx, boundAstraTicketContextKey{}, true)
-	}
 	req = req.WithContext(WithHTTPUpstreamProfile(ctx, HTTPUpstreamProfileOpenAIHarvest))
 	req.Close = true
 	restoreBoundCodexTicketHarvestIdentity(req.Header, ticket)
@@ -331,16 +327,22 @@ func (s *OpenAIGatewayService) pinCodexTicketWSAcquire(ctx context.Context, head
 
 func (s *OpenAIGatewayService) pinCodexTicketEgressFromHeader(ctx context.Context, h http.Header, account *Account, proxyURL string) (string, func(), error) {
 	noop := func() {}
+	if account.RequireInitialProxy() {
+		return openAIAccountProxyURL(account), noop, account.ValidateInitialProxy()
+	}
 	ticket := s.boundCodexTicketFromHeader(ctx, h, account)
 	if ticket == nil {
 		return proxyURL, noop, nil
 	}
-	return s.pinStoredCodexTicketEgress(ctx, ticket, proxyURL)
+	return s.pinStoredCodexTicketEgress(ctx, account, ticket, proxyURL)
 }
 
 // A single complete ticket determines the egress for self and reuse acquisition.
-func (s *OpenAIGatewayService) pinStoredCodexTicketEgress(ctx context.Context, ticket *openAICodexTicket, proxyURL string) (string, func(), error) {
+func (s *OpenAIGatewayService) pinStoredCodexTicketEgress(ctx context.Context, account *Account, ticket *openAICodexTicket, proxyURL string) (string, func(), error) {
 	noop := func() {}
+	if account.RequireInitialProxy() {
+		return openAIAccountProxyURL(account), noop, account.ValidateInitialProxy()
+	}
 	pinned := strings.TrimSpace(ticket.HarvestProxyURL)
 	if pinned == "" {
 		pinned = s.openAICodexTicketHarvestFixedProxyURL(ctx)
@@ -370,7 +372,7 @@ func (s *OpenAIGatewayService) pinStoredCodexTicketEgress(ctx context.Context, t
 	if err != nil {
 		return "", noop, ErrOpenAICodexTicketUnavailable
 	}
-	recordCodexHarvestNode(node.Name, "Selector", 0)
+
 	return sidecar.ProxyURL, release, nil
 }
 

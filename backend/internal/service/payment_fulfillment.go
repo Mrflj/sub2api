@@ -30,7 +30,24 @@ import (
 // misconfigured to point at us, or when our orders table has been wiped).
 var ErrOrderNotFound = errors.New("payment order not found")
 
-const paymentFulfillmentLeaseDuration = 5 * time.Minute
+const (
+	paymentFulfillmentLeaseDuration   = 5 * time.Minute
+	paymentFulfillmentTimeout         = 2 * time.Minute
+	paymentFailureFinalizationTimeout = 10 * time.Second
+)
+
+type paymentFulfillmentContextKey struct{}
+
+// Start only after payment validation, or at a trusted fulfillment entry point.
+// Keep request values, but give financial execution its own finite lifetime.
+// Nested calls must retain the same deadline, including an expired one.
+func paymentFulfillmentContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if started, _ := ctx.Value(paymentFulfillmentContextKey{}).(bool); started {
+		return ctx, func() {}
+	}
+	executionCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), paymentFulfillmentTimeout)
+	return context.WithValue(executionCtx, paymentFulfillmentContextKey{}, true), cancel
+}
 
 type paymentFulfillmentLease struct {
 	version time.Time
@@ -139,7 +156,7 @@ func (s *PaymentService) confirmPayment(ctx context.Context, oid int64, tradeNo 
 		return fmt.Errorf("invalid paid amount from provider: %v", paid)
 	}
 	amountMatches := math.Abs(paid-o.PayAmount) <= paymentAmountToleranceForCurrency(PaymentOrderCurrency(o))
-	if pk == payment.TypeBEpusdt {
+	if pk == payment.TypeBEpusdt || pk == payment.TypeBinancePay || pk == payment.TypeOKXPay {
 		currency := PaymentOrderCurrency(o)
 		paidMinor, paidErr := payment.AmountToMinorUnit(strconv.FormatFloat(paid, 'f', -1, 64), currency)
 		expectedMinor, expectedErr := payment.AmountToMinorUnit(strconv.FormatFloat(o.PayAmount, 'f', -1, 64), currency)
@@ -151,6 +168,22 @@ func (s *PaymentService) confirmPayment(ctx context.Context, oid int64, tradeNo 
 	if !amountMatches {
 		s.writeAuditLog(ctx, o.ID, "PAYMENT_AMOUNT_MISMATCH", pk, map[string]any{"expected": o.PayAmount, "paid": paid, "tradeNo": tradeNo})
 		return fmt.Errorf("amount mismatch: expected %s, got %s", strconv.FormatFloat(o.PayAmount, 'f', -1, 64), strconv.FormatFloat(paid, 'f', -1, 64))
+	}
+	if pk == payment.TypeBinancePay {
+		if err := validateBinanceReceipt(o, metadata); err != nil {
+			return err
+		}
+		if err := s.claimBinanceReceiptWithMetadata(ctx, o, tradeNo, metadata); err != nil {
+			return err
+		}
+	}
+	if pk == payment.TypeOKXPay {
+		if err := validateOKXReceipt(o, metadata); err != nil {
+			return err
+		}
+		if err := s.claimOKXReceiptWithMetadata(ctx, o, tradeNo, metadata); err != nil {
+			return err
+		}
 	}
 	return s.toPaid(ctx, o, tradeNo, paid, pk)
 }
@@ -187,6 +220,9 @@ func expectedNotificationProviderKey(registry *payment.Registry, orderPaymentTyp
 }
 
 func (s *PaymentService) toPaid(ctx context.Context, o *dbent.PaymentOrder, tradeNo string, paid float64, pk string) error {
+	ctx, cancel := paymentFulfillmentContext(ctx)
+	defer cancel()
+
 	if orderHasCoupon(o) {
 		return s.confirmCouponOrder(ctx, o, tradeNo, paid, pk)
 	}
@@ -201,6 +237,9 @@ func (s *PaymentService) toPaid(ctx context.Context, o *dbent.PaymentOrder, trad
 		return fmt.Errorf("update to PAID: %w", err)
 	}
 	if c == 0 {
+		if held, holdErr := s.holdFailedPaymentForReview(ctx, o, tradeNo, paid, pk); held || holdErr != nil {
+			return holdErr
+		}
 		return s.alreadyProcessed(ctx, o)
 	}
 	if previousStatus == OrderStatusCancelled || previousStatus == OrderStatusExpired {
@@ -221,16 +260,72 @@ func (s *PaymentService) toPaid(ctx context.Context, o *dbent.PaymentOrder, trad
 	return s.executeFulfillment(ctx, o.ID)
 }
 
+// Only reached after provider, merchant metadata and amount validation. A
+// failed create can still have accepted payment upstream; retain that evidence
+// without guessing whether its financial outcome is safe to retry.
+func (s *PaymentService) holdFailedPaymentForReview(ctx context.Context, validated *dbent.PaymentOrder, tradeNo string, paid float64, pk string) (bool, error) {
+	oid := validated.ID
+	tx, err := s.entClient.Tx(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	query := tx.PaymentOrder.Query().Where(paymentorder.IDEQ(oid))
+	if paymentAuditDialect(s.entClient) == dialect.Postgres {
+		query = query.ForUpdate()
+	}
+	current, err := query.Only(ctx)
+	if err != nil {
+		return false, err
+	}
+	if current.Status != OrderStatusFailed || current.PaidAt != nil {
+		return false, nil
+	}
+	if !current.UpdatedAt.Equal(validated.UpdatedAt) {
+		return false, infraerrors.Conflict("PAYMENT_REVIEW_CONFLICT", "order changed after payment validation; retry notification")
+	}
+	snapshot := make(map[string]any, len(current.ProviderSnapshot)+1)
+	for key, value := range current.ProviderSnapshot {
+		snapshot[key] = value
+	}
+	snapshot["payment_review_required"] = true
+	now := time.Now()
+	count, err := tx.PaymentOrder.Update().Where(
+		paymentorder.IDEQ(oid), paymentorder.StatusEQ(OrderStatusFailed),
+		paymentorder.PaidAtIsNil(), paymentorder.UpdatedAtEQ(current.UpdatedAt),
+	).SetPayAmount(paid).SetPaymentTradeNo(tradeNo).SetPaidAt(now).
+		SetFailedAt(now).SetFailedReason("付款已收到；订单创建或处理失败，请管理员核对支付记录后明确批准重试到账").
+		SetProviderSnapshot(snapshot).Save(ctx)
+	if err != nil {
+		return false, err
+	}
+	if count != 1 {
+		return false, infraerrors.Conflict("PAYMENT_REVIEW_CONFLICT", "order changed while retaining verified payment")
+	}
+	detail, err := json.Marshal(map[string]any{"tradeNo": tradeNo, "paidAmount": paid, "provider": pk,
+		"previous_status": current.Status, "reason": "verified payment on failed unpaid order requires manual reconciliation"})
+	if err != nil {
+		return false, err
+	}
+	if _, err = tx.PaymentAuditLog.Create().SetOrderID(strconv.FormatInt(oid, 10)).
+		SetAction("PAYMENT_RECOVERY_REVIEW_REQUIRED").SetOperator("system").SetDetail(string(detail)).Save(ctx); err != nil {
+		return false, err
+	}
+	if err = tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // One policy for canonical and coupon confirmations. Coupon callers evaluate
 // this predicate while holding the order row lock in their financial transaction.
 func paymentRecoveryEligibility(ctx context.Context, o *dbent.PaymentOrder, pk string, now time.Time) predicate.PaymentOrder {
-	grace := now.Add(-paymentGraceMinutes * time.Minute)
+	expired := paymentorder.StatusEQ(OrderStatusExpired)
 	if pk == payment.TypeBEpusdt && psSnapshotStringValue(o.ProviderSnapshot["collection_mode"]) == "embedded" {
 		// Match the collection engine's three-hour historical scan window.
 		// Chain confirmations and callback retries can exceed the fiat grace.
-		grace = now.Add(-bepusdtOrderRecoveryWindow)
+		expired = paymentorder.And(expired, paymentorder.UpdatedAtGTE(now.Add(-bepusdtOrderRecoveryWindow)))
 	}
-	expired := paymentorder.And(paymentorder.StatusEQ(OrderStatusExpired), paymentorder.UpdatedAtGTE(grace))
 	if payment.GetBasePaymentType(pk) == payment.TypeEasyPay {
 		expired = paymentorder.And(paymentorder.StatusEQ(OrderStatusExpired), paymentorder.ExpiresAtGTE(now.Add(-easyPayOrderRecoveryWindow)))
 	}
@@ -249,12 +344,24 @@ func paymentRecoveryEligibility(ctx context.Context, o *dbent.PaymentOrder, pk s
 func (s *PaymentService) alreadyProcessed(ctx context.Context, o *dbent.PaymentOrder) error {
 	cur, err := s.entClient.PaymentOrder.Get(ctx, o.ID)
 	if err != nil {
-		return nil
+		if dbent.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("reload payment order %d: %w", o.ID, err)
 	}
 	switch cur.Status {
 	case OrderStatusCompleted, OrderStatusRefunded:
 		return nil
-	case OrderStatusFailed, OrderStatusPaid, OrderStatusRecharging:
+	case OrderStatusPaid, OrderStatusRecharging:
+		return s.executeFulfillment(ctx, o.ID)
+	case OrderStatusFailed:
+		if review, _ := cur.ProviderSnapshot["payment_review_required"].(bool); review {
+			return nil // Evidence was committed; duplicate delivery cannot approve fulfillment.
+		}
+		if cur.PaidAt == nil {
+			slog.Warn("skipping fulfillment for unpaid failed order", "orderID", o.ID)
+			return infraerrors.Conflict("PAYMENT_EVIDENCE_REQUIRED", "verified payment evidence has not been retained; retry notification")
+		}
 		return s.executeFulfillment(ctx, o.ID)
 	case OrderStatusExpired:
 		slog.Warn("webhook payment success for expired order beyond grace period",
@@ -279,6 +386,9 @@ func (s *PaymentService) alreadyProcessed(ctx context.Context, o *dbent.PaymentO
 }
 
 func (s *PaymentService) executeFulfillment(ctx context.Context, oid int64) error {
+	ctx, cancel := paymentFulfillmentContext(ctx)
+	defer cancel()
+
 	o, err := s.entClient.PaymentOrder.Get(ctx, oid)
 	if err != nil {
 		return fmt.Errorf("get order: %w", err)
@@ -318,6 +428,9 @@ func (s *PaymentService) rejectUnsupportedOrderType(ctx context.Context, o *dben
 }
 
 func (s *PaymentService) ExecuteBalanceFulfillment(ctx context.Context, oid int64) error {
+	ctx, cancel := paymentFulfillmentContext(ctx)
+	defer cancel()
+
 	o, err := s.entClient.PaymentOrder.Get(ctx, oid)
 	if err != nil {
 		return infraerrors.NotFound("NOT_FOUND", "order not found")
@@ -333,6 +446,12 @@ func (s *PaymentService) ExecuteBalanceFulfillment(ctx context.Context, oid int6
 	}
 	if o.Status != OrderStatusPaid && o.Status != OrderStatusFailed && o.Status != OrderStatusRecharging {
 		return infraerrors.BadRequest("INVALID_STATUS", "order cannot fulfill in status "+o.Status)
+	}
+	if o.Status == OrderStatusFailed && o.PaidAt == nil {
+		return infraerrors.BadRequest("INVALID_STATUS", "order is not paid")
+	}
+	if review, _ := o.ProviderSnapshot["payment_review_required"].(bool); review {
+		return infraerrors.Conflict("PAYMENT_REVIEW_REQUIRED", "Verified payment requires administrator review")
 	}
 	if orderHasCoupon(o) {
 		if o.PaidAt == nil {
@@ -635,9 +754,15 @@ func (s *PaymentService) sendSubscriptionPurchaseSuccessNotification(ctx context
 }
 
 func (s *PaymentService) ExecuteSubscriptionFulfillment(ctx context.Context, oid int64) error {
+	ctx, cancel := paymentFulfillmentContext(ctx)
+	defer cancel()
+
 	o, err := s.entClient.PaymentOrder.Get(ctx, oid)
 	if err != nil {
 		return infraerrors.NotFound("NOT_FOUND", "order not found")
+	}
+	if o.OrderType != payment.OrderTypeSubscription {
+		return infraerrors.BadRequest("INVALID_ORDER_TYPE", "order is not a subscription order")
 	}
 	if o.Status == OrderStatusCompleted {
 		return nil
@@ -647,6 +772,12 @@ func (s *PaymentService) ExecuteSubscriptionFulfillment(ctx context.Context, oid
 	}
 	if o.Status != OrderStatusPaid && o.Status != OrderStatusFailed && o.Status != OrderStatusRecharging {
 		return infraerrors.BadRequest("INVALID_STATUS", "order cannot fulfill in status "+o.Status)
+	}
+	if o.Status == OrderStatusFailed && o.PaidAt == nil {
+		return infraerrors.BadRequest("INVALID_STATUS", "order is not paid")
+	}
+	if review, _ := o.ProviderSnapshot["payment_review_required"].(bool); review {
+		return infraerrors.Conflict("PAYMENT_REVIEW_REQUIRED", "Verified payment requires administrator review")
 	}
 	if o.SubscriptionGroupID == nil || o.SubscriptionDays == nil {
 		return infraerrors.BadRequest("INVALID_STATUS", "missing subscription info")
@@ -983,6 +1114,11 @@ func (s *PaymentService) markFailed(ctx context.Context, oid int64, lease *payme
 		slog.Error("mark FAILED without fulfillment lease", "orderID", oid)
 		return
 	}
+	// Execution may have exhausted its deadline. Cleanup gets a separate budget,
+	// while the lease CAS below still rejects a worker whose ownership was lost.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), paymentFailureFinalizationTimeout)
+	defer cancel()
+
 	now := time.Now()
 	r := psErrMsg(cause)
 	// The lease version prevents a stale worker from overwriting a newer owner.
@@ -1029,6 +1165,34 @@ func (s *PaymentService) RetryFulfillmentWithApproval(ctx context.Context, oid i
 	}
 	if !isSupportedPaymentOrderType(o.OrderType) {
 		return infraerrors.BadRequest("INVALID_ORDER_TYPE", "unsupported order type")
+	}
+	if review, _ := o.ProviderSnapshot["payment_review_required"].(bool); review {
+		if !confirmed {
+			return infraerrors.BadRequest("PAYMENT_REVIEW_CONFIRMATION_REQUIRED", "Explicit administrator confirmation is required for this verified payment hold")
+		}
+		tx, e := s.entClient.Tx(ctx)
+		if e != nil {
+			return e
+		}
+		defer func() { _ = tx.Rollback() }()
+		result, e := tx.ExecContext(ctx, `UPDATE payment_orders SET status='PAID',provider_snapshot=provider_snapshot-'payment_review_required' WHERE id=$1 AND status='FAILED' AND paid_at IS NOT NULL AND updated_at=$2 AND provider_snapshot->>'payment_review_required'='true'`, oid, o.UpdatedAt)
+		if e != nil {
+			return e
+		}
+		count, e := result.RowsAffected()
+		if e != nil {
+			return e
+		}
+		if count != 1 {
+			return infraerrors.Conflict("PAYMENT_REVIEW_CONFLICT", "order changed during payment review")
+		}
+		if _, e = tx.PaymentAuditLog.Create().SetOrderID(strconv.FormatInt(oid, 10)).
+			SetAction("PAYMENT_RECOVERY_APPROVED").SetOperator("admin").SetDetail(`{"reason":"manual reconciliation approved fulfillment"}`).Save(ctx); e != nil {
+			return e
+		}
+		if e = tx.Commit(); e != nil {
+			return e
+		}
 	}
 	if review, _ := o.ProviderSnapshot["coupon_review_required"].(bool); review {
 		if !confirmed {

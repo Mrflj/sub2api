@@ -2,22 +2,23 @@ package routes
 
 import (
 	"errors"
+	"fmt"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requesttiming"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
-	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requestmodel"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
 )
 
 // RegisterGatewayRoutes 注册 API 网关路由（Claude/OpenAI/Gemini 兼容）
@@ -54,15 +55,25 @@ func RegisterGatewayRoutes(
 	}
 	r.GET("/api/bps-images/:token", imageOwner, h.OpenAIGateway.ExcelBPSImage)
 	r.HEAD("/api/bps-images/:token", imageOwner, h.OpenAIGateway.ExcelBPSImage)
-	var trafficRecorder middleware.TrafficRecorder
-	if h.Admin != nil && h.Admin.Usage != nil {
-		trafficRecorder = h.Admin.Usage
-	}
-	traffic := middleware.UserTraffic(trafficRecorder)
 	bodyBudget := pkghttputil.NewBodyMemoryBudget(cfg.Gateway.RequestBodyMemoryBudgetBytes)
 	bodyLimit := middleware.RequestBodyLimit(cfg.Gateway.MaxBodySize, bodyBudget)
 	textBodyLimit := middleware.RequestBodyLimit(cfg.Gateway.TextMaxBodySize, bodyBudget)
 	imageAdmission := middleware.ExcelBPSImageAdmission()
+	// 分组链上的中间件（白名单、字段歧义检查、合成路由）会在 handler 之前读完
+	// 请求体，路由级的上限来不及生效；纯文本入口的上限必须在分组层按路由选择。
+	textBodyRoutes := map[string]bool{
+		"/v1/systemone":                   true,
+		"/v1/alpha/search":                true,
+		"/v1/embeddings":                  true,
+		"/backend-api/codex/alpha/search": true,
+	}
+	groupBodyLimit := func(c *gin.Context) {
+		if textBodyRoutes[c.FullPath()] {
+			textBodyLimit(c)
+			return
+		}
+		bodyLimit(c)
+	}
 	clientRequestID := middleware.ClientRequestID()
 	opsErrorLogger := handler.OpsErrorLoggerMiddleware(opsService)
 	var captureTraffic gin.HandlerFunc
@@ -73,7 +84,7 @@ func RegisterGatewayRoutes(
 	}
 
 	endpointNorm := handler.InboundEndpointMiddleware()
-	compositeTarget := compositeTargetPlatformMiddleware(compositeResolver)
+	compositeTarget := compositeTargetPlatformMiddleware(compositeResolver, h.Gateway.GeminiResponsesContinuationOwner)
 	compositeGeminiTarget := compositeGeminiTargetPlatformMiddleware(compositeResolver)
 
 	// 未分组 Key 拦截中间件（按协议格式区分错误响应）
@@ -89,7 +100,7 @@ func RegisterGatewayRoutes(
 		original := groupModelAllowlist
 		groupModelAllowlist = func(c *gin.Context) {
 			path := c.Request.URL.Path
-			discovery := c.Request.Method == http.MethodGet && (strings.Contains(path, "/models") || strings.HasSuffix(path, "/usage"))
+			discovery := c.Request.Method == http.MethodGet && (strings.Contains(path, "/models") || strings.HasSuffix(path, "/usage") || middleware.IsGatewayUsagePath(path))
 			generation := (c.Request.Method == http.MethodPost && (strings.HasSuffix(path, "/responses") || strings.HasSuffix(path, "/chat/completions"))) || (c.Request.Method == http.MethodGet && strings.HasSuffix(path, "/responses"))
 			key, ok := middleware.GetAPIKeyFromContext(c)
 			if !discovery && (!generation || !ok || key.Group == nil || key.Group.Platform != service.PlatformOpenAI) {
@@ -106,25 +117,23 @@ func RegisterGatewayRoutes(
 	groupBlockSubagents := middleware.GroupBlockSubagents()
 	groupPrompt := middleware.GroupPrompt(settingService)
 
-	isOpenAIResponsesCompatibleGatewayPlatform := func(c *gin.Context) bool {
-		// openai、grok 与多协议 API Key 供应商经 OpenAI 网关转发（平台清单）。
-		return domain.UsesOpenAIGateway(getGroupPlatform(c))
-	}
+	// 请求体字段歧义拒绝：同名字段重复且取值不一致（如两个不同的 model）时，
+	// 计费读到的值和实际转发的值会分叉。对所有分组生效，紧跟在白名单准入之后、
+	// 合成路由改写之前，白名单的拒绝响应保持不变。
+	rejectConflictingFields := middleware.RejectConflictingRequestFields()
+
+	// 单目标与账号池统一走 dispatcher：池候选全属 OpenAI 兼容族进 OpenAI
+	// CountTokens，其余（跨族池 / 非兼容族单目标）落通用网关。
 	countTokensHandler := func(c *gin.Context) {
-		switch platform := getGroupPlatform(c); {
-		case platform == service.PlatformGrok:
-			h.OpenAIGateway.GrokCountTokens(c)
-		case domain.UsesOpenAIGateway(platform):
-			h.OpenAIGateway.CountTokens(c)
-		default:
-			h.Gateway.CountTokens(c)
-		}
+		dispatchOpenAICompatibleCountTokens(c, h.OpenAIGateway.CountTokens, h.OpenAIGateway.GrokCountTokens, h.Gateway.CountTokens)
 	}
 	codexModelsHandler := func(c *gin.Context) {
 		dispatchCodexModelsGateway(c, h.OpenAIGateway.CodexModels, h.Gateway.CodexModels)
 	}
 	modelsHandler := func(c *gin.Context) {
-		if c.Query("client_version") != "" {
+		// The download UI selects the manifest format without pinning a client
+		// version; the service then uses its automatically maintained identity.
+		if c.Query("format") == "codex" || c.Query("client_version") != "" {
 			codexModelsHandler(c)
 			return
 		}
@@ -150,14 +159,21 @@ func RegisterGatewayRoutes(
 		}
 	}
 	videoGenerationHandler := func(c *gin.Context) {
-		if getGroupPlatform(c) == service.PlatformMiniMax {
+		platform := getGroupPlatform(c)
+		openAICreatePath := strings.HasSuffix(c.FullPath(), "/videos") ||
+			(platform == service.PlatformOpenAI && strings.HasSuffix(c.FullPath(), "/videos/generations"))
+		if (platform == service.PlatformOpenAI || platform == service.PlatformQwen) && openAICreatePath &&
+			h.OpenAIGateway.TryOpenAIVideoGeneration(c) {
+			return
+		}
+		if platform == service.PlatformMiniMax {
 			h.OpenAIGateway.MiniMaxH3Videos(c)
 			return
 		}
 		// Video status/content lookups below already allow Composite groups; keep
 		// task creation aligned so composite keys that route to Grok accounts can
 		// submit video generation jobs.
-		if platform := getGroupPlatform(c); platform == service.PlatformGrok || platform == service.PlatformComposite {
+		if platform == service.PlatformGrok || platform == service.PlatformComposite {
 			h.OpenAIGateway.GrokVideoGeneration(c)
 			return
 		}
@@ -169,15 +185,33 @@ func RegisterGatewayRoutes(
 			},
 		})
 	}
+	dispatchOpenAIVideoLookup := func(c *gin.Context, platform, suffix string) bool {
+		if !strings.HasSuffix(c.FullPath(), suffix) || (platform != service.PlatformOpenAI && platform != service.PlatformQwen && platform != service.PlatformComposite) {
+			return false
+		}
+		if service.IsOpenAIVideoTaskID(c.Param("request_id")) {
+			h.OpenAIGateway.OpenAIVideoLookup(c)
+			return true
+		}
+		if platform == service.PlatformComposite {
+			return false // A non-proxy ID may belong to a Grok task.
+		}
+		c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"type": "not_found_error", "message": "Video request not found"}})
+		return true
+	}
 	videoStatusHandler := func(c *gin.Context) {
-		if getGroupPlatform(c) == service.PlatformMiniMax {
+		platform := getGroupPlatform(c)
+		if dispatchOpenAIVideoLookup(c, platform, "/videos/:request_id") {
+			return
+		}
+		if platform == service.PlatformMiniMax {
 			h.OpenAIGateway.MiniMaxH3Videos(c)
 			return
 		}
 		// Video status requests do not carry a model, so composite groups cannot
 		// be resolved by compositeTargetPlatformMiddleware. Route them through
 		// the Grok handler and let scheduler/account selection enforce capacity.
-		if getGroupPlatform(c) == service.PlatformGrok || getGroupPlatform(c) == service.PlatformComposite {
+		if platform == service.PlatformGrok || platform == service.PlatformComposite {
 			h.OpenAIGateway.GrokVideoStatus(c)
 			return
 		}
@@ -190,14 +224,18 @@ func RegisterGatewayRoutes(
 		})
 	}
 	videoContentHandler := func(c *gin.Context) {
-		if getGroupPlatform(c) == service.PlatformMiniMax {
+		platform := getGroupPlatform(c)
+		if dispatchOpenAIVideoLookup(c, platform, "/videos/:request_id/content") {
+			return
+		}
+		if platform == service.PlatformMiniMax {
 			h.OpenAIGateway.MiniMaxH3Videos(c)
 			return
 		}
 		// Video content requests do not carry a model, so composite groups cannot
 		// be resolved by compositeTargetPlatformMiddleware. Route them through
 		// the Grok handler just like video status lookups.
-		if getGroupPlatform(c) == service.PlatformGrok || getGroupPlatform(c) == service.PlatformComposite {
+		if platform == service.PlatformGrok || platform == service.PlatformComposite {
 			h.OpenAIGateway.GrokVideoContent(c)
 			return
 		}
@@ -240,8 +278,18 @@ func RegisterGatewayRoutes(
 				})
 				return
 			}
-			if service.IsOpenAIResponsesInputTokensRequestPath(c) && isOpenAIResponsesCompatibleGatewayPlatform(c) {
-				h.OpenAIGateway.ResponsesInputTokens(c)
+			if service.IsOpenAIResponsesInputTokensRequestPath(c) {
+				if isOpenAIResponsesCompatibleGatewayPlatform(c) {
+					h.OpenAIGateway.ResponsesInputTokens(c)
+					return
+				}
+				service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
+				c.AbortWithStatusJSON(http.StatusNotFound, gin.H{
+					"error": gin.H{
+						"type":    "not_found_error",
+						"message": "Responses input_tokens is not supported for this platform",
+					},
+				})
 				return
 			}
 			next(c)
@@ -250,15 +298,18 @@ func RegisterGatewayRoutes(
 
 	// API网关（Claude API兼容）
 	gateway := r.Group("/v1")
-	gateway.Use(traffic, bodyLimit)
+	gateway.Use(groupBodyLimit)
 	gateway.Use(clientRequestID)
 	gateway.Use(opsErrorLogger)
 	gateway.Use(endpointNorm)
+	gateway.Use(middleware.DeepseekToolsBodyLimit(cfg.Gateway.TextMaxBodySize, cfg.Gateway.MaxBodySize))
 	gateway.Use(gin.HandlerFunc(apiKeyAuth))
+	gateway.GET("/sub2api/group-health", channelMonitorModeV3Guard(settingService), h.ChannelMonitorV3.KeyGroupHealth)
+	gateway.Use(h.OpenAIGateway.AdmitDeepseekUpload)
 	gateway.Use(captureTraffic)
 	gateway.Use(imageAdmission)
 	gateway.GET("/sub2api/billing", h.Gateway.KeyBillingInfo)
-	gateway.Use(groupModelAllowlist, apiKeyModelPolicy)
+	gateway.Use(groupModelAllowlist, rejectConflictingFields, apiKeyModelPolicy)
 	gateway.Use(groupCodexCLIOnly, groupBlockSubagents)
 	gateway.Use(groupAntiDistillation, groupStreamOnly)
 	gateway.Use(groupPrompt)
@@ -272,54 +323,40 @@ func RegisterGatewayRoutes(
 	{
 		// /v1/messages: auto-route based on group platform
 		gateway.POST("/messages", func(c *gin.Context) {
-			if isOpenAIResponsesCompatibleGatewayPlatform(c) {
-				h.OpenAIGateway.Messages(c)
-				return
-			}
-			h.Gateway.Messages(c)
+			dispatchOpenAICompatibleGateway(c, h.OpenAIGateway.Messages, h.Gateway.Messages)
 		})
-		// System One carries only JSON text, so it uses the text body limit.
-		gateway.POST("/systemone", textBodyLimit, h.Gateway.SystemOne)
+		// System One carries only JSON text; groupBodyLimit applies the text body limit.
+		gateway.POST("/systemone", h.Gateway.SystemOne)
 		// /v1/messages/count_tokens: OpenAI bridges upstream, Grok estimates
 		// locally, and Anthropic-compatible platforms retain their existing path.
 		gateway.POST("/messages/count_tokens", countTokensHandler)
 		// Codex CLI / Codex app refresh their model picker from the provider's
-		// /models endpoint with a client_version query and expect the ChatGPT
-		// Codex manifest format; other clients keep the OpenAI-style list.
+		// /models endpoint with client_version (client negotiation) or
+		// format=codex (automatic download catalog). Other clients keep the
+		// OpenAI-style list.
 		gateway.GET("/models", modelsHandler)
 		// Single-model discovery never selects the Codex client_version manifest.
 		gateway.GET("/models/:model", h.Gateway.Models)
 		gateway.GET("/usage", h.Gateway.Usage)
+		gateway.GET("/usage/records", h.UsageRecords.List)
 		gateway.POST("/live", h.OpenAIGateway.Live)
 		gateway.GET("/live/:call_id", h.OpenAIGateway.LiveSideband)
 		// OpenAI Responses API: auto-route based on group platform
 		gateway.POST("/responses", func(c *gin.Context) {
-			if isOpenAIResponsesCompatibleGatewayPlatform(c) {
-				h.OpenAIGateway.Responses(c)
-				return
-			}
-			h.Gateway.Responses(c)
+			dispatchOpenAICompatibleGateway(c, h.OpenAIGateway.Responses, h.Gateway.Responses)
 		})
 		gateway.POST("/responses/*subpath", guardResponsesSubpath(func(c *gin.Context) {
-			if isOpenAIResponsesCompatibleGatewayPlatform(c) {
-				h.OpenAIGateway.Responses(c)
-				return
-			}
-			h.Gateway.Responses(c)
+			dispatchOpenAICompatibleGateway(c, h.OpenAIGateway.Responses, h.Gateway.Responses)
 		}))
-		gateway.POST("/alpha/search", textBodyLimit, h.OpenAIGateway.AlphaSearch)
+		gateway.POST("/alpha/search", h.OpenAIGateway.AlphaSearch)
 		gateway.GET("/responses", func(c *gin.Context) {
 			h.OpenAIGateway.ResponsesWebSocket(c)
 		})
 		// OpenAI Chat Completions API: auto-route based on group platform
 		gateway.POST("/chat/completions", func(c *gin.Context) {
-			if isOpenAIResponsesCompatibleGatewayPlatform(c) {
-				h.OpenAIGateway.ChatCompletions(c)
-				return
-			}
-			h.Gateway.ChatCompletions(c)
+			dispatchOpenAICompatibleGateway(c, h.OpenAIGateway.ChatCompletions, h.Gateway.ChatCompletions)
 		})
-		gateway.POST("/embeddings", textBodyLimit, func(c *gin.Context) {
+		gateway.POST("/embeddings", func(c *gin.Context) {
 			if !isOpenAIOnlyEndpointGatewayPlatform(c) {
 				service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
 				c.JSON(http.StatusNotFound, gin.H{
@@ -423,17 +460,47 @@ func RegisterGatewayRoutes(
 			}
 			h.Gateway.XSearch(c)
 		})
+
+		// DeepSeek 工具专属；OpenAI 分组共用 Files 路由，存储和账号能力分离。
+		// 与既有路由无冲突（蓝图 §1 已核）；只挂 /v1 组，不加根路径别名。
+		deepseekToolsGate := func(handler gin.HandlerFunc) gin.HandlerFunc {
+			return func(c *gin.Context) {
+				platform := getGroupPlatform(c)
+				openAIFiles := platform == service.PlatformOpenAI && strings.HasPrefix(c.FullPath(), "/v1/files") && !service.IsDeepseekFilesAnthropicRequest(c)
+				if !openAIFiles && platform != service.PlatformDeepseek && platform != service.PlatformComposite {
+					service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
+					response := gin.H{"error": gin.H{"type": "not_found_error", "message": "DeepSeek tools API is not supported for this platform"}}
+					if strings.HasPrefix(c.FullPath(), "/v1/files") && service.IsDeepseekFilesAnthropicRequest(c) {
+						response["type"] = "error"
+					}
+					c.JSON(http.StatusNotFound, response)
+					return
+				}
+				handler(c)
+			}
+		}
+		gateway.POST("/tools/search", deepseekToolsGate(func(c *gin.Context) { h.OpenAIGateway.DeepseekTools(c, "search") }))
+		gateway.POST("/tools/fetch", deepseekToolsGate(func(c *gin.Context) { h.OpenAIGateway.DeepseekTools(c, "fetch") }))
+		gateway.POST("/tools/ocr", deepseekToolsGate(func(c *gin.Context) { h.OpenAIGateway.DeepseekTools(c, "ocr") }))
+		gateway.POST("/tools/asr", deepseekToolsGate(func(c *gin.Context) { h.OpenAIGateway.DeepseekTools(c, "asr") }))
+		gateway.POST("/tools/tts", deepseekToolsGate(func(c *gin.Context) { h.OpenAIGateway.DeepseekTools(c, "tts") }))
+		gateway.POST("/files", deepseekToolsGate(func(c *gin.Context) { h.OpenAIGateway.DeepseekTools(c, "files_create") }))
+		gateway.GET("/files", deepseekToolsGate(func(c *gin.Context) { h.OpenAIGateway.DeepseekTools(c, "files_list") }))
+		gateway.GET("/files/:file_id", deepseekToolsGate(func(c *gin.Context) { h.OpenAIGateway.DeepseekTools(c, "files_get/"+c.Param("file_id")) }))
+		gateway.GET("/files/:file_id/content", deepseekToolsGate(func(c *gin.Context) { h.OpenAIGateway.DeepseekTools(c, "files_content/"+c.Param("file_id")) }))
+		gateway.DELETE("/files/:file_id", deepseekToolsGate(func(c *gin.Context) { h.OpenAIGateway.DeepseekTools(c, "files_delete/"+c.Param("file_id")) }))
 	}
 
 	// Gemini 原生 API 兼容层（Gemini SDK/CLI 直连）
 	gemini := r.Group("/v1beta")
-	gemini.Use(traffic, bodyLimit)
+	gemini.Use(bodyLimit)
 	gemini.Use(clientRequestID)
 	gemini.Use(opsErrorLogger)
 	gemini.Use(endpointNorm)
 	gemini.Use(middleware.APIKeyAuthWithSubscriptionGoogle(apiKeyService, subscriptionService, cfg))
 	gemini.Use(captureTraffic)
 	gemini.Use(groupModelAllowlist)
+	gemini.Use(rejectConflictingFields)
 	gemini.Use(groupCodexCLIOnly, groupBlockSubagents)
 	gemini.Use(groupStreamOnly)
 	gemini.Use(groupPrompt)
@@ -463,16 +530,12 @@ func RegisterGatewayRoutes(
 
 	// OpenAI Responses API（不带v1前缀的别名）— auto-route based on group platform
 	responsesHandler := func(c *gin.Context) {
-		if isOpenAIResponsesCompatibleGatewayPlatform(c) {
-			h.OpenAIGateway.Responses(c)
-			return
-		}
-		h.Gateway.Responses(c)
+		dispatchOpenAICompatibleGateway(c, h.OpenAIGateway.Responses, h.Gateway.Responses)
 	}
 	// 根路径别名共用中间件链：白名单准入在 apiKeyAuth 之后、compositeTarget
 	// 之前，避免逐条路由手工维护链导致漏挂。
 	rootRoute := func(method, path string, limit gin.HandlerFunc, handler gin.HandlerFunc) {
-		r.Handle(method, path, traffic, limit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), captureTraffic, imageAdmission, groupModelAllowlist, apiKeyModelPolicy, groupCodexCLIOnly, groupBlockSubagents, groupAntiDistillation, groupStreamOnly, groupPrompt, apiKeyLongContext, podRoute, compositeTarget, apiKeyLongContext, requireGroupAnthropic, handler)
+		r.Handle(method, path, limit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), captureTraffic, imageAdmission, groupModelAllowlist, rejectConflictingFields, apiKeyModelPolicy, groupCodexCLIOnly, groupBlockSubagents, groupAntiDistillation, groupStreamOnly, groupPrompt, apiKeyLongContext, podRoute, compositeTarget, apiKeyLongContext, requireGroupAnthropic, handler)
 	}
 	for _, prefix := range []string{"/api/v3", "/v3", "/v1", ""} {
 		rootRoute(http.MethodPost, prefix+"/contents/generations/tasks", bodyLimit, h.OpenAIGateway.SeedanceTasks)
@@ -489,13 +552,13 @@ func RegisterGatewayRoutes(
 	rootRoute(http.MethodGet, "/models/:model", bodyLimit, h.Gateway.Models)
 	rootRoute(http.MethodPost, "/messages/count_tokens", bodyLimit, countTokensHandler)
 	codexDirect := r.Group("/backend-api/codex")
-	codexDirect.Use(traffic, bodyLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), captureTraffic, imageAdmission, groupModelAllowlist, apiKeyModelPolicy, groupCodexCLIOnly, groupBlockSubagents, groupAntiDistillation, groupStreamOnly, groupPrompt, apiKeyLongContext, podRoute, compositeTarget, apiKeyLongContext, requireGroupAnthropic)
+	codexDirect.Use(groupBodyLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), captureTraffic, imageAdmission, groupModelAllowlist, rejectConflictingFields, apiKeyModelPolicy, groupCodexCLIOnly, groupBlockSubagents, groupAntiDistillation, groupStreamOnly, groupPrompt, apiKeyLongContext, podRoute, compositeTarget, apiKeyLongContext, requireGroupAnthropic)
 	{
 		codexDirect.POST("/realtime/calls", h.OpenAIGateway.Live)
 		codexDirect.GET("/:call_id", h.OpenAIGateway.LiveSideband)
 		codexDirect.POST("/responses", responsesHandler)
 		codexDirect.POST("/responses/*subpath", guardResponsesSubpath(responsesHandler))
-		codexDirect.POST("/alpha/search", textBodyLimit, h.OpenAIGateway.AlphaSearch)
+		codexDirect.POST("/alpha/search", h.OpenAIGateway.AlphaSearch)
 		codexDirect.GET("/responses", func(c *gin.Context) {
 			h.OpenAIGateway.ResponsesWebSocket(c)
 		})
@@ -503,11 +566,7 @@ func RegisterGatewayRoutes(
 	}
 	// OpenAI Chat Completions API（不带v1前缀的别名）— auto-route based on group platform
 	rootRoute(http.MethodPost, "/chat/completions", bodyLimit, func(c *gin.Context) {
-		if isOpenAIResponsesCompatibleGatewayPlatform(c) {
-			h.OpenAIGateway.ChatCompletions(c)
-			return
-		}
-		h.Gateway.ChatCompletions(c)
+		dispatchOpenAICompatibleGateway(c, h.OpenAIGateway.ChatCompletions, h.Gateway.ChatCompletions)
 	})
 	rootRoute(http.MethodPost, "/embeddings", textBodyLimit, func(c *gin.Context) {
 		if !isOpenAIOnlyEndpointGatewayPlatform(c) {
@@ -600,18 +659,18 @@ func RegisterGatewayRoutes(
 	})
 
 	// Antigravity 模型列表
-	r.GET("/antigravity/models", traffic, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic, h.Gateway.AntigravityModels)
+	r.GET("/antigravity/models", gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic, h.Gateway.AntigravityModels)
 
 	// Antigravity 专用路由（仅使用 antigravity 账户，不混合调度）
 	antigravityV1 := r.Group("/antigravity/v1")
-	antigravityV1.Use(traffic, bodyLimit)
+	antigravityV1.Use(bodyLimit)
 	antigravityV1.Use(clientRequestID)
 	antigravityV1.Use(opsErrorLogger)
 	antigravityV1.Use(endpointNorm)
 	antigravityV1.Use(middleware.ForcePlatform(service.PlatformAntigravity))
 	antigravityV1.Use(gin.HandlerFunc(apiKeyAuth))
 	antigravityV1.Use(captureTraffic)
-	antigravityV1.Use(groupModelAllowlist, apiKeyModelPolicy)
+	antigravityV1.Use(groupModelAllowlist, rejectConflictingFields, apiKeyModelPolicy)
 	antigravityV1.Use(groupCodexCLIOnly, groupBlockSubagents)
 	antigravityV1.Use(groupStreamOnly)
 	antigravityV1.Use(groupPrompt)
@@ -625,7 +684,7 @@ func RegisterGatewayRoutes(
 	}
 
 	antigravityV1Beta := r.Group("/antigravity/v1beta")
-	antigravityV1Beta.Use(traffic, bodyLimit)
+	antigravityV1Beta.Use(bodyLimit)
 	antigravityV1Beta.Use(clientRequestID)
 	antigravityV1Beta.Use(opsErrorLogger)
 	antigravityV1Beta.Use(endpointNorm)
@@ -633,6 +692,7 @@ func RegisterGatewayRoutes(
 	antigravityV1Beta.Use(middleware.APIKeyAuthWithSubscriptionGoogle(apiKeyService, subscriptionService, cfg))
 	antigravityV1Beta.Use(captureTraffic)
 	antigravityV1Beta.Use(groupModelAllowlist)
+	antigravityV1Beta.Use(rejectConflictingFields)
 	antigravityV1Beta.Use(groupCodexCLIOnly, groupBlockSubagents)
 	antigravityV1Beta.Use(groupStreamOnly)
 	antigravityV1Beta.Use(groupPrompt)
@@ -668,7 +728,116 @@ func getGroupPlatform(c *gin.Context) string {
 	return apiKey.Group.Platform
 }
 
-func compositeTargetPlatformMiddleware(resolver *service.CompositeRouteResolver) gin.HandlerFunc {
+// isOpenAICompatibleGatewayFamilyPlatform 报告单个平台是否经 OpenAI 网关转发
+// （openai/grok/国产 OpenAI 兼容供应商/OpenCode Go/Ollama Cloud）。
+func isOpenAICompatibleGatewayFamilyPlatform(platform string) bool {
+	return platform == service.PlatformOpenAI || platform == service.PlatformGrok ||
+		service.IsMultiProtocolAPIKeyProvider(platform)
+}
+
+// compositePoolCandidatePlatforms 返回 composite 账号池请求的候选平台集合；
+// 非池请求（未写池候选）返回 false。与 service pool 语义一致：已有明确
+// resolved endpoint pin（如 Gemini fallback、显式 single 决策）时按 single
+// 处理——候选数据保留在 ctx 但不作为活跃池。
+func compositePoolCandidatePlatforms(c *gin.Context) ([]string, bool) {
+	if c == nil || c.Request == nil {
+		return nil, false
+	}
+	if _, resolved := service.ResolvedTargetPlatformFromContext(c.Request.Context()); resolved {
+		return nil, false
+	}
+	candidates := service.CompositeCandidatePlatformsFromContext(c.Request.Context())
+	if len(candidates) == 0 {
+		return nil, false
+	}
+	return candidates, true
+}
+
+// writeCompositeRouteAdmissionError 按实际入站 endpoint 选择错误信封：
+// messages 系列（Anthropic 协议入口）沿用 {"type":"error","error":{...}}，
+// 其余 OpenAI 端点沿用 {"error":{...}}，随后 Abort。
+func writeCompositeRouteAdmissionError(c *gin.Context, status int, message string) {
+	service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
+	envelope := gin.H{"error": gin.H{"type": "invalid_request_error", "message": message}}
+	if c.Request != nil && c.Request.URL != nil && strings.Contains(c.Request.URL.Path, "/messages") {
+		envelope = gin.H{"type": "error", "error": gin.H{"type": "invalid_request_error", "message": message}}
+	}
+	c.JSON(status, envelope)
+	c.Abort()
+}
+
+// isCompositeOpenAIFamilyPool 报告账号池候选是否全部属于 OpenAI 兼容族。
+// 池的 handler 家族只由族归属决定，与池大小无关。
+func isCompositeOpenAIFamilyPool(candidates []string) bool {
+	if len(candidates) == 0 {
+		return false
+	}
+	for _, platform := range candidates {
+		if !isOpenAICompatibleGatewayFamilyPlatform(platform) {
+			return false
+		}
+	}
+	return true
+}
+
+// isOpenAIResponsesCompatibleGatewayPlatform 报告请求是否应进入 OpenAI 兼容族
+// handler。账号池请求没有单一目标平台：池候选全部属于兼容族才进入，混入其他
+// 族的池返回 false 落通用网关（generic handler 按选中账号的协议能力分发，
+// 不再显式拒绝），不允许按池大小或猜测选族。
+func isOpenAIResponsesCompatibleGatewayPlatform(c *gin.Context) bool {
+	if candidates, ok := compositePoolCandidatePlatforms(c); ok {
+		return isCompositeOpenAIFamilyPool(candidates)
+	}
+	return isOpenAICompatibleGatewayFamilyPlatform(getGroupPlatform(c))
+}
+
+// dispatchOpenAICompatibleGateway 把文本端点（messages/responses/chat
+// completions）路由进 OpenAI 兼容族：账号池候选全部属于兼容族 → OpenAI 网关；
+// 其余（跨族池 / 全原生协议族池）落通用网关——generic handler 在池激活时按
+// 选中账号的协议能力分发转发，不信任「一定有 anthropic 能力」；单目标沿用
+// 既有族判断落通用网关。
+func dispatchOpenAICompatibleGateway(c *gin.Context, openAIHandler, genericHandler gin.HandlerFunc) {
+	if candidates, ok := compositePoolCandidatePlatforms(c); ok {
+		if isCompositeOpenAIFamilyPool(candidates) {
+			openAIHandler(c)
+			return
+		}
+		genericHandler(c)
+		return
+	}
+	if isOpenAICompatibleGatewayFamilyPlatform(getGroupPlatform(c)) {
+		openAIHandler(c)
+		return
+	}
+	genericHandler(c)
+}
+
+// dispatchOpenAICompatibleCountTokens 沿用 count_tokens 的既有语义：openai 与
+// 国产兼容供应商走 OpenAI CountTokens，grok 走本地估算；账号池候选全部属于
+// 兼容族时进入 OpenAI CountTokens（沿用其原有端点能力/不支持语义），其余池落
+// 通用 CountTokens（generic 链路对不可计数账号按排除重选处理）。
+func dispatchOpenAICompatibleCountTokens(c *gin.Context, compatibleHandler, grokHandler, genericHandler gin.HandlerFunc) {
+	if candidates, ok := compositePoolCandidatePlatforms(c); ok {
+		if isCompositeOpenAIFamilyPool(candidates) {
+			compatibleHandler(c)
+			return
+		}
+		genericHandler(c)
+		return
+	}
+	platform := getGroupPlatform(c)
+	if platform == service.PlatformGrok {
+		grokHandler(c)
+		return
+	}
+	if isOpenAICompatibleGatewayFamilyPlatform(platform) {
+		compatibleHandler(c)
+		return
+	}
+	genericHandler(c)
+}
+
+func compositeTargetPlatformMiddleware(resolver *service.CompositeRouteResolver, geminiOwner ...func(*gin.Context, string) (int64, error)) gin.HandlerFunc {
 	if resolver == nil {
 		resolver = service.NewCompositeRouteResolver(nil)
 	}
@@ -681,7 +850,8 @@ func compositeTargetPlatformMiddleware(resolver *service.CompositeRouteResolver)
 			c.Next()
 			return
 		}
-		if c.Request == nil || c.Request.Method == http.MethodGet {
+		if c.Request == nil || c.Request.Method == http.MethodGet || middleware.IsExplicitVideoUpload(c) ||
+			(c.Request.Method == http.MethodDelete && c.FullPath() == "/v1/files/:file_id" && strings.HasPrefix(c.Param("file_id"), "file-cvx-")) {
 			done()
 			c.Next()
 			return
@@ -723,13 +893,85 @@ func compositeTargetPlatformMiddleware(resolver *service.CompositeRouteResolver)
 				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": decision.AmbiguousMessage()}})
 				return
 			}
+			if !decision.Matched {
+				if !compositeRouteResolutionRequired(c.Request.URL.Path) {
+					// 非文本端点（Seedance 任务、媒体等）由 handler 按自身平台语义处理。
+					requestmodel.ResetRequestBody(c.Request, body)
+					c.Next()
+					return
+				}
+				// 文本端点的模型既无显式路由、也无账号映射/候选池可归入具体平台：
+				// 继续放行只会落到通用网关并按通用协议报错。对 composite 在入口明确
+				// 以请求错误拒绝（带模型名与原因），信封按入站 endpoint 协议选择。
+				writeCompositeRouteAdmissionError(c, http.StatusBadRequest, fmt.Sprintf("Model %q cannot be resolved to any platform in this composite group (%s)", model, decision.Reason))
+				return
+			}
+			if isCompositePoolResponsesContinuation(c, decision, body) {
+				// 先按当前用户/API Key 查询 Gemini 状态。存在原账号归属时仅进入
+				// Gemini 池并固定账号；否则沿用 OpenAI 归属校验，不扩大未知响应的候选。
+				var geminiAccountID int64
+				if len(geminiOwner) > 0 && geminiOwner[0] != nil && !isCompositePoolResponsesCompact(c, decision, body) && !isCompositePoolResponsesInputTokens(c, decision) {
+					var stateErr error
+					geminiAccountID, stateErr = geminiOwner[0](c, strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String()))
+					if stateErr != nil && !errors.Is(stateErr, service.ErrGeminiResponsesStateNotFound) {
+						writeCompositeRouteAdmissionError(c, http.StatusServiceUnavailable, "Failed to load previous_response_id state")
+						return
+					}
+				}
+				if geminiAccountID > 0 {
+					hasGemini := false
+					for _, platform := range decision.CandidatePlatforms {
+						if platform == service.PlatformGemini {
+							hasGemini = true
+						}
+					}
+					if !hasGemini {
+						writeCompositeRouteAdmissionError(c, http.StatusBadRequest, "previous_response_id owner is outside this model's candidate pool")
+						return
+					}
+					decision.CandidatePlatforms = []string{service.PlatformGemini}
+					c.Request = c.Request.WithContext(service.WithGeminiResponsesContinuation(c.Request.Context(), geminiAccountID))
+				} else {
+					decision.CandidatePlatforms = openAICompatibleCandidatePlatforms(decision.CandidatePlatforms)
+				}
+				if len(decision.CandidatePlatforms) == 0 {
+					writeCompositeRouteAdmissionError(c, http.StatusBadRequest, fmt.Sprintf("Model %q has no OpenAI-compatible account in this composite group to continue previous_response_id; resend the full conversation without previous_response_id", model))
+					return
+				}
+			} else if isCompositePoolResponsesCompact(c, decision, body) {
+				// /responses/compact（含裸 /responses 的 compaction_trigger v1/v2）仅由 OpenAI 网关链
+				// 支持（含 compact 归一化、渠道限制与心跳）：跨族候选池收窄到 OpenAI 兼容族，
+				// 避免落入通用网关按普通 Responses 误转协议。
+				decision.CandidatePlatforms = openAICompatibleCandidatePlatforms(decision.CandidatePlatforms)
+				if len(decision.CandidatePlatforms) == 0 {
+					writeCompositeRouteAdmissionError(c, http.StatusBadRequest, fmt.Sprintf("Model %q has no OpenAI-compatible account in this composite group to support /responses/compact", model))
+					return
+				}
+			} else if isCompositePoolResponsesInputTokens(c, decision) {
+				// /responses/input_tokens 为免计费 token 预检端点，仅由 OpenAI 网关链支持：
+				// 跨族候选池收窄到 OpenAI 兼容族，防止落入通用网关触发真实推理并扣费。
+				decision.CandidatePlatforms = openAICompatibleCandidatePlatforms(decision.CandidatePlatforms)
+				if len(decision.CandidatePlatforms) == 0 {
+					writeCompositeRouteAdmissionError(c, http.StatusBadRequest, fmt.Sprintf("Model %q has no OpenAI-compatible account in this composite group to support /responses/input_tokens", model))
+					return
+				}
+			}
+			// Only our reserved file namespace narrows an unbound mixed pool.
+			// Native Files, client video and user-defined functions stay untouched.
+			if decision.TargetPlatform == "" && len(decision.CandidatePlatforms) != 0 &&
+				(routePath == "/v1/responses" || routePath == "/responses" || routePath == "/backend-api/codex/responses") &&
+				openaivideo.HasBridgeFileReference(body) {
+				if !slices.Contains(decision.CandidatePlatforms, service.PlatformOpenAI) {
+					writeCompositeRouteAdmissionError(c, http.StatusBadRequest, fmt.Sprintf("Model %q has no OpenAI account in this composite group to support video_read", model))
+					return
+				}
+				decision.CandidatePlatforms = []string{service.PlatformOpenAI}
+			}
 			if decision.Matched {
 				c.Request = c.Request.WithContext(service.WithCompositeRouteDecision(c.Request.Context(), decision))
 				if upstreamModel := strings.TrimSpace(decision.UpstreamModel); upstreamModel != "" && upstreamModel != model && gjson.ValidBytes(body) {
 					if _, modelPath := requestmodel.JSONModelPathForRoute(routePath, body); modelPath != "" {
-						if rewritten, rewriteErr := sjson.SetBytes(body, modelPath, upstreamModel); rewriteErr == nil {
-							body = rewritten
-						}
+						body = service.RewriteCompositeRequestModel(body, modelPath, upstreamModel)
 					}
 				}
 			}
@@ -756,7 +998,9 @@ func compositeGeminiTargetPlatformMiddleware(resolver *service.CompositeRouteRes
 					return
 				}
 				if decision.Matched {
-					c.Request = c.Request.WithContext(service.WithCompositeRouteDecision(c.Request.Context(), decision))
+					if narrowed, ok := narrowCompositeDecisionForGeminiEndpoint(decision); ok {
+						c.Request = c.Request.WithContext(service.WithCompositeRouteDecision(c.Request.Context(), narrowed))
+					}
 				}
 			}
 			if _, resolved := service.ResolvedTargetPlatformFromContext(c.Request.Context()); !resolved {
@@ -765,6 +1009,45 @@ func compositeGeminiTargetPlatformMiddleware(resolver *service.CompositeRouteRes
 		}
 		c.Next()
 	}
+}
+
+// narrowCompositeDecisionForGeminiEndpoint 约束 /v1beta/* 上的非显式路由归属决策：
+// 显式路由与内置 detector 原样保留；账号映射/账号池仅保留可承接 Gemini v1beta 的平台
+// （gemini / antigravity），避免外平台 "*" 通配把 /v1beta 钉死到不兼容平台报 400，
+// 也使 ["antigravity", "openai"] 池收窄到 antigravity 单目标继续服务。
+func narrowCompositeDecisionForGeminiEndpoint(decision service.CompositeRouteDecision) (service.CompositeRouteDecision, bool) {
+	if decision.Source != service.CompositeRouteSourceAccount && decision.Source != service.CompositeRouteSourceAccountPool {
+		return decision, true
+	}
+	isGeminiCapable := func(platform string) bool {
+		return platform == service.PlatformGemini || platform == service.PlatformAntigravity
+	}
+	if target := strings.TrimSpace(decision.TargetPlatform); target != "" {
+		if !isGeminiCapable(target) {
+			return service.CompositeRouteDecision{}, false
+		}
+		return decision, true
+	}
+	narrowed := make([]string, 0, len(decision.CandidatePlatforms))
+	for _, p := range decision.CandidatePlatforms {
+		if isGeminiCapable(p) {
+			narrowed = append(narrowed, p)
+		}
+	}
+	if len(narrowed) == 0 {
+		return service.CompositeRouteDecision{}, false
+	}
+	decision.Source = service.CompositeRouteSourceAccount
+	if len(narrowed) == 1 {
+		decision.TargetPlatform = narrowed[0]
+	} else {
+		decision.TargetPlatform = service.PlatformGemini
+	}
+	decision.CandidatePlatforms = nil
+	if strings.TrimSpace(decision.UpstreamModel) == "" {
+		decision.UpstreamModel = decision.PublicModel
+	}
+	return decision, true
 }
 
 // grokCustomVoiceEndpoint derives the upstream Voice endpoint for the
@@ -798,6 +1081,64 @@ func compositeGeminiModelFromParams(c *gin.Context) string {
 		return strings.TrimSpace(modelAction[:idx])
 	}
 	return modelAction
+}
+
+// isCompositePoolResponsesContinuation 报告请求是否为 composite 账号池上的 Responses
+// 续链（带 previous_response_id）。
+func isCompositePoolResponsesContinuation(c *gin.Context, decision service.CompositeRouteDecision, body []byte) bool {
+	if c == nil || c.Request == nil || c.Request.URL == nil || !strings.Contains(c.Request.URL.Path, "/responses") {
+		return false
+	}
+	if strings.TrimSpace(decision.TargetPlatform) != "" || len(decision.CandidatePlatforms) == 0 {
+		return false
+	}
+	return strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String()) != ""
+}
+
+func isCompositePoolResponsesCompact(c *gin.Context, decision service.CompositeRouteDecision, body []byte) bool {
+	if c == nil || c.Request == nil || c.Request.URL == nil {
+		return false
+	}
+	if strings.TrimSpace(decision.TargetPlatform) != "" || len(decision.CandidatePlatforms) == 0 {
+		return false
+	}
+	path := strings.TrimRight(c.Request.URL.Path, "/")
+	if strings.HasSuffix(path, "/responses/compact") {
+		return true
+	}
+	if path == "/v1/responses" || path == "/responses" || path == "/backend-api/codex/responses" {
+		return service.HasCompactionTriggerInInput(body)
+	}
+	return false
+}
+
+func isCompositePoolResponsesInputTokens(c *gin.Context, decision service.CompositeRouteDecision) bool {
+	if c == nil || c.Request == nil || c.Request.URL == nil {
+		return false
+	}
+	if strings.TrimSpace(decision.TargetPlatform) != "" || len(decision.CandidatePlatforms) == 0 {
+		return false
+	}
+	return service.IsOpenAIResponsesInputTokensRequestPath(c)
+}
+
+// openAICompatibleCandidatePlatforms 返回候选平台中经 OpenAI 网关转发的平台（保持顺序）。
+func openAICompatibleCandidatePlatforms(candidates []string) []string {
+	out := make([]string, 0, len(candidates))
+	for _, platform := range candidates {
+		if isOpenAICompatibleGatewayFamilyPlatform(platform) {
+			out = append(out, platform)
+		}
+	}
+	return out
+}
+
+// compositeRouteResolutionRequired 报告 composite 未解析的模型是否必须在入口拒绝：
+// 文本端点放行后会被 handler 的 detector 折叠成单平台或落到通用网关错发协议。
+func compositeRouteResolutionRequired(path string) bool {
+	return strings.Contains(path, "/messages") ||
+		strings.Contains(path, "/responses") ||
+		strings.Contains(path, "/chat/completions")
 }
 
 func compositeRouteEndpointForPath(path string) string {

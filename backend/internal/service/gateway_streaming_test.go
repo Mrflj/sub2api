@@ -42,7 +42,7 @@ func TestParseSSEUsage_MessageStart(t *testing.T) {
 	require.Equal(t, 100, usage.InputTokens)
 	require.Equal(t, 50, usage.CacheCreationInputTokens)
 	require.Equal(t, 200, usage.CacheReadInputTokens)
-	require.Equal(t, 0, usage.OutputTokens, "缺失 output_tokens 时应保留零值")
+	require.Equal(t, 0, usage.OutputTokens, "message_start 未携带 output_tokens 时输出用量保持 0")
 }
 
 func TestParseSSEUsage_MessageDelta(t *testing.T) {
@@ -185,8 +185,12 @@ func TestHandleStreamingResponse_EmptyStream(t *testing.T) {
 	result, err := svc.handleStreamingResponse(context.Background(), resp, c, &Account{ID: 1}, time.Now(), "model", "model", false)
 	_ = pr.Close()
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "missing terminal event")
-	require.NotNil(t, result)
+	var failover *UpstreamFailoverError
+	require.ErrorAs(t, err, &failover)
+	require.Equal(t, http.StatusBadGateway, failover.StatusCode)
+	require.Contains(t, string(failover.ResponseBody), "stream_incomplete")
+	require.False(t, c.Writer.Written())
+	require.Nil(t, result)
 }
 
 func TestHandleStreamingResponse_SpecialCharactersInJSON(t *testing.T) {

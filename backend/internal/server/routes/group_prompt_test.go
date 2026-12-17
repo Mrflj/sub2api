@@ -42,7 +42,7 @@ func TestGroupPromptGatewayMountsAfterAdmissionBeforeRouting(t *testing.T) {
 	}
 	for _, prefix := range []string{"r.Handle(method, path,", "codexDirect.Use("} {
 		pattern := regexp.QuoteMeta(prefix) + `[^\n]*` +
-			regexp.QuoteMeta("groupModelAllowlist, apiKeyModelPolicy, groupCodexCLIOnly, groupBlockSubagents, groupAntiDistillation, groupStreamOnly, groupPrompt, apiKeyLongContext, podRoute, compositeTarget")
+			regexp.QuoteMeta("groupModelAllowlist, rejectConflictingFields, apiKeyModelPolicy, groupCodexCLIOnly, groupBlockSubagents, groupAntiDistillation, groupStreamOnly, groupPrompt, apiKeyLongContext, podRoute, compositeTarget")
 		require.Regexp(t, pattern, source)
 	}
 }

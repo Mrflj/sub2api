@@ -77,24 +77,60 @@ func (r *usageBillingRepository) ApplyBatch(ctx context.Context, cmds []*service
 		}
 	}
 
-	if err := applyUsageBillingBatchSubscriptions(ctx, tx, cmds, applied); err != nil {
-		return nil, err
+	if hasTeamBilling(cmds) {
+		for i, cmd := range cmds {
+			if applied[i] {
+				if err := r.applyUsageBillingEffects(ctx, tx, cmd, outcomes[i].Result); err != nil {
+					return nil, err
+				}
+			}
+		}
+	} else {
+		if err := applyUsageBillingBatchSubscriptions(ctx, tx, cmds, applied); err != nil {
+			return nil, err
+		}
+		if err := applyUsageBillingBatchBalance(ctx, tx, userID, cmds, applied, outcomes); err != nil {
+			return nil, err
+		}
+		if err := applyUsageBillingBatchAPIKeys(ctx, tx, cmds, applied, outcomes); err != nil {
+			return nil, err
+		}
+		if err := applyUsageBillingBatchAccountQuotas(ctx, tx, cmds, applied, outcomes); err != nil {
+			return nil, err
+		}
+		if err := releaseAppliedPersonalLeases(ctx, tx, userID, cmds, applied); err != nil {
+			return nil, err
+		}
 	}
-	if err := applyUsageBillingBatchBalance(ctx, tx, userID, cmds, applied, outcomes); err != nil {
-		return nil, err
+	for i, cmd := range cmds {
+		if applied[i] && (cmd.AgentPricing != nil || cmd.TeamID != nil) {
+			if err := insertUsageBillingQuote(ctx, tx, cmd); err != nil {
+				return nil, err
+			}
+		}
 	}
-	if err := applyUsageBillingBatchAPIKeys(ctx, tx, cmds, applied, outcomes); err != nil {
-		return nil, err
-	}
-	if err := applyUsageBillingBatchAccountQuotas(ctx, tx, cmds, applied, outcomes); err != nil {
-		return nil, err
-	}
-
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	tx = nil
 	return outcomes, nil
+}
+
+// Personal-only batches aggregate the debit and bypass applyUsageBillingEffects.
+// Preserve that aggregation, but consume the same leases as the single writer.
+// A replay or conflict must never release a different admission.
+func releaseAppliedPersonalLeases(ctx context.Context, tx *sql.Tx, userID int64, cmds []*service.UsageBillingCommand, applied []bool) error {
+	var ids []string
+	for i, cmd := range cmds {
+		if applied[i] && cmd.TeamID == nil && cmd.UserID == userID && cmd.FundingLeaseID != "" {
+			ids = append(ids, cmd.FundingLeaseID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, "DELETE FROM personal_transfer_leases WHERE user_id=$1 AND id=ANY($2::text[])", userID, pq.Array(ids))
+	return err
 }
 
 // validateUsageBillingBatch 规范化命令并校验：非空、request_id 非空、同一用户、(request_id, api_key_id) 互不相同。

@@ -49,6 +49,7 @@ type anthropicCompatStream struct {
 	// 被思考耗尽时，官方流只有空文字的 thinking 块和签名（stop_reason=max_tokens），
 	// 这是完整的合法回答；它只参与收尾判定，不影响首字时间。
 	signedThinking  bool
+	compactionOnly  bool
 	inputUsageSeen  bool
 	outputUsageSeen bool
 	usageSeen       bool
@@ -162,6 +163,10 @@ func (st *anthropicCompatStream) nextLine() (string, bool) {
 // observe 记录决定收尾方式的上游事件。收到上游 error 事件时关闭上游 body，
 // 调用方不再处理该事件并结束读取。
 func (st *anthropicCompatStream) observe(event *apicompat.AnthropicStreamEvent, payload string) {
+	st.observeWithUsage(event, payload, nil)
+}
+
+func (st *anthropicCompatStream) observeWithUsage(event *apicompat.AnthropicStreamEvent, payload string, usage *ClaudeUsage) {
 	// Inspect field presence before converters normalize zero-valued structs.
 	usagePath := ""
 	if event.Type == "message_start" {
@@ -172,6 +177,10 @@ func (st *anthropicCompatStream) observe(event *apicompat.AnthropicStreamEvent, 
 	}
 	if usagePath != "" {
 		u := gjson.Get(payload, usagePath)
+		if event.Type == "message_delta" && usage != nil {
+			usage.observeCompactionUsage(u)
+			st.compactionOnly = usage.isCompactionOnly()
+		}
 		st.usageSeen = st.usageSeen || anthropicUsageFieldsObserved(u)
 		for _, key := range []string{"input_tokens", "prompt_tokens", "output_tokens"} {
 			value := u.Get(key)
@@ -259,6 +268,8 @@ func (st *anthropicCompatStream) failure() *anthropicCompatStreamFailure {
 		}
 	case st.clientDisconnected:
 		return &anthropicCompatStreamFailure{err: fmt.Errorf("stream usage incomplete: client disconnected: %w", context.Canceled), errType: "client_disconnected", message: "client disconnected"}
+	case errors.Is(st.readErr, errAnthropicToolCallMarkupAsText):
+		return &anthropicCompatStreamFailure{err: errAnthropicToolCallMarkupAsText, errType: anthropicToolMarkupErrorType, message: anthropicToolMarkupErrorMessage}
 	case errors.Is(st.readErr, errAnthropicNativeStreamIdle):
 		return &anthropicCompatStreamFailure{
 			err:     errAnthropicNativeStreamIdle,
@@ -285,7 +296,7 @@ func (st *anthropicCompatStream) failure() *anthropicCompatStreamFailure {
 			errType: "stream_incomplete",
 			message: "upstream stream ended without a terminal event",
 		}
-	case !st.sawMessageStart || (!st.semanticContent && !st.signedThinking):
+	case !st.sawMessageStart || (!st.semanticContent && !st.signedThinking && !st.compactionOnly):
 		return &anthropicCompatStreamFailure{err: errors.New("stream usage incomplete: missing semantic content"), errType: "stream_protocol_error", message: "upstream stream ended without semantic content"}
 	case !st.inputUsageSeen || !st.outputUsageSeen:
 		return &anthropicCompatStreamFailure{err: errors.New("stream usage incomplete: missing usage fields"), errType: "usage_incomplete", message: "upstream stream ended without complete usage"}
@@ -331,10 +342,11 @@ func anthropicBufferedWriteFailure(c *gin.Context, stream *anthropicCompatStream
 // writeAnthropicCompatCCStreamFailure 向 Chat Completions 流写出终止错误帧，
 // 并标记响应已提交，handler 不再追加兜底错误。
 func writeAnthropicCompatCCStreamFailure(c *gin.Context, failure *anthropicCompatStreamFailure) {
+	errType, message := clientFacingUpstreamErrorPayload(failure.errType, failure.message, extractCompatFailurePayload(failure.err))
 	payload, _ := json.Marshal(map[string]any{
 		"error": map[string]string{
-			"type":    failure.errType,
-			"message": failure.message,
+			"type":    errType,
+			"message": message,
 		},
 	})
 	commitAnthropicCompatStreamFailure(c, failure, "data: "+string(payload)+"\n\n")
@@ -348,6 +360,7 @@ func writeAnthropicCompatResponsesStreamFailure(c *gin.Context, state *apicompat
 	if responseID == "" {
 		responseID = "resp_" + strings.ReplaceAll(uuid.NewString(), "-", "")
 	}
+	errType, message := clientFacingUpstreamErrorPayload(failure.errType, failure.message, extractCompatFailurePayload(failure.err))
 	evt := apicompat.ResponsesStreamEvent{
 		Type:           "response.failed",
 		SequenceNumber: state.SequenceNumber,
@@ -358,7 +371,7 @@ func writeAnthropicCompatResponsesStreamFailure(c *gin.Context, state *apicompat
 			Model:     state.Model,
 			Status:    "failed",
 			Output:    []apicompat.ResponsesOutput{},
-			Error:     &apicompat.ResponsesError{Code: failure.errType, Message: failure.message},
+			Error:     &apicompat.ResponsesError{Code: errType, Message: message},
 		},
 	}
 	state.SequenceNumber++

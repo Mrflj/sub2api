@@ -10,17 +10,18 @@ import (
 )
 
 type bulkOpenAISettings struct {
-	requestTimezone         bool
-	excelBPS                bool
-	longContextBilling      bool
-	endpointCapabilities    bool
-	responsesMode           bool
-	capabilitiesIncludeChat bool
-	forcedResponsesMode     bool
+	requestTimezone                   bool
+	excelBPS                          bool
+	longContextBilling                bool
+	ignoreDefaultServiceTierDowngrade bool
+	endpointCapabilities              bool
+	responsesMode                     bool
+	capabilitiesIncludeChat           bool
+	forcedResponsesMode               bool
 }
 
 func (s bulkOpenAISettings) any() bool {
-	return s.requestTimezone || s.excelBPS || s.longContextBilling || s.endpointCapabilities || s.responsesMode
+	return s.requestTimezone || s.excelBPS || s.longContextBilling || s.ignoreDefaultServiceTierDowngrade || s.endpointCapabilities || s.responsesMode
 }
 
 func normalizeBulkOpenAISettings(input *BulkUpdateAccountsInput) (bulkOpenAISettings, error) {
@@ -43,6 +44,13 @@ func normalizeBulkOpenAISettings(input *BulkUpdateAccountsInput) (bulkOpenAISett
 	if _, exists := input.Extra[openAILongContextBillingEnabledKey]; exists {
 		settings.longContextBilling = true
 		if err := ValidateOpenAILongContextBillingExtra(PlatformOpenAI, input.Extra); err != nil {
+			return settings, err
+		}
+	}
+
+	if _, exists := input.Extra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey]; exists {
+		settings.ignoreDefaultServiceTierDowngrade = true
+		if err := ValidateOpenAIIgnoreDefaultServiceTierDowngradeExtra(PlatformOpenAI, input.Extra); err != nil {
 			return settings, err
 		}
 	}
@@ -183,11 +191,13 @@ func normalizeBulkOpenAIEndpointCapabilities(raw any) (any, bool, error) {
 		return nil, false, invalidBulkOpenAIEndpointCapabilities()
 	}
 
-	selected := make(map[string]bool, 2)
+	selected := make(map[OpenAIEndpointCapability]bool, 4)
 	for _, value := range values {
-		switch OpenAIEndpointCapability(value) {
-		case OpenAIEndpointCapabilityChatCompletions, OpenAIEndpointCapabilityEmbeddings:
-			selected[value] = true
+		capability := OpenAIEndpointCapability(value)
+		switch capability {
+		case OpenAIEndpointCapabilityChatCompletions, OpenAIEndpointCapabilityEmbeddings,
+			OpenAIEndpointCapabilitySeedance, OpenAIEndpointCapabilityVideos:
+			selected[capability] = true
 		default:
 			return nil, false, invalidBulkOpenAIEndpointCapabilities()
 		}
@@ -196,20 +206,26 @@ func normalizeBulkOpenAIEndpointCapabilities(raw any) (any, bool, error) {
 		return nil, false, invalidBulkOpenAIEndpointCapabilities()
 	}
 
-	includeChat := selected[string(OpenAIEndpointCapabilityChatCompletions)]
-	if includeChat && selected[string(OpenAIEndpointCapabilityEmbeddings)] {
+	includeChat := selected[OpenAIEndpointCapabilityChatCompletions]
+	if len(selected) == 2 && includeChat && selected[OpenAIEndpointCapabilityEmbeddings] {
 		return nil, true, nil
 	}
-	if includeChat {
-		return []string{string(OpenAIEndpointCapabilityChatCompletions)}, true, nil
+	capabilities := make([]string, 0, len(selected))
+	for _, capability := range []OpenAIEndpointCapability{
+		OpenAIEndpointCapabilityChatCompletions, OpenAIEndpointCapabilityEmbeddings,
+		OpenAIEndpointCapabilitySeedance, OpenAIEndpointCapabilityVideos,
+	} {
+		if selected[capability] {
+			capabilities = append(capabilities, string(capability))
+		}
 	}
-	return []string{string(OpenAIEndpointCapabilityEmbeddings)}, false, nil
+	return capabilities, includeChat, nil
 }
 
 func invalidBulkOpenAIEndpointCapabilities() error {
 	return infraerrors.BadRequest(
 		"OPENAI_ENDPOINT_CAPABILITIES_INVALID",
-		"openai_capabilities must contain chat_completions, embeddings, or both",
+		"openai_capabilities must contain at least one of chat_completions, embeddings, seedance, or videos",
 	)
 }
 
@@ -237,6 +253,14 @@ func invalidBulkOpenAIResponsesMode() error {
 		"OPENAI_RESPONSES_MODE_INVALID",
 		"openai_responses_mode must be auto, force_responses, force_chat_completions, or null",
 	)
+}
+
+func validateOpenAITierEndpoint(credentials map[string]any) error {
+	baseURL, _ := credentials["base_url"].(string)
+	if !isCustomOpenAITierEndpoint(baseURL) {
+		return infraerrors.BadRequest("OPENAI_TIER_CUSTOM_ENDPOINT_REQUIRED", "ignoring default service_tier downgrade requires a custom HTTP(S) base URL")
+	}
+	return nil
 }
 
 func validateBulkOpenAISettingsTargets(
@@ -271,6 +295,21 @@ func validateBulkOpenAISettingsTargets(
 			}
 			if account.IsShadow() {
 				inheritedCount++
+			}
+		}
+
+		if settings.ignoreDefaultServiceTierDowngrade {
+			if account.Platform != PlatformOpenAI || account.Type != AccountTypeAPIKey {
+				return 0, invalidBulkOpenAITarget(accountID, "ignoring default service_tier downgrade requires an OpenAI API-key account")
+			}
+			if input.Extra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey] == true {
+				credentials := account.Credentials
+				if _, changed := input.Credentials["base_url"]; changed {
+					credentials = input.Credentials
+				}
+				if err := validateOpenAITierEndpoint(credentials); err != nil {
+					return 0, invalidBulkOpenAITarget(accountID, err.Error())
+				}
 			}
 		}
 

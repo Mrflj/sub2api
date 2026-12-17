@@ -271,6 +271,23 @@
               </p>
             </div>
 
+            <!-- Expose actual response model to users -->
+            <div>
+              <label class="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  v-model="form.expose_response_model"
+                  data-testid="channel-expose-response-model"
+                  class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+                />
+                <span class="input-label mb-0">{{ t('admin.channels.form.exposeResponseModel', 'Show Actual Model to Users') }}</span>
+<NewFeatureBadge v-if="authStore.isAdmin" :notice-id="NEW_FEATURE_NOTICES.channelResponseModel" :user-id="authStore.user?.id" />
+              </label>
+              <p class="mt-1 ml-6 text-xs text-gray-400">
+                {{ t('admin.channels.form.exposeResponseModelHint') }}
+              </p>
+            </div>
+
             <!-- Billing Basis -->
             <div>
               <label class="input-label">{{ t('admin.channels.form.billingModelSource', 'Billing Basis') }}</label>
@@ -405,6 +422,13 @@
                 <Toggle v-model="section.codex_image_generation_bridge" />
               </div>
             </div>
+
+            <CodexVideoReadSettings
+              v-if="section.platform === 'openai'"
+              :user-id="authStore.user?.id"
+              v-model:mode="section.codex_video_read_bridge"
+              scope="channel"
+            />
 
             <!-- Bedrock CC Compatibility (Anthropic only) -->
             <div v-if="section.platform === 'anthropic'" class="border-t border-gray-200 pt-3 dark:border-dark-600">
@@ -708,6 +732,7 @@
 </template>
 
 <script setup lang="ts">
+
 import { ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useAuthStore } from '@/stores/auth'
 import NewFeatureBadge from '@/components/common/NewFeatureBadge.vue'
@@ -734,6 +759,8 @@ import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
 import Select from '@/components/common/Select.vue'
+import CodexVideoReadSettings from '@/components/account/CodexVideoReadSettings.vue'
+import { type VideoReadMode, videoReadMode } from '@/utils/codexVideoRead'
 import Icon from '@/components/icons/Icon.vue'
 import PlatformIcon from '@/components/common/PlatformIcon.vue'
 import Toggle from '@/components/common/Toggle.vue'
@@ -788,6 +815,7 @@ interface PlatformSection {
   model_pricing: PricingFormEntry[]
   web_search_emulation: boolean
   codex_image_generation_bridge: boolean
+  codex_video_read_bridge: VideoReadMode
   bedrock_cc_compat: boolean
   account_stats_pricing_rules: FormPricingRule[]
 }
@@ -867,6 +895,7 @@ const form = reactive({
   description: '',
   status: 'active',
   restrict_models: false,
+  expose_response_model: false,
   billing_model_source: 'channel_mapped' as string,
   platforms: [] as PlatformSection[],
   apply_pricing_to_account_stats: false,
@@ -899,6 +928,7 @@ function addPlatformSection(platform: GroupPlatform) {
     model_pricing: [],
     web_search_emulation: false,
     codex_image_generation_bridge: false,
+    codex_video_read_bridge: 'inherit',
     bedrock_cc_compat: false,
     account_stats_pricing_rules: [],
   })
@@ -1469,10 +1499,19 @@ function formToAPI(): { group_ids: number[], model_pricing: ChannelModelPricing[
     delete featuresConfig.codex_image_generation_bridge
   }
 
+  const videoMode = form.platforms.find(section => section.enabled && section.platform === 'openai')?.codex_video_read_bridge
+  if (videoMode && videoMode !== 'inherit') {
+    featuresConfig.codex_video_read_bridge = { openai: videoMode === 'enabled' }
+  } else {
+    delete featuresConfig.codex_video_read_bridge
+  }
+
   // The backend reads a channel-level boolean; send false explicitly to clear it on update.
   featuresConfig.bedrock_cc_compat = form.platforms.some(
     section => section.enabled && section.platform === 'anthropic' && section.bedrock_cc_compat
   )
+  // Channel-level boolean: lets users see the actual response model in usage records.
+  featuresConfig.expose_response_model = !!form.expose_response_model
 
   return { group_ids: uniqueGroupIds, model_pricing, model_mapping, features_config: featuresConfig }
 }
@@ -1540,6 +1579,8 @@ function apiToForm(channel: Channel): PlatformSection[] {
     const webSearchEnabled = wsEmulation?.[platform] === true
     const codexImageGenerationBridge = fc?.codex_image_generation_bridge as Record<string, boolean> | undefined
     const codexImageGenerationBridgeEnabled = codexImageGenerationBridge?.[platform] === true
+    const video = fc?.codex_video_read_bridge
+    const bridgeOverride = video && typeof video === 'object' ? (video as Record<string, unknown>)[platform] : video
     const bedrockCCCompatEnabled = fc?.bedrock_cc_compat === true
 
     sections.push({
@@ -1551,6 +1592,7 @@ function apiToForm(channel: Channel): PlatformSection[] {
       model_pricing: pricing,
       web_search_emulation: webSearchEnabled,
       codex_image_generation_bridge: codexImageGenerationBridgeEnabled,
+      codex_video_read_bridge: videoReadMode(bridgeOverride),
       bedrock_cc_compat: bedrockCCCompatEnabled,
       account_stats_pricing_rules: [],
     })
@@ -1644,6 +1686,7 @@ function resetForm() {
   form.description = ''
   form.status = 'active'
   form.restrict_models = false
+  form.expose_response_model = false
   form.billing_model_source = 'channel_mapped'
   form.platforms = []
   form.apply_pricing_to_account_stats = false
@@ -1683,6 +1726,7 @@ async function openEditDialog(channel: Channel) {
   form.description = channel.description || ''
   form.status = channel.status
   form.restrict_models = channel.restrict_models || false
+  form.expose_response_model = channel.features_config?.expose_response_model === true
   form.billing_model_source = channel.billing_model_source || 'channel_mapped'
   form.apply_pricing_to_account_stats = channel.apply_pricing_to_account_stats || false
   // Must load groups first so apiToForm can map groupID → platform

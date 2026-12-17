@@ -106,6 +106,8 @@ type subscriptionCacheInvalidationPubSub interface {
 // BillingCacheService 计费缓存服务
 // 负责余额和订阅数据的缓存管理，提供高性能的计费资格检查
 type BillingCacheService struct {
+	settlements              *balanceSettlements
+	teamRepo                 TeamRuntimeRepository
 	autoCredit               AutoCreditRepository
 	autoCreditStop           chan struct{}
 	balanceRejectionNotifier BalanceRejectionNotifier
@@ -145,6 +147,11 @@ func NewBillingCacheService(
 	cfg *config.Config,
 	userPlatformQuotaRepo UserPlatformQuotaRepository,
 ) *BillingCacheService {
+	// Configure before workers or request handlers can access the cache. The
+	// epoch is a deployment boundary, never a runtime toggle on a shared cache.
+	if configurable, ok := cache.(interface{ SetInflightAggregationEpoch(string) }); ok {
+		configurable.SetInflightAggregationEpoch(cfg.Billing.InflightReservation.AggregationEpoch)
+	}
 	svc := &BillingCacheService{
 		cache:                 cache,
 		userRepo:              userRepo,
@@ -318,6 +325,15 @@ func (s *BillingCacheService) logCacheWriteDrop(task cacheWriteTask, reason stri
 
 // GetUserBalance 获取用户余额（优先从缓存读取）
 func (s *BillingCacheService) GetUserBalance(ctx context.Context, userID int64) (float64, error) {
+	if userID < 0 {
+		if s.teamRepo == nil {
+			return 0, ErrServiceUnavailable
+		}
+		return s.teamRepo.TeamBalance(ctx, -userID)
+	}
+	if s.settlements.tracks(userID) {
+		return s.settlements.store.EffectiveBillingBalance(ctx, userID)
+	}
 	if s.autoCredit != nil {
 		balance, err := s.autoCredit.CreditUserBalance(ctx, userID)
 		if err != nil {
@@ -818,7 +834,7 @@ func (s *BillingCacheService) CheckBillingEligibility(ctx context.Context, user 
 	}
 
 	// user × platform quota 仅在 standard（余额）模式生效；订阅模式豁免
-	if !isSubscriptionMode {
+	if user.Team == nil && !isSubscriptionMode {
 		if err := s.checkUserPlatformQuotaEligibility(ctx, user.ID, platform); err != nil {
 			return err
 		}
@@ -854,6 +870,12 @@ func (s *BillingCacheService) ReserveFixedCharge(ctx context.Context, user *User
 		return nil, nil
 	}
 	subscriptionBill := group != nil && group.IsSubscriptionType() && subscription != nil
+	if apiKey != nil && apiKey.TeamID != nil {
+		if err := TeamRequestFromContext(ctx).Reserve(ctx, amount); err != nil {
+			return nil, err
+		}
+		return nil, s.checkFixedChargeAPIKey(ctx, apiKey, amount)
+	}
 	if !subscriptionBill {
 		balance, err := s.GetUserBalance(ctx, user.ID)
 		if err != nil {
@@ -1068,6 +1090,9 @@ func (s *BillingCacheService) balanceBelowEligibilityThreshold(balance float64) 
 // checkBalanceEligibility 检查余额模式资格
 func (s *BillingCacheService) checkBalanceEligibility(ctx context.Context, user *User, keys ...*APIKey) error {
 	userID := user.ID
+	if user.Team != nil {
+		userID = -user.Team.ID
+	}
 	balance, err := s.GetUserBalance(ctx, userID)
 	if err != nil {
 		if s.circuitBreaker != nil {
@@ -1081,7 +1106,10 @@ func (s *BillingCacheService) checkBalanceEligibility(ctx context.Context, user 
 	}
 
 	if s.balanceBelowEligibilityThreshold(balance) {
-		if s.autoCredit != nil && user.IsActive() {
+		if user.Team == nil && s.autoCredit != nil && user.IsActive() {
+			if s.settlements.tracks(userID) {
+				s.settleBeforeCredit(ctx, userID)
+			}
 			var result *AutoCreditResult
 			var recoveryErr error
 			if len(keys) > 0 && keys[0] != nil {
@@ -1103,13 +1131,20 @@ func (s *BillingCacheService) checkBalanceEligibility(ctx context.Context, user 
 			if recoveryErr != nil {
 				return ErrBillingServiceUnavailable.WithCause(recoveryErr)
 			}
-			if fresh.IsActive() && !s.balanceBelowEligibilityThreshold(fresh.Balance) {
-				if fresh.Balance != balance && !result.Issued {
-					_ = s.InvalidateUserBalance(ctx, userID)
+			available := fresh.Balance
+			if s.settlements.tracks(userID) {
+				available, recoveryErr = s.GetUserBalance(ctx, userID)
+				if recoveryErr != nil {
+					return ErrBillingServiceUnavailable.WithCause(recoveryErr)
 				}
+			}
+			if fresh.Balance != balance && !result.Issued {
+				_ = s.InvalidateUserBalance(ctx, userID)
+			}
+			balance = available
+			if fresh.IsActive() && !s.balanceBelowEligibilityThreshold(available) {
 				return nil
 			}
-			balance = fresh.Balance
 		} else {
 			balance, err = s.recheckRejectedBalance(ctx, userID, balance)
 			if err != nil {
@@ -1605,4 +1640,31 @@ func (s *BillingCacheService) HasUserPlatformQuotaLimit(ctx context.Context, use
 		return true
 	}
 	return entry.DailyLimitUSD != nil || entry.WeeklyLimitUSD != nil || entry.MonthlyLimitUSD != nil
+}
+
+// CheckUserPlatformQuotaEligibilityForRequest 是 checkUserPlatformQuotaEligibility
+// 的导出薄包装，供 composite 账号池在账号选定后按实际 platform 补做 user×platform
+// 配额预检（准入 CheckBillingEligibility 时池请求还没有 resolved 平台，传空跳过了
+// 该维度），不得只后扣不预检。
+//
+// 语义约束：
+//   - 纯检查 + cache 回填：不写 RPM 计数、不触碰熔断器、不扣费、不写任何请求持久
+//     状态。调用方绝不能用 CheckBillingEligibility 代替本检查——那会二次计数 RPM。
+//   - 豁免条件与 CheckBillingEligibility 完全一致：simple 模式跳过；订阅分组且
+//     subscription 非 nil 跳过（user×platform quota 仅在 standard 余额模式生效）。
+//   - platform 为空或 repo 未装配时放行（与内部实现同一守卫）。
+func (s *BillingCacheService) CheckUserPlatformQuotaEligibilityForRequest(ctx context.Context, user *User, group *Group, subscription *UserSubscription, platform string) error {
+	if s == nil {
+		return nil
+	}
+	if s.cfg.RunMode == config.RunModeSimple {
+		return nil
+	}
+	if group != nil && group.IsSubscriptionType() && subscription != nil {
+		return nil
+	}
+	if user == nil {
+		return nil
+	}
+	return s.checkUserPlatformQuotaEligibility(ctx, user.ID, platform)
 }

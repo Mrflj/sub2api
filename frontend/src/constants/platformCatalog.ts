@@ -30,6 +30,7 @@ export interface ProviderModeInfo {
 
 export interface ProviderProfileInfo {
   default_mode: string
+  default_api_protocol?: string
   routing: ProviderRouting
   responses_path?: string
   /** 上游 /models 为每个模型给出 supported_endpoints，按模型分流时未命中规则的模型据此选协议。 */
@@ -87,6 +88,7 @@ export function isKnownPlatform(platform: string | null | undefined): boolean {
 
 /** 与后端 buildUpstreamModelsRequest 支持的平台保持一致。 */
 export function supportsUpstreamModelSync(platform: string | null | undefined): boolean {
+  if (platform?.trim().toLowerCase() === 'gateway') return true
   const spec = getPlatformSpec(platform?.trim().toLowerCase())
   if (!spec) return false
   return !!spec.multi_protocol || ['anthropic', 'openai', 'gemini', 'antigravity', 'grok'].includes(spec.id)
@@ -99,6 +101,7 @@ export function supportsPricingModelSync(platform: string | null | undefined): b
 
 /** 平台展示名；未登记的值原样返回。 */
 export function platformDisplayName(platform: string | null | undefined): string {
+  if (platform === 'gateway') return 'Sub2API / New API'
   return getPlatformSpec(platform)?.display_name ?? platform ?? ''
 }
 

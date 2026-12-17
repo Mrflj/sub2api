@@ -319,11 +319,19 @@ func TestOpenAIConfiguredStreamRetryPassthroughBareErrorDiscardsPrivateTools(t *
 			}
 			resp := &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}
 			err := runConfiguredRetryStream(&OpenAIGatewayService{cfg: &config.Config{}}, c, resp, newConfiguredStreamRetryAccount(), "passthrough")
-			require.Error(t, err)
-			var failover *UpstreamFailoverError
-			require.NotErrorAs(t, err, &failover)
 			require.NotContains(t, rec.Body.String(), "call_private")
-			require.Contains(t, rec.Body.String(), "response.failed")
+			if completed {
+				// The upstream's successful terminal supersedes its provisional
+				// error; tools discarded with that failed stage must stay private.
+				require.NoError(t, err)
+				require.Contains(t, rec.Body.String(), "response.completed")
+				require.NotContains(t, rec.Body.String(), "response.failed")
+			} else {
+				require.Error(t, err)
+				var failover *UpstreamFailoverError
+				require.NotErrorAs(t, err, &failover)
+				require.Contains(t, rec.Body.String(), "response.failed")
+			}
 		})
 	}
 }

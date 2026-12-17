@@ -499,7 +499,7 @@ func openAICodexTicketRemainingUntil(t *openAICodexTicket) time.Time {
 }
 
 func (t *openAICodexTicket) valid(now time.Time, targetLen int) bool {
-	if t != nil && t.Revoked {
+	if t != nil && (t.Revoked || t.Acquisition == "reuse" || t.SourceAccountID != 0) {
 		return false
 	}
 	if t == nil {
@@ -541,7 +541,7 @@ func (t *openAICodexTicket) needsRefresh(now time.Time, refreshBefore time.Durat
 }
 
 func (s *OpenAIGatewayService) lookupOpenAICodexTicket(account *Account, model string) *openAICodexTicket {
-	if s == nil {
+	if s == nil || account.RequireInitialProxy() {
 		return nil
 	}
 	s.openaiCodexTicketStateMu.Lock()
@@ -603,10 +603,10 @@ func (s *OpenAIGatewayService) lookupCodexTicketLocked(account *Account, model s
 			extra = nil
 		}
 	}
-	if mem != nil && !ticketIdentityMatches(account, mem) {
+	if mem != nil && (!ticketIdentityMatches(account, mem) || mem.Acquisition == "reuse" || mem.SourceAccountID != 0) {
 		mem = nil
 	}
-	if extra != nil && !ticketIdentityMatches(account, extra) {
+	if extra != nil && (!ticketIdentityMatches(account, extra) || extra.Acquisition == "reuse" || extra.SourceAccountID != 0) {
 		extra = nil
 	}
 	if extra != nil && !extra.valid(now, targetLen) && extra.Standby.valid(now, targetLen) {
@@ -674,8 +674,6 @@ func (s *OpenAIGatewayService) storeOpenAICodexTicket(ctx context.Context, accou
 	if ticket.Length == 780 && !ticket.valid(time.Now(), 780) {
 		return errors.New("ticket probe validation required before storage")
 	}
-	incoming := *ticket
-	standby := false
 	s.openaiCodexTicketStateMu.Lock()
 	defer s.openaiCodexTicketStateMu.Unlock()
 	model := normalizeOpenAICodexTicketModel(ticket.Model)
@@ -684,13 +682,12 @@ func (s *OpenAIGatewayService) storeOpenAICodexTicket(ctx context.Context, accou
 		copy := *current
 		copy.Standby = ticket
 		ticket = &copy
-		standby = true
 	}
 	ticket.Model = model
 	ticket.AccountID = account.ID
 	s.openaiCodexTickets.Store(openAICodexTicketKey(account.ID, model), ticket)
 	if s.accountRepo == nil {
-		recordCodexHarvestTicketStore(account, &incoming, standby)
+
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -705,7 +702,7 @@ func (s *OpenAIGatewayService) storeOpenAICodexTicket(ctx context.Context, accou
 		)
 		return err
 	}
-	recordCodexHarvestTicketStore(account, &incoming, standby)
+
 	return nil
 }
 
@@ -858,6 +855,9 @@ func (s *OpenAIGatewayService) openAICodexTicketBlocksAccount(account *Account, 
 }
 
 func (s *OpenAIGatewayService) openAICodexTicketReadyForRequest(account *Account, requestedModel string, requireCompact bool) bool {
+	if account.RequireInitialProxy() {
+		return false
+	}
 	if s == nil || account == nil || !isOpenAICodexTicketAccount(account) || !s.openAICodexTicketEnabled() {
 		return false
 	}
@@ -933,7 +933,7 @@ func (s *OpenAIGatewayService) codexTicketChatHeld(accountID int64) bool {
 	return ctr != nil && atomic.LoadInt64(ctr) > 0
 }
 
-func (s *OpenAIGatewayService) manualHarvestLiveModels(account *Account, models []string) map[string]struct{} {
+func (s *OpenAIGatewayService) liveCodexTicketModels(account *Account, models []string) map[string]struct{} {
 	got := map[string]struct{}{}
 	if s == nil || account == nil {
 		return got
@@ -949,20 +949,11 @@ func (s *OpenAIGatewayService) manualHarvestLiveModels(account *Account, models 
 	return got
 }
 
-func (s *OpenAIGatewayService) markManualHarvestLiveModels(account *Account, models []string, got map[string]struct{}) {
-	if got == nil {
-		return
-	}
-	for model := range s.manualHarvestLiveModels(account, models) {
-		got[model] = struct{}{}
-	}
-}
-
 func (s *OpenAIGatewayService) accountHasLiveCodexTicket(account *Account) bool {
 	if s == nil || account == nil {
 		return false
 	}
-	return len(s.manualHarvestLiveModels(account, s.openAICodexTicketConfig().Models)) > 0
+	return len(s.liveCodexTicketModels(account, s.openAICodexTicketConfig().Models)) > 0
 }
 
 // Harvest-excluded is harvest-scope only: accounts outside selected groups
@@ -1067,10 +1058,21 @@ func applyOpenAICodexTicketHarvestIdentity(h http.Header, model string) {
 	enforceCodexIdentityHeaders(h)
 	version := strings.TrimSpace(h.Get("version"))
 	if needsOpenAICodexAstraVersion(model) && (version == "" || CompareVersions(version, openAICodexAstraMinVersion) < 0) {
-		h.Set("version", openAICodexAstraMinVersion)
-		h.Set("user-agent", buildCodexCLIUserAgent(openAICodexAstraMinVersion))
-		h.Set("originator", openai.CodexDefaultOriginator)
+		setOpenAICodexAstraHarvestIdentity(h)
 	}
+}
+
+func applyOpenAICodexLiteTicketHarvestIdentity(h http.Header, model string) {
+	applyOpenAICodexTicketHarvestIdentity(h, model)
+	if needsOpenAICodexAstraVersion(model) {
+		setOpenAICodexAstraHarvestIdentity(h)
+	}
+}
+
+func setOpenAICodexAstraHarvestIdentity(h http.Header) {
+	h.Set("version", openAICodexAstraMinVersion)
+	h.Set("user-agent", buildCodexCLIUserAgent(openAICodexAstraMinVersion))
+	h.Set("originator", openai.CodexDefaultOriginator)
 }
 
 func needsOpenAICodexAstraVersion(model string) bool {
@@ -1093,9 +1095,7 @@ func (s *OpenAIGatewayService) StartOpenAICodexTicketHarvester() {
 	s.openaiCodexTicketDone = done
 	go func() {
 		defer close(done)
-		coverageDone := make(chan struct{})
-		go func() { defer close(coverageDone); s.harvestCoverageLoop(ctx) }()
-		defer func() { cancel(); <-coverageDone }()
+		defer cancel()
 		s.openAICodexTicketHarvestLoop(ctx)
 	}()
 	logger.L().Info("openai_codex_ticket harvester started",
@@ -1203,7 +1203,7 @@ func (s *OpenAIGatewayService) refreshOpenAICodexTickets(ctx context.Context) {
 		})
 		defer s.codexHarvest.setRuntime(func(r *CodexHarvestRuntime) { r.Running = false; r.CurrentNode = "" })
 	}
-	observeCodexHarvestProxy(ctx, s.openAICodexTicketHarvestProxySetting(ctx))
+
 	accounts, err := s.accountRepo.ListByPlatform(ctx, PlatformOpenAI)
 	if err != nil {
 		logger.L().Warn("openai_codex_ticket list accounts failed", zap.Error(err))
@@ -1414,10 +1414,11 @@ func IsMaskedProxyURL(raw string) bool {
 	return ok && password == "***"
 }
 
-// Credential shadows do not own tickets. Keep their existing forwarding policy
-// instead of imposing a gate for a key the harvester never populates.
+// Credential shadows and locally authorized fixed-proxy accounts use their own
+// OAuth session. They do not participate in harvest admission or inherit a
+// ticket identity/egress from another session.
 func isOpenAICodexTicketAccount(account *Account, upstreamModels ...string) bool {
-	if account.IsSIWCEnabled() {
+	if account.IsSIWCEnabled() || account.RequireInitialProxy() {
 		return false
 	}
 	if account == nil || !account.IsOpenAIOAuthLike() || account.IsShadow() || account.isExcelBPSAllModelsEnabled() {

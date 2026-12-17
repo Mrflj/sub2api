@@ -6,6 +6,17 @@ import { NEW_FEATURE_NOTICES } from '@/constants/newFeatureNotices'
 import type { InternalAxiosRequestConfig } from 'axios'
 import { getAutoConfig } from '@/api/admin/autoConfig'
 import { defaultExcelBPSDefaults } from '@/utils/excelBPSDefaults'
+// The independently tested guard card has its own read endpoint; this editor
+// suite must not issue real XHRs or reuse unrelated account-list payloads.
+vi.mock('@/api/admin/costGuard', () => ({
+  getCostGuard: vi.fn().mockResolvedValue({
+    config: { enabled: false, auto_resume: true, max_rate_multiplier: 0, max_age_seconds: 900, hysteresis_percent: 5 },
+    revision: '2026-12-06T12:00:00Z',
+    evaluation: { status: 'disabled', reason: 'disabled', source: 'sub2api.effective_rate_multiplier', held: false }
+  }),
+  saveCostGuard: vi.fn()
+}))
+
 vi.mock('@/api/admin/autoConfig', () => ({ getAutoConfig: vi.fn() }))
 beforeEach(() => { setActivePinia(createPinia()); vi.mocked(getAutoConfig).mockResolvedValue({ excel_bps: defaultExcelBPSDefaults() } as Awaited<ReturnType<typeof getAutoConfig>>) })
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -19,11 +30,12 @@ import {
   setPlatformCatalog
 } from '@/constants/platformCatalog'
 
-const { updateAccountMock, syncUpstreamModelsMock, checkMixedChannelRiskMock, authIsSimpleMode, showErrorMock, showWarningMock } = vi.hoisted(() => ({
+const { updateAccountMock, syncUpstreamModelsMock, previewUpstreamGroup, checkMixedChannelRiskMock, authIsSimpleMode, showErrorMock, showWarningMock } = vi.hoisted(() => ({
   showErrorMock: vi.fn(),
   showWarningMock: vi.fn(),
   updateAccountMock: vi.fn(),
   syncUpstreamModelsMock: vi.fn(),
+  previewUpstreamGroup: vi.fn(),
   checkMixedChannelRiskMock: vi.fn(),
   authIsSimpleMode: { value: true }
 }))
@@ -56,6 +68,7 @@ vi.mock('@/api/admin', () => ({
       getManagementCapabilities: vi.fn().mockResolvedValue({ web_search_enabled: false, account_quota_notify_enabled: false }),
       update: updateAccountMock,
       syncUpstreamModels: syncUpstreamModelsMock,
+      previewUpstreamGroup,
       checkMixedChannelRisk: checkMixedChannelRiskMock
     },
     settings: {
@@ -100,6 +113,7 @@ const BaseDialogStub = defineComponent({
 const ModelWhitelistSelectorStub = defineComponent({
   name: 'ModelWhitelistSelector',
   props: {
+    syncCredentials: Object,
     modelMappings: { type: Array, default: () => [] },
     modelValue: {
       type: Array,
@@ -371,6 +385,60 @@ describe('EditAccountModal', () => {
     expect(updateAccountMock.mock.calls[0]?.[1]?.status).toBe(account.status)
   })
 
+  it('announces gateway model settings independently and shares persistent dismissal', async () => {
+    localStorage.removeItem('sub2api:new-feature-notices:v1:41')
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const notices = useNewFeatureNoticeStore()
+    notices.dismiss(41, NEW_FEATURE_NOTICES.crossPlatformGatewayAccounts)
+    const account = { ...buildAccount(), platform: 'gateway', type: 'gateway',
+      credentials: { upstream_kind: 'new_api', base_url: 'https://relay.example.com' } } as any
+    const wrapper = mountModal(account)
+    await flushPromises()
+    const badge = wrapper.findAllComponents(NewFeatureBadge).find(item => item.props('noticeId') === NEW_FEATURE_NOTICES.gatewayModelSync)!
+    expect(badge.find('button').exists()).toBe(true)
+    const sibling = mount(NewFeatureBadge, { props: { noticeId: NEW_FEATURE_NOTICES.gatewayModelSync, userId: 41 }, global: { plugins: [pinia] } })
+    await badge.get('button').trigger('click')
+    expect(sibling.find('button').exists()).toBe(false)
+    wrapper.unmount()
+    sibling.unmount()
+    setActivePinia(createPinia())
+    const reloaded = mountModal(account)
+    await flushPromises()
+    const reloadedBadge = reloaded.findAllComponents(NewFeatureBadge).find(item => item.props('noticeId') === NEW_FEATURE_NOTICES.gatewayModelSync)!
+    expect(reloadedBadge.find('button').exists()).toBe(false)
+    expect(useNewFeatureNoticeStore().isDismissed(41, NEW_FEATURE_NOTICES.crossPlatformGatewayAccounts)).toBe(true)
+    const future = mount(NewFeatureBadge, { props: { noticeId: 'fixture-future-gateway-notice-C', userId: 41 } })
+    expect(future.find('button').exists()).toBe(true)
+    future.unmount()
+  })
+
+  it.each(['new_api', 'sub2api'])('keeps %s gateway models across connection and group edits', async (kind) => {
+    const account = { ...buildAccount(), platform: 'gateway', type: 'gateway', group_ids: [10],
+      credentials: { upstream_kind: kind, base_url: 'https://relay.example.com',
+        model_mapping: { live: 'live', public: 'live' }, unknown_option: { keep: true } } } as any
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    await flushPromises()
+    const selector = wrapper.getComponent(ModelWhitelistSelectorStub)
+    expect(selector.props('modelValue')).toEqual(['live'])
+    expect(selector.props('modelMappings')).toEqual([{ from: 'public', to: 'live' }])
+    const fields = wrapper.get('[data-testid="gateway-account-fields"]')
+    await fields.get('input[type="url"]').setValue('https://edited.example.com')
+    await fields.get('input[type="password"]').setValue('synthetic-new-key')
+    wrapper.getComponent(GroupSelectorStub).vm.$emit('update:modelValue', [20])
+    await flushPromises()
+    expect(selector.props('syncCredentials')).toMatchObject({ account_id: account.id,
+      upstream_kind: kind, base_url: 'https://edited.example.com', api_key: 'synthetic-new-key' })
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls[0]?.[1]).toMatchObject({ group_ids: [20], credentials: {
+      upstream_kind: kind, base_url: 'https://edited.example.com', api_key: 'synthetic-new-key',
+      model_mapping: account.credentials.model_mapping
+    } })
+  })
+
   it('keeps the target platform announcement independent, shared and persistent', async () => {
     const noticeId = NEW_FEATURE_NOTICES.accountEditPlatform
     localStorage.removeItem('sub2api:new-feature-notices:v1:41')
@@ -395,7 +463,7 @@ describe('EditAccountModal', () => {
     expect(notices.isDismissed(41, NEW_FEATURE_NOTICES.usageRateCard)).toBe(false)
   })
 
-  it('switches API key platform and saves the target form without stale mappings or groups', async () => {
+  it('switches API key platform retaining explicit mappings and removing incompatible groups', async () => {
     const account = { ...buildAccount(), group_ids: [10], extra: { openai_passthrough: true } }
     updateAccountMock.mockReset().mockResolvedValue({ ...account, platform: 'anthropic' })
     checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
@@ -410,7 +478,7 @@ describe('EditAccountModal', () => {
       platform: 'anthropic', group_ids: [], credentials: expect.objectContaining({ base_url: 'https://api.openai.com' })
     }))
     const payload = updateAccountMock.mock.calls[0][1]
-    expect(payload.credentials.model_mapping).toBeUndefined()
+    expect(payload.credentials.model_mapping).toEqual(account.credentials.model_mapping)
     expect(payload.extra.openai_passthrough).toBeUndefined()
     expect(account.platform).toBe('openai')
     expect(account.credentials.model_mapping).toEqual({ 'gpt-5.2': 'gpt-5.2' })
@@ -1408,6 +1476,28 @@ describe('EditAccountModal', () => {
     expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.unrelated_setting).toBe('keep')
   })
 
+  it('uses the saved connection until the administrator changes the upstream', async () => {
+    const account = buildAccount()
+    account.notes = 'local notes'
+    const wrapper = mountModal(account)
+    const sync = wrapper.getComponent({ name: 'UpstreamGroupSyncButton' }).get('button')
+    previewUpstreamGroup.mockResolvedValue({ name: 'Updated group' })
+    await sync.trigger('click')
+    await flushPromises()
+    expect(previewUpstreamGroup).toHaveBeenLastCalledWith({ account_id: account.id }, expect.anything())
+    expect(wrapper.get<HTMLInputElement>('[data-tour="edit-account-form-name"]').element.value).toBe('Updated group')
+    expect(wrapper.get<HTMLTextAreaElement>('textarea').element.value).toBe('local notes')
+
+    await wrapper.get('input[placeholder="https://api.openai.com"]').setValue('https://new-relay.example')
+    expect(sync.element.disabled).toBe(true)
+    await wrapper.get('input[type="password"]').setValue('replacement-key')
+    await sync.trigger('click')
+    expect(previewUpstreamGroup).toHaveBeenLastCalledWith({
+      platform: 'openai', base_url: 'https://new-relay.example', api_key: 'replacement-key', proxy_id: null
+    }, expect.anything())
+    wrapper.unmount()
+  })
+
   it.each(['apikey', 'oauth'])('can opt a passthrough %s account into model filtering without changing groups', async (type) => {
     const account = buildAccount()
     account.type = type
@@ -1700,6 +1790,55 @@ describe('EditAccountModal', () => {
         { pattern: 'qwen*', protocol: 'anthropic' }
       ]
     })
+  })
+
+  it('edits the Ollama Cloud monthly credit in credits mode', async () => {
+    const account = buildAccount()
+    account.platform = 'ollama_cloud'
+    account.credentials = {
+      api_key: 'sk-ollama',
+      account_mode: 'ollama_credits',
+      api_protocol: 'chat_completions',
+      base_url: 'https://ollama.com/v1',
+      monthly_credit_usd: 60
+    }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+
+    const wrapper = mountModal(account)
+    const input = wrapper.get('[data-testid="edit-ollama-monthly-credit-usd"]')
+    expect((input.element as HTMLInputElement).value).toBe('60')
+    await input.setValue('300')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.credentials).toMatchObject({
+      account_mode: 'ollama_credits',
+      monthly_credit_usd: 300
+    })
+  })
+
+  it('drops the Ollama Cloud monthly credit in legacy mode', async () => {
+    const account = buildAccount()
+    account.platform = 'ollama_cloud'
+    account.credentials = {
+      api_key: 'sk-ollama',
+      account_mode: 'ollama_legacy',
+      api_protocol: 'chat_completions',
+      base_url: 'https://ollama.com/v1',
+      monthly_credit_usd: 60
+    }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+
+    const wrapper = mountModal(account)
+    expect(wrapper.find('[data-testid="edit-ollama-monthly-credit-usd"]').exists()).toBe(false)
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    const credentials = updateAccountMock.mock.calls[0]?.[1]?.credentials
+    expect(credentials).toMatchObject({ account_mode: 'ollama_legacy' })
+    expect('monthly_credit_usd' in credentials).toBe(false)
   })
 
   it('treats a legacy OpenCode account without account_mode as GO', async () => {
@@ -2189,6 +2328,53 @@ describe('EditAccountModal', () => {
     )
   })
 
+  it('loads the Codex request compression toggle and writes false when it is cleared', async () => {
+    const account = buildAccount()
+    account.type = 'oauth'
+    account.extra = { codex_request_compression: true }
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(account)
+
+    const wrapper = mountModal(account)
+    const toggle = wrapper.get('[data-testid="edit-codex-request-compression-toggle"]')
+    expect(toggle.attributes('aria-checked')).toBe('true')
+
+    await toggle.trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.codex_request_compression).toBe(false)
+  })
+
+  it('submits the Codex request compression toggle when switched on', async () => {
+    const account = buildAccount()
+    account.type = 'oauth'
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(account)
+
+    const wrapper = mountModal(account)
+    const toggle = wrapper.get('[data-testid="edit-codex-request-compression-toggle"]')
+    expect(toggle.attributes('aria-checked')).toBe('false')
+
+    await toggle.trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.codex_request_compression).toBe(true)
+  })
+
+  it('omits the Codex request compression toggle for OpenAI API key accounts', async () => {
+    const account = buildAccount()
+    account.type = 'apikey'
+    const wrapper = mountModal(account)
+
+    expect(wrapper.find('[data-testid="edit-codex-request-compression-toggle"]').exists()).toBe(false)
+  })
+
   it('writes the upstream request id header into extra only when it changes', async () => {
     const account = buildAccount()
     account.extra = { openai_compact_mode: 'force_on' }
@@ -2496,20 +2682,20 @@ describe('EditAccountModal', () => {
     expect(updateAccountMock.mock.calls[0]?.[1]?.upstream_billing_probe_enabled).toBe(true)
   })
 
-  it('keeps New API multipliers manual despite legacy automatic sync flags', async () => {
+  it('keeps customer billing manual and honors disabled New API cost sync', async () => {
     const account = buildAccount()
     account.extra = {
       upstream_billing_provider: 'new_api',
       upstream_billing_probe_enabled: true,
       upstream_billing_rate_sync_enabled: true,
-      cost_multiplier_auto_sync: true,
+      cost_multiplier_auto_sync: false,
       cost_multiplier: 0.2
     }
     updateAccountMock.mockReset().mockResolvedValue(account)
     checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
     const wrapper = mountModal(account)
     expect(wrapper.find('[data-testid="upstream-billing-rate-sync"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="account-cost-auto-sync"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="account-cost-auto-sync"]').exists()).toBe(true)
     expect(wrapper.text()).toContain('admin.accounts.upstreamBilling.newAPI.groupRatioHint')
     expect(wrapper.get<HTMLInputElement>('[data-testid="account-rate-multiplier"]').element.disabled).toBe(false)
     expect(wrapper.get<HTMLInputElement>('[data-testid="account-cost-multiplier"]').element.disabled).toBe(false)
@@ -2522,8 +2708,45 @@ describe('EditAccountModal', () => {
       rate_multiplier: 0.7,
       upstream_billing_probe_enabled: true,
       upstream_billing_rate_sync_enabled: false,
-      extra: { cost_multiplier: 0.3, cost_multiplier_auto_sync: false }
+      extra: { cost_multiplier: 0.3 }
     })
+  })
+
+  it('preserves New API converted cost settings when saving an unrelated account edit', async () => {
+    const account = buildAccount()
+    account.extra = { ...account.extra, upstream_billing_provider: 'new_api', new_api_apply_usd_rate: true, cost_multiplier_auto_sync: true, cost_multiplier: 0.7 }
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(account)
+    const wrapper = mountModal(account)
+    expect(wrapper.get<HTMLInputElement>('[data-testid="account-cost-multiplier"]').element.disabled).toBe(true)
+    expect(wrapper.get<HTMLInputElement>('[data-testid="account-rate-multiplier"]').element.disabled).toBe(false)
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    const extra = updateAccountMock.mock.calls[0]?.[1].extra
+    expect(extra).not.toHaveProperty('cost_multiplier')
+    expect(extra).not.toHaveProperty('cost_multiplier_auto_sync')
+    expect(extra).not.toHaveProperty('new_api_apply_usd_rate')
+  })
+
+  it('opts into group sync independently and clears it when probing stops', async () => {
+    const account = buildAccount()
+    updateAccountMock.mockResolvedValue(account)
+    const wrapper = mountModal(account)
+    const group = wrapper.get('[data-testid="upstream-billing-group-sync"]')
+    const probe = wrapper.get('[data-testid="upstream-billing-auto-probe"]')
+    const rate = wrapper.get('[data-testid="upstream-billing-rate-sync"]')
+    expect(group.attributes('aria-checked')).toBe('false')
+    await group.trigger('click')
+    expect(probe.attributes('aria-checked')).toBe('true')
+    expect(rate.attributes('aria-checked')).toBe('false')
+    await wrapper.get('form').trigger('submit.prevent')
+    expect(updateAccountMock.mock.lastCall?.[1]).toMatchObject({
+      upstream_billing_group_sync_enabled: true, upstream_billing_rate_sync_enabled: false
+    })
+    await probe.trigger('click')
+    expect(group.attributes('aria-checked')).toBe('false')
+    wrapper.unmount()
   })
 
   it('enabling rate sync also enables probing and stops submitting a manual rate', async () => {
@@ -2708,6 +2931,20 @@ describe('EditAccountModal', () => {
     expect(updateAccountMock.mock.calls[0]?.[1]?.credentials?.openai_capabilities).toEqual(['chat_completions', 'seedance'])
   })
 
+  it.each(['seedance', 'embeddings'])('preserves OpenAI Videos with %s enabled', async (otherCapability) => {
+    const account = buildAccount()
+    account.credentials.openai_capabilities = [otherCapability, 'videos']
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(account)
+
+    const wrapper = mountModal(account)
+    expect(wrapper.get<HTMLInputElement>('[data-testid="openai-endpoint-capability-videos"]').element.checked).toBe(true)
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock.mock.calls[0]?.[1]?.credentials?.openai_capabilities).toEqual([otherCapability, 'videos'])
+  })
+
   it('keeps at least one OpenAI APIKey endpoint capability selected', async () => {
     const account = buildAccount()
     updateAccountMock.mockReset()
@@ -2860,6 +3097,99 @@ describe('EditAccountModal', () => {
     expect(updateAccountMock).toHaveBeenCalledTimes(1)
     expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('codex_image_generation_explicit_tool_policy')
     expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('codex_image_generation_bridge')
+  })
+
+  it('hydrates and submits Codex video_read bridge modes for direct OpenAI OAuth accounts', async () => {
+    const account = buildAccount()
+    account.type = 'oauth'
+    account.extra = {
+      codex_video_read_bridge_enabled: true,
+      openai: { codex_video_read_bridge: false, keep_me: 'ok' }
+    }
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(account)
+
+    const wrapper = mountModal(account)
+    expect(wrapper.text()).toContain('admin.accounts.openai.codexVideoReadBridge')
+    expect(wrapper.text()).toContain('admin.accounts.openai.codexVideoReadBridgeBadgeEnabled')
+    expect(wrapper.text()).toContain('admin.accounts.openai.codexVideoReadFramesOnly')
+    const audio = wrapper.get('[data-testid="edit-codex-video-read-audio"]')
+    expect(audio.attributes('aria-checked')).toBe('false')
+
+    await wrapper.get('[data-testid="edit-codex-video-read-bridge-select"]').setValue('disabled')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.codex_video_read_bridge).toBe(false)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('codex_video_read_bridge_enabled')
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.openai).toEqual({ keep_me: 'ok' })
+
+    updateAccountMock.mockClear()
+    await wrapper.get('[data-testid="edit-codex-video-read-bridge-select"]').setValue('enabled')
+    await audio.trigger('click')
+    expect(wrapper.text()).toContain('admin.accounts.openai.codexVideoReadWithAudio')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.codex_video_read_bridge).toBe(true)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.codex_video_read_audio).toBe(true)
+
+    updateAccountMock.mockClear()
+    await wrapper.get('[data-testid="edit-codex-video-read-bridge-select"]').setValue('inherit')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('codex_video_read_bridge')
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('codex_video_read_bridge_enabled')
+  })
+
+  it('video_read preserves the inherited account mode when turning off original audio', async () => {
+    const account = { ...buildAccount(), type: 'oauth', extra: { codex_video_read_audio: true } }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    const toggle = wrapper.get('[data-testid="edit-codex-video-read-audio"]')
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    expect(wrapper.text()).toContain('admin.accounts.openai.codexVideoReadBridgeBadgeInherit')
+    await toggle.trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    const extra = updateAccountMock.mock.calls[0]?.[1]?.extra
+    expect(extra?.codex_video_read_audio).toBe(false)
+    expect(extra).not.toHaveProperty('codex_video_read_bridge')
+    wrapper.unmount()
+  })
+
+  it.each([
+    { extra: { openai_connections_managed: true } },
+    { extra: { openai_passthrough: true } },
+    { extra: { openai_prism_browser: true } },
+    { extra: { openai_excel_bps: true } },
+    { extra: { openai_siwc: true } },
+    { credentials: { auth_mode: 'agentIdentity' } },
+    { credentials: { openai_auth_mode: 'personalAccessToken' } }
+  ])('video_read hides both settings for non-direct routes %o', (overrides) => {
+    const wrapper = mountModal({ ...buildAccount(), type: 'oauth', ...overrides })
+    expect(wrapper.find('[data-testid="edit-codex-video-read-bridge-select"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="edit-codex-video-read-audio"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('hides Codex video_read bridge control for setup-token, apikey, and spark shadow accounts', () => {
+    const setupTokenWrapper = mountModal(buildOpenAISetupTokenAccount())
+    expect(setupTokenWrapper.find('[data-testid="edit-codex-video-read-bridge-select"]').exists()).toBe(false)
+    setupTokenWrapper.unmount()
+
+    const apiKeyAccount = buildAccount()
+    apiKeyAccount.type = 'apikey'
+    const apiKeyWrapper = mountModal(apiKeyAccount)
+    expect(apiKeyWrapper.find('[data-testid="edit-codex-video-read-bridge-select"]').exists()).toBe(false)
+    apiKeyWrapper.unmount()
+
+    const shadowAccount = buildAccount()
+    shadowAccount.type = 'oauth'
+    shadowAccount.parent_account_id = 99
+    const shadowWrapper = mountModal(shadowAccount)
+    expect(shadowWrapper.find('[data-testid="edit-codex-video-read-bridge-select"]').exists()).toBe(false)
+    shadowWrapper.unmount()
   })
 
   it('setup-token account can select and submit OAuth WS mode', async () => {
@@ -3293,6 +3623,8 @@ describe('EditAccountModal OpenAI 自动使用重置卡', () => {
     expect(parent.find('[data-testid="auto-reset-credit-settings"]').exists()).toBe(true)
     expect((parent.get('[data-testid="auto-reset-credit-5h-threshold"]').element as HTMLInputElement).value).toBe('100')
     expect((parent.get('[data-testid="auto-reset-credit-7d-threshold"]').element as HTMLInputElement).value).toBe('100')
+    expect((parent.get('[data-testid="auto-reset-credit-5h-condition"]').element as HTMLInputElement).checked).toBe(true)
+    expect((parent.get('[data-testid="auto-reset-credit-7d-condition"]').element as HTMLInputElement).checked).toBe(true)
     expect(parent.get('[data-testid="auto-reset-credit-5h-threshold"]').attributes('disabled')).toBeDefined()
     parent.unmount()
 
@@ -3329,6 +3661,8 @@ describe('EditAccountModal OpenAI 自动使用重置卡', () => {
     const extra = updateAccountMock.mock.calls[0]?.[1]?.extra
     expect(extra).toMatchObject({
       auto_reset_credit_enabled: true,
+      auto_reset_credit_5h_disabled: false,
+      auto_reset_credit_7d_disabled: false,
       auto_reset_credit_5h_threshold: threshold5h / 100,
       auto_reset_credit_7d_threshold: threshold7d / 100
     })
@@ -3341,6 +3675,34 @@ describe('EditAccountModal OpenAI 自动使用重置卡', () => {
     reopened.unmount()
   })
 
+  it('只选择 7d 时保存触发条件并禁用 5h 阈值', async () => {
+    const account = buildOpenAIOAuthParentAccount()
+    updateAccountMock.mockResolvedValue(account)
+    const wrapper = mountModal(account)
+    await wrapper.get('[data-testid="auto-reset-credit-enabled"]').trigger('click')
+    await wrapper.get('[data-testid="auto-reset-credit-5h-condition"]').setValue(false)
+    expect(wrapper.get('[data-testid="auto-reset-credit-5h-threshold"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).toMatchObject({
+      auto_reset_credit_enabled: true,
+      auto_reset_credit_5h_disabled: true,
+      auto_reset_credit_7d_disabled: false,
+      auto_reset_credit_7d_threshold: 1
+    })
+    wrapper.unmount()
+  })
+
+  it('开启后不能取消所有触发条件', async () => {
+    const wrapper = mountModal(buildOpenAIOAuthParentAccount())
+    await wrapper.get('[data-testid="auto-reset-credit-enabled"]').trigger('click')
+    await wrapper.get('[data-testid="auto-reset-credit-5h-condition"]').setValue(false)
+    await wrapper.get('[data-testid="auto-reset-credit-7d-condition"]').setValue(false)
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it.each(['', '-0.1', '0.01', '100.1'])('开启后拒绝无效阈值 %s', async (invalidThreshold) => {
     const wrapper = mountModal(buildOpenAIOAuthParentAccount())
     await wrapper.get('[data-testid="auto-reset-credit-enabled"]').trigger('click')
@@ -3348,6 +3710,94 @@ describe('EditAccountModal OpenAI 自动使用重置卡', () => {
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
     expect(updateAccountMock).not.toHaveBeenCalled()
     wrapper.unmount()
+  })
+
+  it('取消勾选 5h 时忽略已禁用的 5h 无效草稿并保留原有阈值', async () => {
+    const account = buildOpenAIOAuthParentAccount()
+    account.extra = {
+      auto_reset_credit_enabled: true,
+      auto_reset_credit_5h_threshold: 0.85,
+      auto_reset_credit_7d_threshold: 0.95
+    }
+    updateAccountMock.mockResolvedValue(account)
+    const wrapper = mountModal(account)
+    await wrapper.get('[data-testid="auto-reset-credit-5h-threshold"]').setValue('-1')
+    await wrapper.get('[data-testid="auto-reset-credit-5h-condition"]').setValue(false)
+    await wrapper.get('[data-testid="auto-reset-credit-7d-threshold"]').setValue('100')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).toMatchObject({
+      auto_reset_credit_enabled: true,
+      auto_reset_credit_5h_disabled: true,
+      auto_reset_credit_7d_disabled: false,
+      auto_reset_credit_5h_threshold: 0.85,
+      auto_reset_credit_7d_threshold: 1
+    })
+    wrapper.unmount()
+  })
+
+  it('无历史阈值时取消勾选 5h 省略无效草稿，关闭总开关允许保存且切换账号同步勾选态', async () => {
+    const account = buildOpenAIOAuthParentAccount()
+    updateAccountMock.mockResolvedValue(account)
+    const wrapper = mountModal(account)
+    await wrapper.get('[data-testid="auto-reset-credit-enabled"]').trigger('click')
+    await wrapper.get('[data-testid="auto-reset-credit-5h-threshold"]').setValue('-1')
+    await wrapper.get('[data-testid="auto-reset-credit-5h-condition"]').setValue(false)
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    const firstExtra = updateAccountMock.mock.calls[0]?.[1]?.extra
+    expect(firstExtra).toMatchObject({
+      auto_reset_credit_enabled: true,
+      auto_reset_credit_5h_disabled: true,
+      auto_reset_credit_7d_disabled: false,
+      auto_reset_credit_7d_threshold: 1
+    })
+    expect(firstExtra).not.toHaveProperty('auto_reset_credit_5h_threshold')
+
+    // 关闭总开关后即使双条件都取消勾选也允许保存
+    await wrapper.get('[data-testid="auto-reset-credit-7d-condition"]').setValue(false)
+    await wrapper.get('[data-testid="auto-reset-credit-enabled"]').trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock).toHaveBeenCalledTimes(2)
+    expect(updateAccountMock.mock.calls[1]?.[1]?.extra).toMatchObject({
+      auto_reset_credit_enabled: false,
+      auto_reset_credit_5h_disabled: true,
+      auto_reset_credit_7d_disabled: true
+    })
+
+    // 切换回无 *_disabled 字段的存量账号时默认双选
+    await wrapper.setProps({ account: { ...buildOpenAIOAuthParentAccount(), id: 88, extra: {} } })
+    expect((wrapper.get('[data-testid="auto-reset-credit-5h-condition"]').element as HTMLInputElement).checked).toBe(true)
+    expect((wrapper.get('[data-testid="auto-reset-credit-7d-condition"]').element as HTMLInputElement).checked).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('非 OpenAI OAuth 母账号即使残留历史自动用卡脏字段也不阻塞提交且剥离脏键', async () => {
+    for (const account of [buildAccount(), buildOpenAISparkShadowAccount()]) {
+      updateAccountMock.mockReset().mockResolvedValue(account)
+      account.extra = {
+        ...account.extra,
+        auto_reset_credit_enabled: true,
+        auto_reset_credit_5h_disabled: true,
+        auto_reset_credit_7d_disabled: true,
+        auto_reset_credit_5h_threshold: 0.8,
+        auto_reset_credit_7d_threshold: 0.9,
+        codex_auto_reset_credit_state: { status: 'available', available_count: 1 }
+      }
+      const wrapper = mountModal(account)
+      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+      expect(updateAccountMock).toHaveBeenCalledTimes(1)
+      const submittedExtra = updateAccountMock.mock.calls[0]?.[1]?.extra
+      expect(submittedExtra).not.toHaveProperty('auto_reset_credit_enabled')
+      expect(submittedExtra).not.toHaveProperty('auto_reset_credit_5h_disabled')
+      expect(submittedExtra).not.toHaveProperty('auto_reset_credit_7d_disabled')
+      expect(submittedExtra).not.toHaveProperty('auto_reset_credit_5h_threshold')
+      expect(submittedExtra).not.toHaveProperty('auto_reset_credit_7d_threshold')
+      expect(submittedExtra).not.toHaveProperty('codex_auto_reset_credit_state')
+      wrapper.unmount()
+    }
   })
 })
 
@@ -3388,6 +3838,41 @@ describe('independent account cost multiplier', () => {
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
     expect(updateAccountMock.mock.calls.at(-1)?.[1]?.extra?.cost_multiplier).toBe(0)
   })
+  describe.each([false, true])('API-only token procurement basis (platform switch: %s)', (switchPlatform) => {
+    it.each([
+      { loaded: 'account_stats', latest: 'standard_charge' },
+      { loaded: 'standard_charge', latest: 'account_stats' },
+      { loaded: 'account_stats', latest: null },
+      { loaded: 'standard_charge', latest: null }
+    ])('omits $loaded after an API update to $latest on a name edit', async ({ loaded, latest }) => {
+      const account = { ...buildAccount(), extra: { token_procurement_basis: loaded, unrelated: 'keep' } }
+      const wrapper = mountModal(account)
+      await flushPromises()
+
+      // A separate API client commits while the dialog still holds its old DTO.
+      const updatedAccount = { ...account, name: 'Renamed after API update',
+        platform: switchPlatform ? 'anthropic' : account.platform,
+        extra: { ...account.extra, token_procurement_basis: latest } }
+      updateAccountMock.mockReset().mockResolvedValue(updatedAccount)
+      if (switchPlatform) {
+        await wrapper.get('[data-testid="edit-account-platform"]').setValue('anthropic')
+        await flushPromises()
+      }
+      await wrapper.get('[data-tour="edit-account-form-name"]').setValue(updatedAccount.name)
+      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+
+      expect(updateAccountMock).toHaveBeenCalledTimes(1)
+      const [id, payload] = updateAccountMock.mock.calls[0]
+      expect(id).toBe(account.id)
+      expect(payload.name).toBe(updatedAccount.name)
+      expect(payload.extra).not.toHaveProperty('token_procurement_basis')
+      if (switchPlatform) expect(payload.platform).toBe('anthropic')
+      else expect(payload.extra.unrelated).toBe('keep')
+      expect(account.extra.token_procurement_basis).toBe(loaded)
+      expect(wrapper.emitted('updated')?.[0]?.[0]).toEqual(updatedAccount)
+    })
+  })
   it('lets an operator disable upstream cost syncing and save the actual recharge cost', async () => {
     const account = { ...buildAccount(), extra: { cost_multiplier: 1, upstream_billing_probe_enabled: true } }
     const wrapper = mountModal(account)
@@ -3414,6 +3899,19 @@ describe('independent account cost multiplier', () => {
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
     await flushPromises()
     expect(updateAccountMock.mock.calls.at(-1)?.[1]?.extra?.cost_multiplier_auto_sync).toBe(true)
+    wrapper.unmount()
+  })
+  it('saves explicit model sync changes and omits a stale unchanged policy', async () => {
+    const account = { ...buildAccount(), extra: { model_whitelist_auto_sync: { enabled: false } } }
+    const wrapper = mountModal(account)
+    expect(wrapper.get('[data-testid="model-auto-sync-toggle"]').attributes('aria-checked')).toBe('false')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('model_whitelist_auto_sync')
+    await wrapper.get('[data-testid="model-auto-sync-toggle"]').trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls.at(-1)?.[1]?.extra?.model_whitelist_auto_sync).toEqual({ enabled: true })
     wrapper.unmount()
   })
   it('rejects a negative cost before saving', async () => {
@@ -3943,3 +4441,425 @@ describe('initial OAuth model scope ownership', () => {
   expect(useNewFeatureNoticeStore().isDismissed(41, NEW_FEATURE_NOTICES.protocolFeatureSwitches)).toBe(true)
   reloaded.unmount()
  })
+
+
+describe('Claude account probe penalty', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(buildAccount())
+  })
+  const account = () => ({ ...buildAccount(), platform: 'anthropic', credentials: { api_key: 'synthetic-key', base_url: 'https://example.invalid' } })
+  it('enables, saves, reloads and disables the account minimum without changing group prices', async () => {
+    const original = account()
+    const wrapper = mountModal(original); await flushPromises()
+    expect(wrapper.get<HTMLInputElement>('[data-testid="probe-penalty-enabled"]').element.checked).toBe(false)
+    await wrapper.get('[data-testid="probe-penalty-enabled"]').setValue(true)
+    await wrapper.get('[data-testid="probe-penalty-minimum"]').setValue(0.001)
+    await wrapper.get('#edit-account-form').trigger('submit.prevent'); await flushPromises()
+    expect(updateAccountMock).toHaveBeenCalledWith(1, expect.objectContaining({ extra: expect.objectContaining({ probe_penalty: { enabled: true, minimum_charge: 0.001 } }) }))
+    const extra = updateAccountMock.mock.calls[0][1].extra
+    wrapper.unmount(); updateAccountMock.mockClear()
+    const reopened = mountModal({ ...original, extra }); await flushPromises()
+    expect(reopened.get<HTMLInputElement>('[data-testid="probe-penalty-enabled"]').element.checked).toBe(true)
+    await reopened.get('[data-testid="probe-penalty-enabled"]').setValue(false)
+    await reopened.get('#edit-account-form').trigger('submit.prevent'); await flushPromises()
+    expect(updateAccountMock.mock.calls[0][1].extra.probe_penalty).toEqual({ enabled: false, minimum_charge: 0.001 })
+  })
+  it('rejects a zero enabled minimum and hides unsupported account controls', async () => {
+    const wrapper = mountModal(account()); await flushPromises()
+    await wrapper.get('[data-testid="probe-penalty-enabled"]').setValue(true)
+    await wrapper.get('[data-testid="probe-penalty-minimum"]').setValue(0)
+    await wrapper.get('#edit-account-form').trigger('submit.prevent'); await flushPromises()
+    expect(updateAccountMock).not.toHaveBeenCalled()
+    expect(showErrorMock).toHaveBeenCalledWith('admin.accounts.probePenalty.invalid')
+    wrapper.unmount()
+    const other = mountModal(buildAccount()); await flushPromises()
+    expect(other.find('[data-testid="probe-penalty-settings"]').exists()).toBe(false)
+  })
+  it('keeps the new announcement independent and remembers dismissal across remounts', async () => {
+    localStorage.clear(); const pinia = createPinia(); setActivePinia(pinia)
+    const notices = useNewFeatureNoticeStore(pinia)
+    notices.dismiss(41, NEW_FEATURE_NOTICES.protocolFeatureSwitches)
+    const wrapper = mountModal(account()); await flushPromises()
+    const badge = wrapper.findAllComponents(NewFeatureBadge).find(b => b.props('noticeId') === NEW_FEATURE_NOTICES.accountProbePenalty)!
+    expect(badge.get('button').exists()).toBe(true)
+    await badge.get('button').trigger('click')
+    wrapper.unmount(); setActivePinia(createPinia())
+    const reloaded = mountModal(account()); await flushPromises()
+    expect(reloaded.get('[data-testid="probe-penalty-settings"]').find('[data-testid="new-feature-badge"]').exists()).toBe(false)
+    expect(useNewFeatureNoticeStore().isDismissed(41, NEW_FEATURE_NOTICES.protocolFeatureSwitches)).toBe(true)
+    const later = mount(NewFeatureBadge, { props: { noticeId: 'probe-penalty-fixture-next-feature', userId: 41 } })
+    expect(later.get('button').exists()).toBe(true)
+  })
+})
+
+
+it('omits untouched probe settings so stale editors cannot restore old charges', async () => {
+  vi.clearAllMocks(); checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false }); updateAccountMock.mockResolvedValue(buildAccount())
+  const account = { ...buildAccount(), platform: 'anthropic', credentials: { api_key: 'synthetic' }, extra: { probe_penalty: { enabled: true, minimum_charge: .001 } } }
+  const wrapper = mountModal(account); await flushPromises()
+  await wrapper.get('#edit-account-form').trigger('submit.prevent'); await flushPromises()
+  expect(updateAccountMock.mock.calls[0][1].extra).not.toHaveProperty('probe_penalty')
+})
+
+describe('domestic route automatic scheduling', () => {
+  it('defaults off, saves the opt-in and removes it on uncheck', async () => {
+    vi.clearAllMocks()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    const account = { ...buildAccount(), platform: 'deepseek', type: 'apikey', extra: { custom_flag: true } }
+    updateAccountMock.mockResolvedValue(account)
+    const selector = '[data-testid="domestic-route-auto-schedule"]'
+    const modal = mountModal(account)
+    await flushPromises()
+    expect(modal.get<HTMLInputElement>(selector).element.checked).toBe(false)
+    expect(modal.findAllComponents(NewFeatureBadge).some(b => b.props('noticeId') === NEW_FEATURE_NOTICES.domesticRouteAutoSchedule)).toBe(true)
+    await modal.get(selector).setValue(true)
+    await modal.get('#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    const saved = updateAccountMock.mock.calls[0][1].extra
+    expect(saved).toMatchObject({ domestic_route_auto_schedule: true, custom_flag: true })
+    modal.unmount()
+    const reopened = mountModal({ ...account, extra: saved })
+    await flushPromises()
+    expect(reopened.get<HTMLInputElement>(selector).element.checked).toBe(true)
+    await reopened.get(selector).setValue(false)
+    await reopened.get('#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls[1][1].extra.domestic_route_auto_schedule).toBeUndefined()
+  })
+})
+
+
+describe('OpenAI OAuth account RPM editor', () => {
+  const oauthAccount = () => ({ ...buildAccount(), type: 'oauth', credentials: { access_token: 'synthetic' } })
+  beforeEach(() => {
+    vi.clearAllMocks()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(oauthAccount())
+  })
+
+  it('places a default 0 limit after group billing and saves it with unrelated extra intact', async () => {
+    const wrapper = mountModal({ ...oauthAccount(), extra: { unrelated: true } })
+    await flushPromises()
+    const input = wrapper.get<HTMLInputElement>('[data-testid="account-rpm-limit"]')
+    expect(input.element.value).toBe('0')
+    const previous = wrapper.get('[data-testid="account-rpm-setting"]').element.previousElementSibling!
+    expect(previous.querySelector('[data-testid="account-group-rate-multiplier"]')).not.toBeNull()
+    await wrapper.get('#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock).toHaveBeenCalledWith(1, expect.objectContaining({ extra: expect.objectContaining({ base_rpm: 0, unrelated: true }) }))
+  })
+
+  it('round-trips a custom limit and explicit zero without re-enabling a disabled account', async () => {
+    const account = { ...oauthAccount(), extra: { base_rpm: 75, unrelated: true }, base_rpm: 75 }
+    const wrapper = mountModal(account)
+    await flushPromises()
+    expect(wrapper.get<HTMLInputElement>('[data-testid="account-rpm-limit"]').element.value).toBe('75')
+    await wrapper.get('[data-testid="account-rpm-limit"]').setValue(0)
+    await wrapper.get('#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    const saved = updateAccountMock.mock.calls[0][1].extra
+    expect(saved).toMatchObject({ base_rpm: 0, unrelated: true })
+    wrapper.unmount()
+    const reopened = mountModal({ ...oauthAccount(), extra: saved })
+    await flushPromises()
+    expect(reopened.get<HTMLInputElement>('[data-testid="account-rpm-limit"]').element.value).toBe('0')
+    await reopened.get('[data-testid="account-rpm-limit"]').setValue(333)
+    await reopened.get('#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls[1][1].extra.base_rpm).toBe(333)
+  })
+
+  it.each([-1, 1.5, 10001])('rejects an invalid limit %s before calling the API', async (limit) => {
+    const wrapper = mountModal(oauthAccount())
+    await flushPromises()
+    await wrapper.get('[data-testid="account-rpm-limit"]').setValue(limit)
+    await wrapper.get('#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock).not.toHaveBeenCalled()
+    expect(showErrorMock).toHaveBeenCalledWith('admin.accounts.quotaControl.rpmLimit.invalidLimit')
+  })
+
+  it('defaults a cleared input to 0 and excludes unsupported API key accounts', async () => {
+    const wrapper = mountModal(oauthAccount())
+    await flushPromises()
+    await wrapper.get('[data-testid="account-rpm-limit"]').setValue('')
+    await wrapper.get('#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls[0][1].extra.base_rpm).toBe(0)
+    wrapper.unmount()
+    const apiKey = mountModal(buildAccount())
+    await flushPromises()
+    expect(apiKey.find('[data-testid="account-rpm-limit"]').exists()).toBe(false)
+  })
+
+  it('announces RPM independently and retains dismissal across editor reloads', async () => {
+    localStorage.removeItem('sub2api:new-feature-notices:v1:41')
+    setActivePinia(createPinia())
+    useNewFeatureNoticeStore().dismiss(41, NEW_FEATURE_NOTICES.accountEditPlatform)
+    const wrapper = mountModal(oauthAccount())
+    await flushPromises()
+    const badge = wrapper.get('[data-testid="account-rpm-setting"]').getComponent(NewFeatureBadge)
+    expect(badge.props('noticeId')).toBe(NEW_FEATURE_NOTICES.accountRPMDefault)
+    expect(badge.find('button').exists()).toBe(true)
+    await badge.get('button').trigger('click')
+    wrapper.unmount()
+    setActivePinia(createPinia())
+    const reopened = mountModal(oauthAccount())
+    await flushPromises()
+    expect(reopened.get('[data-testid="account-rpm-setting"]').getComponent(NewFeatureBadge).find('button').exists()).toBe(false)
+    expect(useNewFeatureNoticeStore().isDismissed(41, NEW_FEATURE_NOTICES.accountEditPlatform)).toBe(true)
+    const future = mount(NewFeatureBadge, { props: { noticeId: 'rpm-followup-fixture', userId: 41 } })
+    expect(future.find('button').exists()).toBe(true)
+  })
+})
+
+describe('EditAccountModal ollama_cloud regressions', () => {
+  beforeEach(() => {
+    resetPlatformCatalog()
+    authIsSimpleMode.value = true
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+  })
+
+  it('defaults missing api_protocol to adaptive and loads extra.allowed_models whitelist', async () => {
+    const account = {
+      ...buildAccount(),
+      platform: 'ollama_cloud',
+      type: 'apikey',
+      credentials: {
+        api_key: 'sk-ollama',
+        account_mode: 'ollama_legacy'
+      },
+      extra: {
+        allowed_models: ['qwen3.5:397b', 'gpt-oss:120b']
+      }
+    } as any
+    updateAccountMock.mockResolvedValue(account)
+    const wrapper = mountModal(account)
+
+    expect(wrapper.get('[data-testid="model-whitelist-value"]').text()).toBe('qwen3.5:397b,gpt-oss:120b')
+
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    const payload = updateAccountMock.mock.calls[0]?.[1]
+    const submitted = payload?.credentials
+    expect(submitted).toMatchObject({
+      account_mode: 'ollama_legacy',
+      api_protocol: 'adaptive',
+      base_url: 'https://ollama.com/v1',
+      model_mapping: {
+        'qwen3.5:397b': 'qwen3.5:397b',
+        'gpt-oss:120b': 'gpt-oss:120b'
+      },
+      api_base_urls: {
+        chat_completions: 'https://ollama.com/v1',
+        responses: 'https://ollama.com/v1',
+        anthropic: 'https://ollama.com'
+      }
+    })
+    expect(payload?.extra?.allowed_models).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('preserves custom base_url in chat_completions protocol and clears threshold override when switching to credits', async () => {
+    const account = {
+      ...buildAccount(),
+      platform: 'ollama_cloud',
+      type: 'apikey',
+      credentials: {
+        api_key: 'sk-ollama',
+        account_mode: 'ollama_legacy',
+        api_protocol: 'chat_completions',
+        base_url: 'https://ollama-relay.internal/v1',
+        account_scheduling_threshold: 85,
+        model_mapping: { 'qwen3.5:397b': 'qwen3.5:397b' }
+      },
+      extra: {}
+    } as any
+    updateAccountMock.mockResolvedValue(account)
+    const wrapper = mountModal(account)
+
+    const creditsBtn = wrapper
+      .get('[data-testid="edit-generic-account-mode"]')
+      .findAll('button')
+      .find((btn) => btn.text().includes('admin.accounts.ollamaCloud.accountMode.credits'))
+    expect(creditsBtn).toBeDefined()
+    await creditsBtn!.trigger('click')
+    await flushPromises()
+
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    const submitted = updateAccountMock.mock.calls[0]?.[1]?.credentials
+    expect(submitted).toMatchObject({
+      account_mode: 'ollama_credits',
+      api_protocol: 'chat_completions',
+      base_url: 'https://ollama-relay.internal/v1',
+      monthly_credit_usd: 60,
+      account_scheduling_threshold: null
+    })
+    wrapper.unmount()
+  })
+
+  it('loads, toggles, and clears openai_ignore_default_service_tier_downgrade on OpenAI API key accounts', async () => {
+    const account = {
+      ...buildAccount(),
+      platform: 'openai',
+      type: 'apikey',
+      credentials: {
+        api_key: 'sk-relay',
+        base_url: 'http://127.0.0.1:8080/v1'
+      },
+      extra: {
+        openai_ignore_default_service_tier_downgrade: true
+      }
+    } as any
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(account)
+
+    const wrapper = mountModal(account)
+    const toggle = wrapper.get('[data-testid="openai-ignore-default-service-tier-downgrade-toggle"]')
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    expect(
+      wrapper.find('[data-testid="openai-ignore-default-service-tier-downgrade-custom-base-url-hint"]').exists()
+    ).toBe(false)
+
+    await toggle.trigger('click')
+    expect(toggle.attributes('aria-checked')).toBe('false')
+    expect(
+      wrapper.find('[data-testid="openai-ignore-default-service-tier-downgrade-custom-base-url-hint"]').exists()
+    ).toBe(true)
+
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty(
+      'openai_ignore_default_service_tier_downgrade'
+    )
+    wrapper.unmount()
+  })
+
+  it('enables openai_ignore_default_service_tier_downgrade and hides toggle on OpenAI OAuth', async () => {
+    const apiKeyAccount = {
+      ...buildAccount(),
+      platform: 'openai',
+      type: 'apikey',
+      credentials: {
+        api_key: 'sk-relay',
+        base_url: 'https://codex-relay.example.com/v1'
+      },
+      extra: {}
+    } as any
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(apiKeyAccount)
+
+    const wrapper = mountModal(apiKeyAccount)
+    expect(
+      wrapper.find('[data-testid="openai-ignore-default-service-tier-downgrade-custom-base-url-hint"]').exists()
+    ).toBe(true)
+    await wrapper.get('[data-testid="openai-ignore-default-service-tier-downgrade-toggle"]').trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(
+      updateAccountMock.mock.calls[0]?.[1]?.extra?.openai_ignore_default_service_tier_downgrade
+    ).toBe(true)
+    wrapper.unmount()
+
+    const oauthAccount = {
+      ...buildAccount(),
+      platform: 'openai',
+      type: 'oauth',
+      extra: {}
+    } as any
+    const oauthWrapper = mountModal(oauthAccount)
+    expect(
+      oauthWrapper.find('[data-testid="openai-ignore-default-service-tier-downgrade-toggle"]').exists()
+    ).toBe(false)
+    oauthWrapper.unmount()
+  })
+
+  it('切回官方地址时停用并清除中转档位设置', async () => {
+    const account = {
+      ...buildAccount(),
+      platform: 'openai' as const,
+      type: 'apikey' as const,
+      credentials: { api_key: 'sk-test', base_url: 'https://relay.example/v1' },
+      extra: { openai_ignore_default_service_tier_downgrade: true }
+    }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    const toggle = wrapper.get('[data-testid="openai-ignore-default-service-tier-downgrade-toggle"]')
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    await wrapper.get('input[placeholder="https://api.openai.com"]').setValue('https://api.openai.com/v1')
+    expect(toggle.attributes('disabled')).toBeDefined()
+    expect(toggle.attributes('aria-checked')).toBe('false')
+    await wrapper.get('input[placeholder="https://api.openai.com"]').setValue('https://another-relay.example/v1')
+    expect(toggle.attributes('disabled')).toBeUndefined()
+    expect(toggle.attributes('aria-checked')).toBe('false')
+    await wrapper.get('input[placeholder="https://api.openai.com"]').setValue('https://api.openai.com/v1')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty(
+      'openai_ignore_default_service_tier_downgrade'
+    )
+    wrapper.unmount()
+  })
+
+  it('resyncs openai_ignore_default_service_tier_downgrade when switching account prop while mounted', async () => {
+    const enabledAccount = {
+      ...buildAccount(),
+      id: 101,
+      platform: 'openai',
+      type: 'apikey',
+      credentials: { api_key: 'sk-1', base_url: 'http://127.0.0.1:8080/v1' },
+      extra: { openai_ignore_default_service_tier_downgrade: true }
+    } as any
+    const disabledAccount = {
+      ...buildAccount(),
+      id: 102,
+      platform: 'openai',
+      type: 'apikey',
+      credentials: { api_key: 'sk-2', base_url: 'https://api.openai.com' },
+      extra: {}
+    } as any
+
+    const wrapper = mountModal(enabledAccount)
+    expect(
+      wrapper.get('[data-testid="openai-ignore-default-service-tier-downgrade-toggle"]').attributes('aria-checked')
+    ).toBe('true')
+
+    await wrapper.setProps({ account: disabledAccount })
+    expect(
+      wrapper.get('[data-testid="openai-ignore-default-service-tier-downgrade-toggle"]').attributes('aria-checked')
+    ).toBe('false')
+    wrapper.unmount()
+  })
+})
+
+describe('EditAccountModal pool error-rate policy', () => {
+  beforeEach(() => {
+    resetPlatformCatalog()
+    authIsSimpleMode.value = true
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+  })
+  it('loads, validates and saves the policy through the existing account form', async () => {
+    const account = buildAccount()
+    account.credentials.pool_mode = true
+    account.credentials.pool_error_guard = { enabled: true, threshold_percent: 90, window_minutes: 5, min_samples: 20 }
+    updateAccountMock.mockResolvedValue(account)
+    const w = mountModal(account)
+    await flushPromises()
+    expect(w.find('[data-testid="pool-error-guard"]').exists()).toBe(true)
+    await w.get('[data-testid="pool-guard-threshold_percent"]').setValue('95')
+    await w.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock).toHaveBeenCalledWith(1, expect.objectContaining({ credentials: expect.objectContaining({ pool_mode: true, pool_error_guard: { enabled: true, threshold_percent: 95, window_minutes: 5, min_samples: 20 } }) }))
+  })
+})

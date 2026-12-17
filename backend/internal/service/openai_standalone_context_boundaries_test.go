@@ -108,7 +108,7 @@ func TestOpenAIOAuthStandaloneMetadataProjectionFrozen(t *testing.T) {
 				require.NoError(t, err)
 			}
 			account := &Account{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
-			next, prepared, err := svc.prepareOpenAIAgentOAuthReplay(ctx, account, body)
+			next, prepared, err := svc.prepareOpenAIAgentOAuthReplayForTransport(ctx, account, body, true)
 			if mutation == "source_output" {
 				require.Error(t, err, "projection cannot authorize changed source input")
 				return
@@ -117,7 +117,8 @@ func TestOpenAIOAuthStandaloneMetadataProjectionFrozen(t *testing.T) {
 			require.Equal(t, original, body, "account projection must not mutate the original source")
 			var decoded map[string]any
 			require.NoError(t, decodeOpenAIJSONUseNumber(prepared, &decoded))
-			options := codexOAuthTransformOptions{PreserveReadableReplay: openAIAgentRecoveryPreservesHistory(next)}
+			var options codexOAuthTransformOptions
+			openAIAgentRecoveryFromContext(next).configureCodexHistory(&options, true)
 			transformed := applyCodexOAuthTransformWithOptions(decoded, options)
 			require.NoError(t, transformed.Error)
 			wire, err := json.Marshal(decoded)

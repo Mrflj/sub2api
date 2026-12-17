@@ -1,3 +1,4 @@
+import type { PlazaCurrencySettings } from '@/api/modelPlaza';
 /**
  * Admin Settings API endpoints
  * Handles system settings management for administrators
@@ -23,6 +24,7 @@ export interface DefaultSubscriptionSetting {
 // ── 平台限额类型 ──────────────────────────────────────────────────
 /** 可设置默认限额的平台：平台清单中的全部具体平台（与后端 AllowedQuotaPlatforms 同源）。 */
 export type PlatformType = AccountPlatform
+export const QUOTA_PLATFORMS = listPlatformIds()
 export type QuotaWindowType = "daily" | "weekly" | "monthly"
 
 /** 单平台三档限额；null = 不限制，undefined = 未填（等价 null） */
@@ -32,9 +34,13 @@ export interface PlatformQuotaLimits {
   monthly: number | null
 }
 
-/** 全平台默认限额 map（key = PlatformType） */
-export type DefaultPlatformQuotasMap = Partial<Record<PlatformType, PlatformQuotaLimits>>
-
+/**
+ * 全平台默认限额 map（key = PlatformType）。
+ * 可能额外含后端新加、前端尚未收录的平台 key：整体替换语义下 normalize/sanitize
+ * 必须原样保留这些 key，否则一次保存就会静默删除该平台的默认配额。
+ */
+export type DefaultPlatformQuotasMap = Partial<Record<PlatformType, PlatformQuotaLimits>> &
+  Record<string, PlatformQuotaLimits | undefined>
 
 export type SchedulingThresholdPlatformType =
   | "openai"
@@ -46,11 +52,14 @@ export type SchedulingThresholdPlatformType =
   | "opencode_go"
   | "command_code"
   | "mistral"
+  | "ollama_cloud"
 
 export type AccountSchedulingThresholdsMap = Record<SchedulingThresholdPlatformType, number>
 
 // 与后端 AllowedSchedulingThresholdPlatforms 保持一致（deepseek 为余额型，
 // 走余额检测而非用量阈值；minimax Coding/Token Plan、OpenCode GO、Command Code 与 Mistral 有滚动/月度窗口）。
+// 走余额检测而非用量阈值；minimax Coding/Token Plan 与 OpenCode GO 有滚动窗口；
+// ollama_cloud 仅 legacy 账号有 5h/7d 滚动窗口，credits 型月度信用池无窗口不停调）。
 export const SCHEDULING_THRESHOLD_PLATFORMS: SchedulingThresholdPlatformType[] = [
   "openai",
   "anthropic",
@@ -61,6 +70,7 @@ export const SCHEDULING_THRESHOLD_PLATFORMS: SchedulingThresholdPlatformType[] =
   "opencode_go",
   "command_code",
   "mistral",
+  "ollama_cloud",
 ]
 
 export function normalizeAccountSchedulingThresholdsMap(
@@ -82,27 +92,45 @@ export function sanitizeAccountSchedulingThresholdsMap(
   return normalizeAccountSchedulingThresholdsMap(input)
 }
 
-/** 归一化为全部平台 × 3 窗口（缺失填 null），供模板非空绑定 */
+/** 归一化为全平台 × 3 窗口（缺失填 null），供模板非空绑定；保留输入中的未知平台 key */
 export function normalizePlatformQuotasMap(input?: DefaultPlatformQuotasMap | null): DefaultPlatformQuotasMap {
+  const normalizeOne = (src?: PlatformQuotaLimits): PlatformQuotaLimits => ({
+    daily:   typeof src?.daily === "number" ? src.daily : null,
+    weekly:  typeof src?.weekly === "number" ? src.weekly : null,
+    monthly: typeof src?.monthly === "number" ? src.monthly : null,
+  })
   const result: DefaultPlatformQuotasMap = {}
   for (const p of listPlatformIds()) {
-    const src = input?.[p]
-    result[p] = {
-      daily:   typeof src?.daily === "number" ? src.daily : null,
-      weekly:  typeof src?.weekly === "number" ? src.weekly : null,
-      monthly: typeof src?.monthly === "number" ? src.monthly : null,
+    result[p] = normalizeOne(input?.[p])
+  }
+  // 稳健性护栏：后端新加、前端尚未收录的平台 key 原样保留（整体替换语义下
+  // 丢弃 = 静默删除该平台的默认配额）。
+  if (input) {
+    for (const [key, value] of Object.entries(input)) {
+      if (!(listPlatformIds() as readonly string[]).includes(key)) {
+        result[key] = normalizeOne(value)
+      }
     }
   }
   return result
 }
 
-/** 提交前清洗：非有限数/负数/空字符串 → null（保留 0 = 显式禁用），返回全部平台嵌套 map */
+/** 提交前清洗：非有限数/负数/空字符串 → null（保留 0 = 显式禁用），返回全平台嵌套 map；保留未知平台 key */
 export function sanitizePlatformQuotasMap(input?: DefaultPlatformQuotasMap | null): DefaultPlatformQuotasMap {
   const clean = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null)
+  const sanitizeOne = (src?: PlatformQuotaLimits): PlatformQuotaLimits => ({
+    daily: clean(src?.daily), weekly: clean(src?.weekly), monthly: clean(src?.monthly),
+  })
   const result: DefaultPlatformQuotasMap = {}
   for (const p of listPlatformIds()) {
-    const src = input?.[p]
-    result[p] = { daily: clean(src?.daily), weekly: clean(src?.weekly), monthly: clean(src?.monthly) }
+    result[p] = sanitizeOne(input?.[p])
+  }
+  if (input) {
+    for (const [key, value] of Object.entries(input)) {
+      if (!(listPlatformIds() as readonly string[]).includes(key)) {
+        result[key] = sanitizeOne(value)
+      }
+    }
   }
   return result
 }
@@ -513,6 +541,8 @@ export interface SystemSettings {
   smtp_from_email: string;
   smtp_from_name: string;
   smtp_use_tls: boolean;
+  email_provider: "smtp" | "resend";
+  resend_api_key_configured: boolean;
   // Cloudflare Turnstile settings
   turnstile_enabled: boolean;
   turnstile_site_key: string;
@@ -537,6 +567,12 @@ export interface SystemSettings {
   linuxdo_connect_client_id: string;
   linuxdo_connect_client_secret_configured: boolean;
   linuxdo_connect_redirect_url: string;
+
+  // QQ Connect OAuth settings
+  qq_connect_enabled: boolean;
+  qq_connect_app_id: string;
+  qq_connect_app_key_configured: boolean;
+  qq_connect_redirect_url: string;
 
   // DingTalk Connect OAuth settings
   dingtalk_connect_enabled: boolean;
@@ -635,6 +671,8 @@ export interface SystemSettings {
   ops_metrics_interval_seconds: number;
 
   // Claude Code version check
+  balance_merge_settlement_enabled: boolean;
+  balance_merge_settlement_user_ids: number[];
   min_claude_code_version: string;
   max_claude_code_version: string;
 
@@ -682,6 +720,8 @@ export interface SystemSettings {
   web_search_emulation_enabled?: boolean;
 
   // Payment configuration
+  catfk_enabled?: boolean;
+  catfk_shop_url?: string;
   payment_enabled: boolean;
   risk_control_enabled: boolean;
 
@@ -772,11 +812,15 @@ export interface SystemSettings {
 
   // Subscription feature switch (user sidebar "My Subscriptions" entry)
   subscription_enabled: boolean;
+  api_key_multi_group_enabled?: boolean;
+  api_key_group_quality_routing_enabled?: boolean;
 
   // Model Plaza feature switches + description
   model_plaza_enabled: boolean;
   model_plaza_require_auth: boolean;
   model_plaza_description: string;
+  model_plaza_usd_to_cny_rate?: number;
+  model_plaza_currency?: PlazaCurrencySettings;
   plugin_management_enabled: boolean;
 
   // Support tickets (网站工单) switch + form config
@@ -785,11 +829,13 @@ export interface SystemSettings {
 
   // Affiliate (邀请返利) feature switch
   affiliate_enabled: boolean;
+  agent_reseller_enabled: boolean
 
   // OpenAI fast/flex policy
   openai_fast_policy_settings?: OpenAIFastPolicySettings;
 
   // Allow user view error requests
+  error_requests_balance_mode: 'hide' | 'collapse';
   allow_user_view_error_requests: boolean;
   usage_show_long_context_badge: boolean;
   usage_show_cache_rate: boolean;
@@ -917,6 +963,8 @@ export interface UpdateSettingsRequest {
   smtp_from_email?: string;
   smtp_from_name?: string;
   smtp_use_tls?: boolean;
+  email_provider?: "smtp" | "resend";
+  resend_api_key?: string;
   turnstile_enabled?: boolean;
   turnstile_site_key?: string;
   turnstile_secret_key?: string;
@@ -938,6 +986,10 @@ export interface UpdateSettingsRequest {
   linuxdo_connect_client_id?: string;
   linuxdo_connect_client_secret?: string;
   linuxdo_connect_redirect_url?: string;
+  qq_connect_enabled?: boolean;
+  qq_connect_app_id?: string;
+  qq_connect_app_key?: string;
+  qq_connect_redirect_url?: string;
   dingtalk_connect_enabled?: boolean;
   dingtalk_connect_client_id?: string;
   dingtalk_connect_client_secret?: string;
@@ -1020,6 +1072,8 @@ export interface UpdateSettingsRequest {
   ops_realtime_monitoring_enabled?: boolean;
   ops_query_mode_default?: "auto" | "raw" | "preagg" | string;
   ops_metrics_interval_seconds?: number;
+  balance_merge_settlement_enabled?: boolean;
+  balance_merge_settlement_user_ids?: number[];
   min_claude_code_version?: string;
   max_claude_code_version?: string;
   allow_ungrouped_key_scheduling?: boolean;
@@ -1058,6 +1112,8 @@ export interface UpdateSettingsRequest {
   codex_cli_only_allow_app_server_clients?: boolean;
   codex_cli_only_engine_fingerprint_signals?: string;
   // Payment configuration
+  catfk_enabled?: boolean;
+  catfk_shop_url?: string;
   payment_enabled?: boolean;
   risk_control_enabled?: boolean;
 
@@ -1134,11 +1190,15 @@ export interface UpdateSettingsRequest {
 
   // Subscription feature switch
   subscription_enabled?: boolean;
+  api_key_multi_group_enabled?: boolean;
+  api_key_group_quality_routing_enabled?: boolean;
 
   // Model Plaza feature switches + description
   model_plaza_enabled?: boolean;
   model_plaza_require_auth?: boolean;
   model_plaza_description?: string;
+  model_plaza_usd_to_cny_rate?: number;
+  model_plaza_currency?: PlazaCurrencySettings;
   plugin_management_enabled?: boolean;
 
   // Support tickets (网站工单) switch + form config
@@ -1147,10 +1207,12 @@ export interface UpdateSettingsRequest {
 
   // Affiliate (邀请返利) feature switch
   affiliate_enabled?: boolean;
+  agent_reseller_enabled?: boolean
 
   // OpenAI fast/flex policy
   openai_fast_policy_settings?: OpenAIFastPolicySettings;
 
+  error_requests_balance_mode?: 'hide' | 'collapse';
   allow_user_view_error_requests?: boolean;
   usage_show_long_context_badge?: boolean;
   usage_show_cache_rate?: boolean;
@@ -1202,9 +1264,7 @@ export async function updateSettings(
   return data;
 }
 
-/**
- * Test SMTP connection request
- */
+/** Test SMTP connection request. Resend is validated by the test-email send action. */
 export interface TestSmtpRequest {
   smtp_host: string;
   smtp_port: number;
@@ -1233,6 +1293,8 @@ export async function testSmtpConnection(
  */
 export interface SendTestEmailRequest {
   email: string;
+  email_provider?: "smtp" | "resend";
+  resend_api_key?: string;
   smtp_host: string;
   smtp_port: number;
   smtp_username: string;
@@ -1682,7 +1744,7 @@ export async function updateBetaPolicySettings(
 // --- Web Search Emulation Config ---
 
 export interface WebSearchProviderConfig {
-  type: "brave" | "tavily" | "deepseek";
+  type: "brave" | "tavily" | "deepseek" | "exa";
   api_key: string;
   api_key_configured: boolean;
   quota_limit: number | null;

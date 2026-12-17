@@ -21,8 +21,10 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
+	"github.com/Wei-Shaw/sub2api/internal/serverless"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 const (
@@ -469,7 +471,11 @@ func setOpsSelectedAccount(c *gin.Context, accountID int64, platform ...string) 
 	if c == nil || accountID <= 0 {
 		return
 	}
+	// 尝试级元数据随账号切换重置：Handler 在账号 failover 间复用同一个 Gin
+	// context，上一账号的实际出站端点/模型不得泄漏到下一账号的失败日志。
 	service.ClearOpsUpstreamModel(c)
+	service.ClearOpsUpstreamEndpoint(c)
+	service.ClearActualOpenAIUpstreamEndpoint(c)
 	c.Set(opsAccountIDKey, accountID)
 	if c.Request != nil {
 		ctx := context.WithValue(c.Request.Context(), ctxkey.AccountID, accountID)
@@ -851,6 +857,26 @@ func (w *opsCaptureWriter) WriteString(s string) (int, error) {
 	return rw.WriteString(s)
 }
 
+func (w *opsCaptureWriter) SetReadDeadline(deadline time.Time) error {
+	state, rw := w.beginDelegatedCall()
+	if state == nil {
+		return errors.New("response writer released")
+	}
+	state.mu.Unlock()
+	defer finishDelegatedCall(state)
+	return http.NewResponseController(rw).SetReadDeadline(deadline)
+}
+
+func (w *opsCaptureWriter) SetWriteDeadline(deadline time.Time) error {
+	state, rw := w.beginDelegatedCall()
+	if state == nil {
+		return errors.New("response writer released")
+	}
+	state.mu.Unlock()
+	defer finishDelegatedCall(state)
+	return http.NewResponseController(rw).SetWriteDeadline(deadline)
+}
+
 var _ gin.ResponseWriter = (*opsCaptureWriter)(nil)
 
 func isOpsTerminalSSEFrame(frame []byte) bool {
@@ -1146,6 +1172,13 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 		}
 
 		status := c.Writer.Status()
+		if serverless.ForwardClientCanceled(c) {
+			// The primary may not have parsed the body/model before transfer.
+			// Record the local outcome without inventing an upstream response.
+			service.MarkOpsClientCancellation(c, false)
+			logOpsStreamError(c, ops, status)
+			return
+		}
 		// Trust only the forwarding boundary's local marker. The captured SSE
 		// parser cannot distinguish a bridge failure from an upstream failure and
 		// otherwise overwrites real HTTP 200 evidence with a synthetic 502.
@@ -1154,11 +1187,9 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 			logOpsStreamError(c, ops, status)
 			return
 		}
-		// A complete context rejection has already been classified at the
-		// semantic boundary. The captured terminal's generic message cannot
-		// discard its request ownership or SLA exclusion.
-		if marked, ok := service.GetOpsStreamError(c); ok && marked.RequestScoped &&
-			service.IsOpsContextLimitRejection(marked.IntendedStatus, 0, marked.Code+" "+marked.Message) {
+		// A request-scoped rejection has already been classified at the semantic
+		// boundary. Captured SSE cannot override that explicit local decision.
+		if marked, ok := service.GetOpsStreamError(c); ok && marked.RequestScoped {
 			logOpsStreamError(c, ops, status)
 			if opsStreamErrorsAllRequestScoped(service.GetOpsStreamErrors(c)) {
 				logOpsRecoveredUpstream(c, ops, status)
@@ -1251,9 +1282,13 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 		phase, isBusinessLimited, errorOwner, errorSource := classifyOpsErrorLog(c, normalizedType, parsed.Message, parsed.Code, status)
 		normalizedType = normalizeOpsLocalBalanceType(normalizedType, parsed.Message, phase, errorOwner)
 
+		wireStatus := c.Writer.Status()
 		entry := &service.OpsInsertErrorLogInput{
-			RequestID:       requestID,
-			ClientRequestID: clientRequestID,
+			ClientStatusCode: &wireStatus,
+			StreamError:      parsed.StreamFailure,
+			ErrorCode:        parsed.Code,
+			RequestID:        requestID,
+			ClientRequestID:  clientRequestID,
 
 			AccountID: accountID,
 			Platform:  platform,
@@ -1315,8 +1350,17 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 				finalStatus := status
 				entry.UpstreamStatusCode = &finalStatus
 			}
+			if service.HasOpsUpstreamSSETerminal(c) {
+				// Earlier attempt diagnostics remain in UpstreamErrors, not in
+				// the final terminal's top-level detail.
+				entry.UpstreamErrorDetail = nil
+			}
 		}
 		suppressOpsUpstreamAttributionForClientRejection(entry)
+		if status := c.GetInt(service.OpsContextRejectionStatusKey); status > 0 {
+			entry.UpstreamStatusCode = &status
+		}
+		applyOpsContextRejectionDetail(c, entry)
 
 		if apiKey != nil {
 			entry.APIKeyID = &apiKey.ID
@@ -1351,6 +1395,12 @@ func logOpsRecoveredUpstream(c *gin.Context, ops *service.OpsService, finalStatu
 
 	entry := &service.OpsInsertErrorLogInput{StatusCode: finalStatus}
 	applyOpsUpstreamFieldsFromContext(c, entry)
+	// A request-size rejection also records its current upstream 413 in the
+	// top-level fields. Only explicit earlier attempts justify a separate
+	// recovered row; the current rejection already has its request-scoped row.
+	if isOpsRequestSizeRejection(c) && len(entry.UpstreamErrors) == 0 {
+		return
+	}
 	if len(entry.UpstreamErrors) > 0 {
 		visibleEvents := make([]*service.OpsUpstreamErrorEvent, 0, len(entry.UpstreamErrors))
 		for _, event := range entry.UpstreamErrors {
@@ -1553,6 +1603,9 @@ func logOpsStreamErrorValue(c *gin.Context, ops *service.OpsService, wireStatus 
 		if failure.RequestWritten != nil {
 			fields["request_written"] = *failure.RequestWritten
 		}
+		if failure.Controls != nil {
+			fields["controls"] = failure.Controls
+		}
 		if payload, err := json.Marshal(gin.H{"error": fields}); err == nil {
 			errorBody = string(payload)
 		}
@@ -1649,6 +1702,9 @@ func logOpsStreamErrorValue(c *gin.Context, ops *service.OpsService, wireStatus 
 		ErrorType:         normalizedType,
 		Severity:          classifyOpsSeverity(normalizedType, classifyStatus),
 		StatusCode:        recordedStatus,
+		ClientStatusCode:  &wireStatus,
+		StreamError:       true,
+		ErrorCode:         streamErr.Code,
 		IsBusinessLimited: isBusinessLimited,
 		IsCountTokens:     isCountTokensRequest(c),
 
@@ -1690,7 +1746,7 @@ func logOpsStreamErrorValue(c *gin.Context, ops *service.OpsService, wireStatus 
 		entry.IsBusinessLimited = false
 		entry.UpstreamErrorDetail = nil
 	}
-	if streamErr.UpstreamWSFailure != nil {
+	if streamErr.UpstreamWSFailure != nil && !streamErr.RequestScoped {
 		entry.ErrorPhase, entry.ErrorOwner, entry.ErrorSource = "upstream", "provider", "upstream_transport"
 		entry.IsBusinessLimited = false
 		// A WS business status is not an HTTP response from the provider.
@@ -1698,6 +1754,11 @@ func logOpsStreamErrorValue(c *gin.Context, ops *service.OpsService, wireStatus 
 		entry.UpstreamErrors = nil
 	}
 	suppressOpsUpstreamAttributionForClientRejection(entry)
+	if streamErr.RequestScoped && streamErr.Code == "context_length_exceeded" && streamErr.UpstreamStatus > 0 {
+		status := streamErr.UpstreamStatus
+		entry.UpstreamStatusCode = &status
+		applyOpsContextRejectionDetail(c, entry)
+	}
 
 	if apiKey != nil {
 		entry.APIKeyID = &apiKey.ID
@@ -1777,6 +1838,12 @@ func shouldSkipFinalOpsFailure(c *gin.Context) bool {
 	// A preceding repair attempt's rule belongs to that attempt, not the final
 	// request-size rejection. Retain its event and SkipMonitoring snapshot.
 	if isOpsRequestSizeRejection(c) {
+		return false
+	}
+	// A forwarded terminal reached this boundary only after the current
+	// reader's passthrough-rule early returns. Old rule snapshots still belong
+	// to their historical events, and cannot suppress this authoritative row.
+	if service.HasOpsUpstreamSSETerminal(c) {
 		return false
 	}
 	if v, ok := c.Get(service.OpsSkipPassthroughKey); ok {
@@ -1898,6 +1965,17 @@ func applyOpsUpstreamErrorEvents(entry *service.OpsInsertErrorLogInput, events [
 	}
 	if detail := strings.TrimSpace(last.Detail); detail != "" {
 		entry.UpstreamErrorDetail = &detail
+	}
+}
+
+func applyOpsContextRejectionDetail(c *gin.Context, entry *service.OpsInsertErrorLogInput) {
+	if c.GetInt(service.OpsContextRejectionStatusKey) <= 0 {
+		return
+	}
+	if detail := c.GetString(service.OpsContextRejectionDetailKey); detail != "" {
+		entry.UpstreamErrorDetail = &detail
+		message := gjson.Get(detail, "error.message").String()
+		entry.UpstreamErrorMessage = &message
 	}
 }
 
@@ -2387,6 +2465,11 @@ func classifyOpsSeverity(errType string, status int) string {
 func classifyOpsErrorLog(c *gin.Context, errType, message, code string, status int) (phase string, isBusinessLimited bool, errorOwner string, errorSource string) {
 	phase = classifyOpsPhase(errType, message, code)
 	if service.IsOpsRequestScopedError(c) {
+		if c.GetInt(service.OpsContextRejectionStatusKey) > 0 {
+			// A display rule may preserve an upstream 502 or custom wording.
+			// The interceptor already established the request-level rejection.
+			return "request", true, "client", "client_request"
+		}
 		// 失败由请求内容决定：只按错误类型分类，上游错误上下文不参与归因。
 		isBusinessLimited = classifyOpsIsBusinessLimited(errType, phase, code, status, message)
 		return phase, isBusinessLimited, classifyOpsErrorOwner(phase, message), classifyOpsErrorSource(phase, message)
@@ -2394,8 +2477,9 @@ func classifyOpsErrorLog(c *gin.Context, errType, message, code string, status i
 	routingCapacityLimited := isOpsRoutingCapacityLimited(c)
 	clientBusinessLimited := service.HasOpsClientBusinessLimited(c)
 	localModelConfiguration := clientBusinessLimited && service.OpsClientBusinessLimitedReason(c) == service.OpsClientBusinessLimitedReasonLocalModelConfiguration
-	upstreamError := hasOpsUpstreamErrorContext(c)
-	accountAuthFailure := hasOpsAccountAuthFailure(c)
+	upstreamTerminal := service.HasOpsUpstreamSSETerminal(c)
+	upstreamError := upstreamTerminal || hasOpsUpstreamErrorContext(c)
+	accountAuthFailure := !upstreamTerminal && hasOpsAccountAuthFailure(c)
 	if localModelConfiguration {
 		// The requested model is outside this group's configured capabilities.
 		// This is a client rejection, not a platform or account failure.

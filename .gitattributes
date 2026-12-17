@@ -20,3 +20,7 @@ backend/migrations/*.sql text eol=lf
 
 # Dockerfile
 Dockerfile text eol=lf
+
+# Embedded detector assets are verified against their original byte hashes.
+backend/internal/pkg/modeltrace/data/*.json text eol=lf
+backend/internal/pkg/modeltrace/data/*.bin binary

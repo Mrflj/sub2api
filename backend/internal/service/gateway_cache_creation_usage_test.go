@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -716,10 +717,16 @@ func TestAnthropicCacheOnlyBufferedSSEUsage(t *testing.T) {
 						}
 					}
 					require.Equal(t, test.wantAggregate, aggregate)
+					// Incomplete streams retain collected usage but must not report success.
 					if terminal == "eof" {
 						require.EqualError(t, err, "stream usage incomplete: missing terminal event")
 						require.Equal(t, http.StatusBadGateway, recorder.Code)
-						require.Contains(t, recorder.Body.String(), "upstream stream ended without a terminal event")
+						errorField := "code"
+						if strings.HasSuffix(adapter, "chat") {
+							errorField = "type"
+						}
+						// The fork exposes its precise stream failure code on both adapters.
+						require.JSONEq(t, fmt.Sprintf(`{"error":{%q:"stream_incomplete","message":"upstream stream ended without a terminal event"}}`, errorField), recorder.Body.String())
 						return
 					}
 					require.NoError(t, err)

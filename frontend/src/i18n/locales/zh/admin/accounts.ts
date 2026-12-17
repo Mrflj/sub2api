@@ -1,5 +1,49 @@
 export default {
+
     accounts: {
+      costGuard: {
+  "title": "上游声明倍率保护",
+  "hint": "仅比较同一 Sub2API 账号接口声明的有效倍率（含峰谷）与您明确设置的上限。默认关闭，不使用账号统计倍率兜底。",
+  "enabled": "启用倍率上限保护",
+  "threshold": "有效倍率上限（×）",
+  "age": "报价最长有效时间（秒）",
+  "hysteresis": "恢复滞回（%）",
+  "resume": "倍率降至上限扣除滞回后自动解除本策略暂停",
+  "applied": "当前保护记录",
+  "held": "保护暂停中",
+  "notHeld": "未持有暂停",
+  "rate": "当前有效倍率",
+  "source": "来源",
+  "observed": "报价更新时间",
+  "boundary": "这不是利润或统一单价保护。缺失、过期、未知供应商或无法归属的多分组报价均无法判定，不新增暂停，也不自动解除已有暂停。停用只解除本策略；人工、欠费、鉴权及质量限制保持生效。",
+  "save": "单独保存保护设置",
+  "reload": "重新读取",
+  "failed": "读取或保存失败；账号可能已被修改，请重新读取后重试。",
+  "states": {
+    "disabled": "已关闭",
+    "inconclusive": "无法判定",
+    "blocked": "超限或待恢复",
+    "clear": "倍率在上限内"
+  },
+  "reasons": {
+    "disabled": "未启用",
+    "invalid_config": "配置不完整",
+    "missing_quote": "无报价",
+    "unsupported_account": "账号类型不支持",
+    "probe_disabled": "报价探测未启用",
+    "unknown_provider": "非已识别 Sub2API 来源",
+    "probe_failed": "报价探测失败",
+    "stale_quote": "报价过期或时间无效",
+    "scope_unknown": "多分组或计费归属无法确认",
+    "unknown_rate": "倍率未知或为零",
+    "exceeded_threshold": "有效倍率超过上限",
+    "awaiting_recovery": "未达到恢复条件",
+    "within_threshold": "同口径倍率在上限内"
+  }
+},
+      statsRead: {"failed": "用量加载失败，请重试", "missing": "部分账号用量未返回，请重试", "retry": "重试", "updated": "更新于 {time}", "stale": "显示上次数据，尚未更新", "lifetimePending": "累计用量更新中", "lifetimeStale": "累计用量已过期", "lifetimeUnknown": "累计用量暂不可用"},
+      domesticRouteAutoSchedule: '国模线路测试自动调度',
+      domesticRouteAutoScheduleHint: '每小时沿此账号的出口发送一次短流式请求，可能消耗上游额度。首字低于 3 秒开启调度，达到 3 秒、超时或上游失败时关闭。暂停调度期间继续复测。',
       platformSwitch: {
         hint: '可切换到兼容当前凭证类型的平台。API Key 和自定义地址保留，请确认目标平台支持该上游。',
         resetHint: '切换后将重置模型映射、平台专属设置及不兼容分组。请检查目标平台配置，保存后再同步模型或刷新用量。',
@@ -243,6 +287,16 @@ export default {
       usageWindowsHint: '“5h / 7d”是上游账号（如 OpenAI ChatGPT、Claude）官方的滚动用量窗口限制，由上游对账号设定，并非 sub2api 配置，也与你映射的模型无关。窗口滚动到期后用量会自动重置，无法在 sub2api 端解除该限制。',
       ollamaCloud: {
         title: 'Ollama Cloud 用量',
+        accountMode: {
+          title: '账号模式',
+          legacy: 'Legacy（滚动窗口）',
+          legacyDesc: '按官方 5h / 7d 滚动窗口配额计费与监控',
+          credits: 'Credits（月度信用池）',
+          creditsDesc: '按月度美元信用额度计费与监控',
+          monthlyCreditUsd: '月度信用额度（USD）',
+          monthlyCreditUsdPlaceholder: '例如 60',
+          monthlyCreditUsdInvalid: '月度信用额度须为正数'
+        },
         sessionSecurityHint: '浏览器会话会加密落库，且只发送到固定的 Ollama 官方设置页。',
         configured: '已配置',
         notConfigured: '未配置',
@@ -262,6 +316,7 @@ export default {
         sevenDay: '7 天',
         sevenDayShort: '7d',
         balance: '余额',
+        monthlyPoolShort: '月池',
         models: '模型',
         status: '状态',
         updatedAt: '更新时间',
@@ -269,6 +324,11 @@ export default {
         unauthorized: '会话已过期',
         failed: '刷新失败',
         windowWithReset: '已用 {percent}，{reset} 重置',
+        eligibleReason: {
+          platform_not_eligible: '平台不在 Ollama Cloud 用量白名单内',
+          wrong_account_type: '仅 API Key 账号支持用量查询',
+          unsupported_base_url: 'base_url 非官方 ollama.com，无法查询用量'
+        },
         loadFailed: '加载 Ollama Cloud 用量设置失败',
         sessionSaved: 'Ollama 浏览器会话已保存',
         sessionSaveFailed: '保存 Ollama 浏览器会话失败',
@@ -291,6 +351,14 @@ export default {
         }
       },
       upstreamBilling: {
+        autoSyncGroup: '自动同步上游分组名称与备注',
+        autoSyncGroupHint: '成功探测后，上游提供的名称和描述会覆盖本地名称与备注。账号倍率由单独的开关控制。',
+        syncGroup: '同步上游分组名称与备注',
+        saveGroup: '同步并保存上游分组名称与备注',
+        groupCredentials: '请填写上游地址和 API Key。更换地址或代理后需重新输入密钥。',
+        groupUnavailable: '上游没有返回可同步的分组名称或描述。',
+        groupFailed: '同步上游分组信息失败',
+        groupSynced: '账号名称与备注已同步',
         newAPI: {
           upstreamVerificationFailed: "无法完成上游查询。请检查站点是否可访问、用户 ID 和访问令牌是否有效，以及令牌是否允许查询钱包和完整令牌列表。",
           keyNotOwned: "该账号的 API Key 未出现在此用户的令牌列表中。",
@@ -309,15 +377,27 @@ export default {
           applyToPeers: "应用到同站点的其他账号",
           currentAccount: "当前账号",
           boundUser: "已配置用户 {id}",
+          savedAuthorization: "复用同站点已保存的授权",
+          chooseAuthorization: "选择已配置用户，或在下方填写新授权",
           preview: "预览",
           save: "验证并保存",
-          wallet: "钱包余额（标准化 USD）：{amount}",
+          wallet: "钱包余额：{amount}",
           matched: "已匹配 API Key",
           needsSelection: "请选择对应令牌",
           group: "分组：{name}",
           groupRatio: "分组倍率",
           ratio: "分组倍率：{value}x",
-          groupRatioHint: "分组倍率仅表示该分组的计费系数，不代表所有模型的实际费用倍率，也不会修改本地账号倍率。",
+          convertedDeclaration: '声明倍率换算：{rate} × 7 = {value}x',
+          groupRatioHint: '上游分组倍率未包含模型价格；采购成本按账号的汇率与自动同步设置更新，不改变客户售价。',
+        costConversion: '采购成本倍率换算',
+        costConversionHint: '默认应用美元汇率：CN 平台 ×1，非 CN 平台 ×7。取消勾选则按上游倍率 ×1 作为采购成本，不改变客户售价。',
+        applyUSDRate: '应用美元汇率',
+        requestPlatformFactor: '按每次请求的目标平台换算采购成本',
+        costPlatformFactor: '平台自动换算 ×{factor}',
+        costPreview: '采购成本倍率：{rate} × {scale} = {cost}',
+        costSyncPaused: '此账号已关闭采购成本自动同步，保留手动成本；可在编辑账号中开启。',
+        costUnavailable: '未取得固定分组倍率，保持已有采购成本。',
+        costManagedHint: 'New API 按平台自动换算采购成本；是否应用美元汇率在「上游渠道声明」配置中管理。',
           noFixedRatio: "无固定分组倍率",
           chooseToken: "多个令牌可能匹配，请选择该账号对应的令牌",
           chooseTokenPlaceholder: "选择令牌",
@@ -412,6 +492,7 @@ export default {
       subscriptionExpires: '到期',
       // 容量状态提示
       capacity: {
+        concurrencyUnavailable: '当前并发占用暂不可用，请刷新重试',
         windowCost: {
           blocked: '5h窗口费用超限，账号暂停调度',
           stickyOnly: '5h窗口费用达阈值，仅允许粘性会话',
@@ -482,6 +563,8 @@ export default {
       testConnection: '测试连接',
       reAuthorize: '重新授权',
       refreshToken: '刷新令牌',
+      refreshTokenHint: '系统已在后台自动刷新令牌，频繁手动刷新可能与自动刷新相互冲突，导致令牌失效、账号被暂停',
+      refreshTokenFrequentWarning: '距离上次手动刷新不足一分钟：频繁刷新可能与后台自动刷新冲突，导致令牌失效。如无必要请稍候再试。',
       noAccountsYet: '暂无账号',
       createFirstAccount: '添加 AI 平台账号以开始使用 API 网关。',
       tokenRefreshed: 'Token 刷新成功',
@@ -510,6 +593,7 @@ export default {
         minimax: 'MiniMax',
         opencode_go: 'OpenCode',
         typesafe: 'TypeSafe / Jev',
+        ollama_cloud: 'Ollama Cloud',
       },
       cnProviders: {
         accountMode: {
@@ -548,6 +632,7 @@ export default {
             example: '示例：…/organization/org-0610bE2D…/projects/proj_0798F20…/api_keys → org-0610bE2D… 填「组织 ID」，proj_0798F20… 填「项目 ID」',
           },
         },
+        schedulingThresholdCreateHint: '可选：为该账号覆盖平台级自动停调阈值（按上游原生窗口百分比）。不勾选则跟随系统设置。',
         balance: '余额 --',
         window5h: '5h',
         windowWeekly: '7d',
@@ -555,6 +640,8 @@ export default {
         probe: '查询',
         probeTooltip: '请求供应商额度端点，查询 5 小时 / 每周滚动窗口用量',
         balanceProbeTooltip: '请求供应商余额端点，查询账户余额',
+        balanceSnapshot: '余额快照',
+        balanceSnapshotTooltip: '已保存的余额快照，可能过期或来自之前的端点；未确认支持余额接口的自定义端点不提供查询。',
         balanceLow: '余额不足',
         noBalanceEndpoint: '该平台暂无余额查询接口',
       },
@@ -837,6 +924,8 @@ export default {
       copyLink: '复制链接',
       linkCopied: '链接已复制',
       needsReauth: '需要重新授权',
+      accessTokenExpired: '访问令牌已过期',
+      usageAuthenticationFailed: '额度查询认证失败',
       rateLimited: '限流中',
       usageError: '获取失败',
       testing: '测试中...',
@@ -934,6 +1023,7 @@ export default {
       failedToRefresh: '刷新 Cookie 失败',
       // Create/Edit Account Modal
       platform: '平台',
+      gatewayProvider: '上游类型',
       accountName: '账号名称',
       enterAccountName: '请输入账号名称',
       accountType: '账号类型',
@@ -1104,7 +1194,12 @@ export default {
         longContextBilling: 'API 长上下文计费',
         longContextBillingDesc: '默认关闭。仅当该账号的上游会按模型阈值收取 OpenAI API 长上下文费率时开启。',
         ultrafastBilling: 'UltraFast 档位计费',
-        ultrafastBillingDesc: '默认关闭。开启后识别上游响应中的 service_tier；最终为 ultrafast 时按模型标准单价与 UltraFast 倍率计费，包含缓存读写，再应用账号和分组倍率。未返回档位时按请求档位结算。客户端请求 ultrafast 且最终仍按该档位结算时，关闭本开关也按同一规则计费。',
+        ultrafastBillingDesc: '默认关闭。开启后识别上游响应中的 service_tier；ultrafast 按模型标准价及 UltraFast 倍率计费，包含缓存读写。GPT-6.2 Sol/Astra 在 2027-03-01 00:00（太平洋时间）前为 3 倍，之后为 6 倍；其他模型默认 6 倍，渠道覆盖和免费 UltraFast 设置仍生效。未返回档位时按请求档位结算；关闭本开关不免除显式 UltraFast 请求的溢价，也不强制上游加速。',
+        ignoreDefaultServiceTierDowngrade: '忽略上游 default 档位降级',
+        ignoreDefaultServiceTierDowngradeDesc:
+          '默认关闭。仅对自定义地址生效。若 Codex 中转始终回显 service_tier=default，开启后按出站 Fast / Ultrafast 档位计费。仍接受显式 flex 降级，不会升档。直连 OpenAI 官方 API 时始终按实际档位结算。',
+        ignoreDefaultServiceTierDowngradeCustomBaseUrlHint:
+          '检测到自定义 Base URL：如果该上游后端为第三方或自建 Codex 账号池，建议开启此开关，避免 Fast / Ultrafast 请求被降级按 Standard 计费。',
         responsesWebsocketsV2: 'Responses WebSocket v2',
         responsesWebsocketsV2Desc:
           '默认关闭。开启后可启用 responses_websockets_v2 协议能力（受网关全局开关与账号类型开关约束）。',
@@ -1161,6 +1256,8 @@ export default {
         codexCLIOnlyDesc: '仅对 OpenAI OAuth 生效。开启后仅允许 Codex 官方客户端家族访问；关闭后完全绕过并保持原逻辑。',
         codexCLIOnlyAppServer: '允许 Codex app-server 客户端',
         codexCLIOnlyAppServerDesc: '仅在上方开关开启时生效。开启后本账号额外放行内嵌 Codex 引擎、经 app-server 协议接入的第三方客户端（如 Claude Code 的 codex 插件），仍需通过全局引擎指纹门；与全局 app-server 开关取 OR（任一开即放行）。',
+        codexRequestCompression: '压缩 Codex 请求（zstd）',
+        codexRequestCompressionDesc: '对发往 ChatGPT Codex Responses 端点的 HTTP 请求体做 zstd 压缩，与官方 Codex 客户端使用 ChatGPT 登录时的行为一致，可大幅减少长对话的上行流量。WebSocket 流量与 /compact 不受影响。',
         codexFingerprintMode: 'Codex 指纹收敛',
         codexFingerprintModeDesc: '多人共享同一 OAuth 账号时，将各用户的设备/会话标识收敛为账号级恒定值，减少上游可见的设备数和会话数。默认关闭（原样透传客户端标识），需要时再显式开启；部分账号开启收敛后出现过额度缩水，请按自己的实测结果选择。',
         codexFingerprintOff: '关闭（透传，默认）',
@@ -1198,6 +1295,20 @@ export default {
         webSearchSupported: '支持',
         webSearchUnsupported: '不支持',
         webSearchUnknown: '未确认',
+        codexVideoReadBridge: 'Codex 视频读取桥接',
+        codexVideoReadBridgeDesc: '直连 OpenAI OAuth 账号需有 chatgpt_account_id。非流式 video_read 请求会暂存 MP4 并上传到上游。账号设置优先于渠道和全局设置。',
+        codexVideoReadBridgeInherit: '跟随渠道或全局',
+        codexVideoReadBridgeEnabled: '启用',
+        codexVideoReadBridgeDisabled: '禁用',
+        codexVideoReadBridgeBadgeInherit: '继承桥接设置',
+        codexVideoReadBridgeBadgeEnabled: '配置为启用',
+        codexVideoReadBridgeBadgeDisabled: '配置为禁用',
+        codexVideoReadAudio: '读取视频原声',
+        codexVideoReadAudioDesc: '仅在桥接生效时使用，默认只读画面。请单独实测原声能力。开启后，音轨不可用会报错。',
+        codexVideoReadBridgeUnchanged: '保留桥接设置',
+        codexVideoReadAudioUnchanged: '保留原声设置',
+        codexVideoReadFramesOnly: '仅画面',
+        codexVideoReadWithAudio: '画面和原声',
         compactMode: 'Compact 模式',
         compactModeDesc:
           '控制本账号在 /responses/compact 调度中的参与方式。Auto 跟随探测结果，Force On 强制允许，Force Off 强制排除。',
@@ -1313,6 +1424,34 @@ export default {
       targetNoWildcard: '目标模型不能包含通配符 *',
       searchModels: '搜索模型...',
       noMatchingModels: '没有匹配的模型',
+      batchUpstream: {
+        sharedDraftHint: '这是共用替换草稿，不是各账号已保存的白名单。勾选此字段会替换全部目标账号的模型限制；空草稿需确认后才会清空限制。',
+        clearTitle: '清空 {count} 个账号的模型限制？',
+        clearMessage: '共用草稿为空。确认后将把全部 {count} 个目标账号已保存的模型映射替换为空，包括上游同步保存的白名单。空映射表示支持所有模型。取消可保留已保存的限制。',
+        clearConfirm: '确认清空全部目标的限制',
+        statusTitle: '上游模型同步批次',
+        pageProgress: '上游模型同步 · 共 {total} 个账号 · 待处理 {pending} · 已提交 {submitted} · 已保存 {saved} · 已是最新 {unchanged} · 失败 {failed} · 未启动 {stopped}',
+        results: '查看本批账号及结果',
+        frozenHint: '这里显示原批次账号，与当前表格选区无关。离开或刷新账号页会停止排队，已提交的请求仍可能保存。',
+        stop: '停止排队',
+        retry: '仅重试失败账号',
+        submitted: '已提交',
+        stopped: '未启动',
+        unchanged: '已是最新',
+        empty: '上游目录为空',
+        account_policy: '账号策略保护',
+        account_changed: '同步期间账号已变更',
+        unverified_catalog: '没有已验证的上游目录',
+        unknown: '重试前请核对账号状态',
+        draining: '上一批账号仍在同步，请等待完成后再启动新一批。',
+        start: '批量同步上游模型',
+        hint: '点击后逐账号同步并保存白名单。可以直接关闭编辑窗口，同步会在当前账号页继续，无需点击「批量更新」。',
+        policyHint: '上游目录为空或账号不支持同步时，会保留原白名单。选择「停止排队」时，已提交的请求仍可能保存。',
+        summary: '上游模型同步完成：已保存 {saved} 个账号，已是最新 {unchanged} 个，失败 {failed} 个，未启动 {stopped} 个。',
+        saved: '已保存',
+        failed: '失败',
+        pending: '待处理',
+      },
       fillRelatedModels: '同步最新支持模型',
       syncUpstreamModels: '同步上游支持的模型',
       syncUpstreamModelsLoading: '同步上游中...',
@@ -1333,7 +1472,12 @@ export default {
       modelMappingConflict: '该模型已配置映射 {from} → {to}，请在模型映射中修改或删除后再添加白名单模型',
       modelCount: '{count} 个模型',
       poolMode: '池模式',
-      poolModeHint: '上游为账号池时启用，上游错误不自动停用账号或冷却账号、模型',
+      poolModeHint: '上游为账号池时启用，错误不标记本地账号状态',
+      poolErrorGuard: {
+        title: '错误率阈值', threshold_percent: '达到错误率（%）', window_minutes: '统计窗口（分钟）', min_samples: '最小样本数',
+        hint: '达到阈值且样本足够时，自动将此账号标记为异常，停止所有分组的新调度。合并同站节点的上游 HTTP 调用结果；包含可识别的流内错误，排除客户取消和明确的参数错误。保留在途请求，不重发透传请求；清除异常后重新统计。原生 WebSocket 不计入。',
+        invalid: '错误率须为 0.01–100（最多两位小数），窗口为 1–60 分钟，最小样本数为 2–10000 的整数。'
+      },
       poolModeInfo:
         '启用后，按配置的状态码和次数重试；上游错误、网络故障和失败探测不会自动停用或冷却本地账号、模型，自定义错误停用和冷却规则也不生效。手动关闭调度仍然有效。',
       poolModeRetryCount: '同账号重试次数',
@@ -1381,7 +1525,25 @@ export default {
         blockedName: '该请求头不允许覆写（认证头与连接控制头由系统管理）',
         duplicateName: '存在重复的请求头名称（匹配不区分大小写）',
         invalidValue: '请求头值不合法（不允许控制字符，长度不超过 8192）',
-        tooManyEntries: '请求头覆写条目过多（最多 64 条）'
+        tooManyEntries: '请求头覆写条目过多（最多 64 条）',
+        invalidVariable: '变量写法不正确：请从下方「身份上报变量」中选择，不支持其它变量名',
+        variableNotAllowed: 'OAuth 账号不支持身份上报变量，请删除该行或改为固定值',
+        removeRow: '删除该请求头',
+        previewLabel: '发送示例',
+        variablesTitle: '身份上报变量',
+        variablesHint: '把网关内的用户身份随请求头报给上游，方便逐层定位到具体用户。光标在某个值输入框内时点击变量会插入到光标处，否则新增一行。',
+        variablesUnavailable: 'OAuth 账号不支持身份上报变量：订阅上游不会收到网关内的用户身份，这里只能填写固定值。',
+        variables: {
+          user_id: { label: '用户 ID', desc: '发起请求的网关用户' },
+          api_key_id: { label: 'API Key ID', desc: '本次请求使用的 Key，同一用户多把 Key 时可区分' },
+          group_id: { label: '分组 ID', desc: 'Key 绑定的分组；未绑定分组时该请求头不发送' },
+          request_id: { label: '请求 ID', desc: '与错误记录里的「请求 ID」一致，可直接对账；字母数字和 . _ - 以外的字符会替换为下划线' }
+        },
+        variableNotes: {
+          unresolved: '取不到值时（测试连接、模型同步等没有用户的后台请求）整条请求头不发送，也不会沿用客户端自带的同名头。',
+          apiKeyOnly: '仅对 API Key 账号生效，OAuth 账号永远不会上报。',
+          websocket: 'OpenAI WebSocket 模式下握手头按连接发送：含请求 ID 的请求头不发送，不同上报身份的请求不会共用上游连接。'
+        }
       },
       grokModelDiagnostics: {
         title: '模型目录诊断',
@@ -1456,6 +1618,10 @@ export default {
         title: '未分类 Grok 403 后保持调度',
         hint: '默认关闭。开启后，未分类的推理 403 不再触发默认 30 分钟全账号暂停或健康惩罚，每次请求最多尝试一个备用账号。明确的凭据撤销、封禁、资格拒绝、内容、计费/配额处理及管理员规则仍然生效。'
       },
+      grokSkipServerErrorPause: {
+        title: 'Grok 上游 5xx 后保持调度',
+        hint: '默认关闭。开启后，Grok 上游偶发的 5xx 服务端错误（例如 Internal error during token generation）不再触发默认 2 分钟全账号暂停，本次请求照常切换其他账号重试。空输出、模型容量/过载、限流、计费/配额、凭据错误及管理员规则仍按原规则处理。'
+      },
       grokClientToolCache: {
         title: '客户端工具缓存（可能改变自动工具选择）',
         hint: '仅对已识别为 Free 的 Grok OAuth 账号生效，默认会为 Codex、Trae 等客户端函数工具请求启用上游提示缓存；如不接受自动工具选择行为，可关闭此开关退出。'
@@ -1495,6 +1661,9 @@ export default {
 	  autoResetCredit: {
 	    title: '自动使用重置卡',
 	    hint: '仅在实际用量达到阈值时使用最早到期的可用卡；默认关闭。无卡或失败时账号保持暂停。',
+	    condition5h: '5h 触发',
+	    condition7d: '7d 触发',
+	    conditionRequired: '请至少选择一个自动用卡触发条件。',
 	    threshold5h: '5h 自动用卡阈值(%)',
 	    threshold7d: '7d 自动用卡阈值(%)',
 	    thresholdHint: '填 0 表示忽略该窗口；启用的窗口任一达到自身阈值即触发。可填写 0 或 0.1–100，默认均为 100。例如 5h 填 0、7d 填 90，仅在 7d 用量达到 90% 时用卡。普通自动暂停规则不受影响。',
@@ -1525,6 +1694,9 @@ export default {
           idleTimeoutHint: '会话空闲超时后自动释放'
         },
         rpmLimit: {
+          strictBaseRpmHint: '每分钟最大请求数，留空使用 200；关闭开关可取消限制。',
+          invalidLimit: 'RPM 限制须为 0–10000 的整数',
+          editOpenaiHint: '单账号每分钟请求上限，未配置时默认 0（关闭）。保存后生效；达到上限暂停调度，下一分钟自动恢复。',
           label: 'RPM 限制',
           hint: '限制每分钟请求数量，保护上游账号',
           openaiHint: '仅限制 OpenAI OAuth：按自然分钟计数，达到上限后暂停调度，下一分钟自动恢复；粘性请求也受限，已准入的失败请求不退还次数。',
@@ -1596,7 +1768,17 @@ export default {
       priorityHint: '优先级越小的账号优先使用',
       billingRateMultiplier: '账号计费倍率',
       costMultiplier: '成本倍率',
+      probePenalty: {
+        title: '探针惩罚',
+        hint: '对经此 Claude 账号完成的按量请求设置最低扣费；正常短请求也适用。默认关闭。',
+        minimum: '请求最低扣费（$ 站内额度）',
+        downstream: '低于门槛时补差，并向下游返回计费等效 Token，原始用量另行保留。下游按自己的价卡收费；相同价卡和倍率下仅有不足一个输出 Token 单价的取整差额。',
+        invalid: '请输入 0 到 1000 之间、最多 8 位小数的金额；启用时必须大于 0。',
+        adjustment: '探针惩罚补差',
+      },
       costMultiplierHint: '默认 0.1，跟随上游自动更新，关闭后可手填实际成本，不影响账单。',
+      modelWhitelistAutoSync: '自动同步模型白名单',
+      modelWhitelistAutoSyncHint: '允许账号列表自动刷新时同步上游模型。关闭后保留手工白名单；手动同步仍可使用。新建账号指定白名单时默认关闭。',
       costMultiplierAutoSync: '跟随上游',
       costMultiplierInvalid: '成本倍率必须是 0 到 1000000 之间的有效数字。',
       billingRateMultiplierHint: '0 表示不计费，仅影响账号计费',
@@ -1924,6 +2106,7 @@ export default {
       },
       // Gemini specific (platform-wide)
       gemini: {
+    upstreamProtocol: { title: '上游协议', hint: '保留 Gemini 平台归属，按上游实际接口转换请求和响应。非原生协议不支持显式缓存、Google 托管工具和生成音视频。', adaptiveHint: '仅填写上游实际支持的协议地址。优先匹配入站协议，否则依次使用 Chat Completions、Responses、Messages、Gemini。留空表示不支持；countTokens 在转换路径上为本地估算。' },
         helpButton: '使用帮助',
         helpDialog: {
           title: 'Gemini 使用指南',
@@ -2176,6 +2359,27 @@ export default {
         emptyResponse: '模型返回为空',
         invalidHtml: '模型没有返回可展示的独立 HTML',
         modeQuestion: '题目测试',
+        persistent: {
+          tab: 'Persistent 探针',
+          intro: '向当前账号的所选 Codex 模型发送一次短请求，检测它是否接受 Persistent 对应的推理参数。请求可能消耗上游额度。',
+          hint: '拒绝不等于降智：模型本身可能不支持 disabled。请在同一时段、同一入口用对照账号测试同一个上游模型；只有对照能接受而待测账号反复拒绝时，才提示可能存在账号级差异。检测不改变调度。',
+          start: '检测 Persistent 能力',
+          running: '正在等待上游结果…',
+          accepted: '本次请求接受 disabled 并正常完成',
+          rejected: '本次请求明确拒绝 disabled',
+          inconclusive: '无法判断',
+          unsupported_account: '仅适用于使用原生 Codex 通道的 OpenAI 订阅账号。',
+          model_scope: '账号未放行所选模型，未发送请求。',
+          unavailable: '探针服务不可用。',
+          proxy: '账号代理不可用，未发送请求。',
+          auth: '未能取得账号认证信息。',
+          transport: '传输失败、超时或响应超出限制。',
+          upstream: '上游未返回目标参数错误。',
+          stream: '未收到可判定的完成或失败事件。',
+          requestFailed: '检测请求未完成，请稍后重试。',
+          modelHint: '选择或输入要测试的模型；请用同一个上游模型作对照。',
+          upstreamModel: '探测的上游模型',
+        },
         modeProbe: '探针测试',
         probe: {
           intro: '只发两句极短的请求，几秒出结论：先裸发打一张门票，再带这张票续接一发，上游回了新门票就判为降智。',
@@ -2269,6 +2473,8 @@ export default {
         todayRequests: '今日请求',
         todayTokens: '今日 Token',
         todayCost: '今日计费',
+        upstreamErrors: '上游错误',
+        totalUpstreamErrors: '30天上游错误',
         usageTrend: '30天费用与请求趋势',
         noData: '该账号暂无使用数据'
       }

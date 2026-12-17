@@ -50,6 +50,8 @@
           <span class="hidden sm:inline">{{ t('nav.modelPlaza') }}</span>
         </router-link>
 
+        <ThemePicker />
+
         <!-- Language Switcher -->
         <LocaleSwitcher />
 
@@ -74,7 +76,7 @@
               d="M2.25 18.75a60.07 60.07 0 0115.797 2.101c.727.198 1.453-.342 1.453-1.096V18.75M3.75 4.5v.75A.75.75 0 013 6h-.75m0 0v-.375c0-.621.504-1.125 1.125-1.125H20.25M2.25 6v9m18-10.5v.75c0 .414.336.75.75.75h.75m-1.5-1.5h.375c.621 0 1.125.504 1.125 1.125v9.75c0 .621-.504 1.125-1.125 1.125h-.375m1.5-1.5H21a.75.75 0 00-.75.75v.75m0 0H3.75m0 0h-.375a1.125 1.125 0 01-1.125-1.125V15m1.5 1.5v-.75A.75.75 0 003 15h-.75M15 10.5a3 3 0 11-6 0 3 3 0 016 0zm3 0h.008v.008H18V10.5zm-12 0h.008v.008H6V10.5z"
             />
           </svg>
-          <span class="text-sm font-semibold text-primary-700 dark:text-primary-300">
+          <span class="text-sm font-semibold text-primary-700 dark:text-primary-300" data-testid="header-balance">
             {{ formatHeaderMoney(availableBalance) }}
           </span>
           <span
@@ -182,6 +184,11 @@
                   {{ t('nav.apiKeys') }}
                 </router-link>
 
+                <div v-if="yesterdaySiteRank" class="dropdown-item" data-testid="yesterday-site-rank">
+                  <Icon name="trophy" size="sm" aria-hidden="true" />
+                  <span>{{ t('common.yesterdaySiteRank', { rank: yesterdaySiteRank.rank }) }}</span>
+                </div>
+
                 <a
                   v-if="authStore.isAdmin"
                   href="https://github.com/Wei-Shaw/sub2api"
@@ -269,6 +276,7 @@
 </template>
 
 <script setup lang="ts">
+import ThemePicker from './ThemePicker.vue'
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
@@ -279,6 +287,7 @@ import SubscriptionProgressMini from '@/components/common/SubscriptionProgressMi
 import AnnouncementBell from '@/components/common/AnnouncementBell.vue'
 import NewFeatureBadge from '@/components/common/NewFeatureBadge.vue'
 import Icon from '@/components/icons/Icon.vue'
+import { useCustomerSummary } from '@/composables/useCustomerSummary'
 import { useClipboard } from '@/composables/useClipboard'
 import { NEW_FEATURE_NOTICES } from '@/constants/newFeatureNotices'
 import { sanitizeUrl } from '@/utils/url'
@@ -296,8 +305,18 @@ const adminSettingsStore = useAdminSettingsStore()
 const onboardingStore = useOnboardingStore()
 const { copyToClipboard } = useClipboard()
 
-const user = computed(() => authStore.user)
 const dropdownOpen = ref(false)
+// Share the dashboard and billing snapshot so opening the menu never starts a ranking query.
+const { stats: customerSummary, refresh: refreshCustomerSummary } = useCustomerSummary()
+const beijingCalendar = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' })
+const yesterdaySiteRank = computed(() => {
+  const entry = customerSummary.value?.yesterday_site_rank
+  if (!dropdownOpen.value || !entry || !Number.isSafeInteger(entry.rank) || entry.rank <= 0) return null
+  const parts = beijingCalendar.formatToParts(Date.now() - 86_400_000)
+  const part = (type: string) => parts.find(p => p.type === type)?.value
+  return entry.day === `${part('year')}-${part('month')}-${part('day')}` ? entry : null
+})
+const user = computed(() => authStore.user)
 const dropdownRef = ref<HTMLElement | null>(null)
 const contactInfo = computed(() => appStore.contactInfo)
 const docUrl = computed(() => sanitizeUrl(appStore.docUrl))
@@ -408,6 +427,9 @@ function handleClickOutside(event: MouseEvent) {
 
 onMounted(() => {
   document.addEventListener('click', handleClickOutside)
+  if (user.value && !authStore.isAdmin && !authStore.isSimpleMode && !appStore.backendModeEnabled) {
+    void refreshCustomerSummary()
+  }
 })
 
 onBeforeUnmount(() => {

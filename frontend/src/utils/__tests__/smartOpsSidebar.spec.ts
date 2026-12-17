@@ -2,25 +2,28 @@ import { describe, expect, it } from 'vitest'
 import { filterSmartOpsSidebar } from '../smartOpsSidebar'
 import { DEFAULT_SMART_OPS_HIDDEN_MENU_ITEMS, SMART_OPS_MENU_ITEMS } from '@/constants/smartOpsMenu'
 
-const smartOps = { path: '/admin/smart-ops', children: [{ path: '/admin/token-guard' }, { path: '/admin/harvest-flow' }, { path: '/admin/qqbot/overview' }] }
+const smartOps = { path: '/admin/smart-ops', children: [{ path: '/admin/channel-config' }, { path: '/admin/group-cache-tests' }, { path: '/admin/qqbot/overview' }] }
 const settings = { path: '/admin/settings' }
 describe('smart operations sidebar visibility', () => {
-  it('shows exactly the six default entries when preferences are absent', () => {
+  it('shows the default entries when preferences are absent', () => {
     const allEntries = { path: '/admin/smart-ops', children: SMART_OPS_MENU_ITEMS.map(item => ({ ...item })) }
     const visible = filterSmartOpsSidebar([allEntries], DEFAULT_SMART_OPS_HIDDEN_MENU_ITEMS)
     expect(visible[0]?.children?.map(item => item.path)).toEqual([
       '/admin/auto-config',
       '/admin/priority-scheduling',
-      '/admin/profit-operations',
+      '/admin/channel-config',
       '/admin/account-quality',
       '/admin/token-guard-v2',
       '/admin/pelican-tests',
+      '/admin/usage-discount',
+      '/admin/load-balancer',
+      '/admin/collaboration',
     ])
   })
   it('honors an explicit show-all preference and hides only the chosen children', () => {
     expect(filterSmartOpsSidebar([smartOps, settings], [])).toEqual([smartOps, settings])
-    expect(filterSmartOpsSidebar([smartOps, settings], ['/admin/token-guard', '/admin/settings'])).toEqual([
-      { ...smartOps, children: [{ path: '/admin/harvest-flow' }, { path: '/admin/qqbot/overview' }] }, settings,
+    expect(filterSmartOpsSidebar([smartOps, settings], ['/admin/channel-config', '/admin/settings'])).toEqual([
+      { ...smartOps, children: [{ path: '/admin/group-cache-tests' }, { path: '/admin/qqbot/overview' }] }, settings,
     ])
     expect(smartOps.children).toHaveLength(3)
   })

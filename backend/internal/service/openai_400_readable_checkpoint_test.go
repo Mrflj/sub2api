@@ -16,8 +16,9 @@ func TestOpenAI400HistoricalAgentSummarySurvives(t *testing.T) {
 	for _, summary := range []string{`"fixture retained task decision"`, `[{"type":"summary_text","text":"fixture retained task decision"}]`} {
 		input := `[{"type":"agent_message","encrypted_content":"fixture-old-state","content":"visible context","summary":` + summary + `},{"role":"user","content":"continue the recorded decision"}]`
 		body := history400Body(input, false)
-		clean, changed := omitOpenAIHistoricalCiphertextForRecovery(body, true)
+		clean, changed, reason := inspectOpenAI400HistoryOmission(body, true)
 		require.True(t, changed)
+		require.Empty(t, reason)
 		require.Contains(t, string(clean), "fixture retained task decision", "a supplied summary must not disappear during recovery")
 		require.Contains(t, string(clean), "visible context")
 		require.NotContains(t, string(clean), "fixture-old-state")
@@ -25,8 +26,9 @@ func TestOpenAI400HistoricalAgentSummarySurvives(t *testing.T) {
 	}
 	for _, summary := range []string{`{"unrecognized":"do not discard"}`, `[{"type":"image","url":"fixture-attachment"}]`} {
 		body := history400Body(`[{"type":"agent_message","encrypted_content":"fixture-old-state","summary":`+summary+`},{"role":"user","content":"continue"}]`, false)
-		clean, changed := omitOpenAIHistoricalCiphertextForRecovery(body, true)
+		clean, changed, reason := inspectOpenAI400HistoryOmission(body, true)
 		require.False(t, changed)
+		require.Equal(t, "agent_content_unsupported", reason)
 		require.Equal(t, body, clean)
 	}
 }
@@ -64,7 +66,7 @@ func TestOpenAI400ReadableCheckpointForward(t *testing.T) {
 				require.Equal(t, upstream.reqs[0].URL.String(), upstream.reqs[1].URL.String())
 				require.Equal(t, upstream.reqs[0].Header.Get("Authorization"), upstream.reqs[1].Header.Get("Authorization"))
 				require.Contains(t, string(body), "fixture-old-checkpoint", "caller input stays intact")
-				_, again := omitOpenAIHistoricalCiphertextForRecovery(last, true)
+				_, again, _ := inspectOpenAI400HistoryOmission(last, true)
 				require.False(t, again)
 			})
 		}
@@ -86,12 +88,13 @@ func TestOpenAI400ReadableCheckpointBoundaries(t *testing.T) {
 		`[` + readable + `,` + task + `,{"type":"reasoning","encrypted_content":"current"}]`,
 	} {
 		body := history400Body(input, false)
-		clean, changed := omitOpenAIHistoricalCiphertextForRecovery(body, true)
+		clean, changed, _ := inspectOpenAI400HistoryOmission(body, true)
 		require.False(t, changed, input)
 		require.Equal(t, body, clean, "no partial transformation on refusal")
 	}
 	body := history400Body(`[`+readable+`,`+task+`]`, false)
-	clean, changed := omitOpenAIHistoricalCiphertextForRecovery(body, false)
+	clean, changed, reason := inspectOpenAI400HistoryOmission(body, false)
 	require.False(t, changed, "precise recovery policy must not gain lossy compaction")
+	require.Equal(t, "provider_compaction", reason)
 	require.Equal(t, body, clean)
 }

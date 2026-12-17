@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"strings"
@@ -62,8 +63,22 @@ func (c *openAIImageOutputCounter) AddJSONResponse(body []byte) {
 	c.addOutputArray(gjson.GetBytes(body, "response.output"))
 }
 
+var (
+	imageOutputResultBytes  = []byte(`"result"`)
+	imageOutputB64JSONBytes = []byte(`"b64_json"`)
+	imageOutputURLBytes     = []byte(`"url"`)
+)
+
 func (c *openAIImageOutputCounter) AddSSEData(data []byte) {
-	if c == nil || len(data) == 0 || strings.TrimSpace(string(data)) == "[DONE]" || !gjson.ValidBytes(data) {
+	if c == nil || len(data) == 0 {
+		return
+	}
+	if !bytes.Contains(data, imageOutputResultBytes) &&
+		!bytes.Contains(data, imageOutputB64JSONBytes) &&
+		!bytes.Contains(data, imageOutputURLBytes) && bytes.IndexByte(data, '\\') < 0 {
+		return
+	}
+	if bytes.Equal(bytes.TrimSpace(data), []byte("[DONE]")) || !gjson.ValidBytes(data) {
 		return
 	}
 	root := gjson.ParseBytes(data)
@@ -84,6 +99,20 @@ func (c *openAIImageOutputCounter) AddSSEData(data []byte) {
 			return
 		}
 		c.addImageOutputItem(root)
+	}
+}
+
+// IsCompletedOpenAIImageEvent shares the billing counter's supported image
+// shapes, while excluding partial/error events from settlement usage delivery.
+func IsCompletedOpenAIImageEvent(data []byte) bool {
+	switch strings.TrimSpace(gjson.GetBytes(data, "type").String()) {
+	case "", "message", "response.output_item.done", "response.completed", "response.done",
+		"image_generation.completed", "image_edit.completed":
+		counter := newOpenAIImageOutputCounter()
+		counter.AddSSEData(data)
+		return counter.Count() > 0
+	default:
+		return false
 	}
 }
 

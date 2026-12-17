@@ -39,20 +39,28 @@ type openAIRecoveryToolCounts struct {
 }
 
 func inspectOpenAIWSCompletedTools(body []byte) (openAIRecoveryToolCounts, string) {
+	return inspectOpenAIWSCompletedToolInput(gjson.GetBytes(body, "input").Array())
+}
+
+// Share extraction only; Array semantics and diagnostic classification remain
+// independent of the broader tool-result continuation predicate.
+func inspectOpenAIWSCompletedToolInput(items []gjson.Result) (openAIRecoveryToolCounts, string) {
 	d := openAIRecoveryToolCounts{observed: true}
 	calls, results := map[string]string{}, map[string]string{}
-	for _, item := range gjson.GetBytes(body, "input").Array() {
+	for _, item := range items {
 		// External input neither needs nor supplies a completed invocation.
-		if IsStandaloneResponseInput(item) {
+		if isStandaloneResponseInput(item) {
 			continue
 		}
-		kind, id := item.Get("type").String(), item.Get("call_id").String()
+		kind := item.Get("type").String()
 		switch kind {
 		case "function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output", "tool_search_call", "tool_search_output":
-			if id == "" || item.Get("call_id").Type != gjson.String {
+			callID := item.Get("call_id")
+			id := callID.String()
+			if id == "" || callID.Type != gjson.String {
 				d.invalid++
 			}
-			if item.Get("status").Exists() && item.Get("status").String() != "completed" {
+			if status := item.Get("status"); status.Exists() && status.String() != "completed" {
 				d.incomplete++
 			}
 			if strings.HasSuffix(kind, "_output") {
@@ -61,7 +69,8 @@ func inspectOpenAIWSCompletedTools(body []byte) (openAIRecoveryToolCounts, strin
 					d.duplicate++
 				}
 				// Discovery can carry callable schemas instead of a text result.
-				hasOutput := item.Get("output").Exists() && item.Get("output").Type != gjson.Null
+				output := item.Get("output")
+				hasOutput := output.Exists() && output.Type != gjson.Null
 				if !hasOutput && (kind != "tool_search_output" || !item.Get("tools").IsArray()) {
 					d.invalid++
 				}
@@ -111,6 +120,7 @@ type openAIRecoveryDiagnostics struct {
 	owners    openAIRecoveryOwnerCounts
 	tools     openAIRecoveryToolCounts
 	shadow    openAIRecoveryShadowState
+	controls  *OpsRecoveryControls
 }
 
 func openAIRecoveryDiagnosticError(reason, detail string, r *openAIAgentRecoveryRequest) error {
@@ -201,4 +211,14 @@ func LogOpenAIAgentRecoveryRefusal(ctx context.Context, recovery *OpenAIAgentRec
 		zap.String("shadow_lookup", safeOpenAIRecoveryShadowState(d.shadow.lookup)), zap.String("shadow_epoch", safeOpenAIRecoveryShadowState(d.shadow.epoch)),
 	)
 	logger.FromContext(ctx).Warn("openai.agent_recovery_refused", fields...)
+}
+
+// RecoveryControlsDiagnostic returns only fixed comparison categories and
+// presence flags. Field contents and fingerprints are never exposed.
+func (e *OpenAIAgentRecoveryError) RecoveryControlsDiagnostic() *OpsRecoveryControls {
+	if e == nil || e.diagnostic == nil || e.diagnostic.controls == nil {
+		return nil
+	}
+	copy := *e.diagnostic.controls
+	return &copy
 }

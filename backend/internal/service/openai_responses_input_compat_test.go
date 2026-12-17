@@ -13,6 +13,18 @@ import (
 )
 
 func TestSanitizeOpenAIResponsesOrphanToolOutputs(t *testing.T) {
+	t.Run("video results survive cleanup alongside unrelated function outputs", func(t *testing.T) {
+		videoCall := map[string]any{"type": "video_metadata_call", "call_id": "call_meta"}
+		videoResult := map[string]any{"type": "video_read_call_output", "call_id": "call_read", "output": "unavailable"}
+		input := []any{
+			videoCall, videoResult,
+			map[string]any{"type": "function_call_output", "call_id": "call_meta", "output": "unrelated"},
+		}
+		reqBody := map[string]any{"input": input}
+		require.True(t, sanitizeOpenAIResponsesOrphanToolOutputs(reqBody, input, false))
+		require.Equal(t, []any{videoCall, videoResult}, reqBody["input"])
+	})
+
 	t.Run("named standalone inputs do not legitimize orphan results", func(t *testing.T) {
 		named := map[string]any{"type": "function_call_output", "name": "send_message_to_thread", "namespace": "codex_app", "output": "delegation"}
 		input := []any{
@@ -68,6 +80,7 @@ func TestSanitizeOpenAIResponsesOrphanToolOutputs(t *testing.T) {
 		require.True(t, sanitizeOpenAIResponsesOrphanToolOutputs(reqBody, input, false))
 		got, ok := reqBody["input"].([]any)
 		require.True(t, ok)
+		require.NotNil(t, got)
 		require.Empty(t, got)
 	})
 
@@ -100,6 +113,18 @@ func TestSanitizeOpenAIResponsesOrphanToolOutputs(t *testing.T) {
 
 		require.False(t, sanitizeOpenAIResponsesOrphanToolOutputs(reqBody, input, true))
 		require.Equal(t, input, reqBody["input"])
+	})
+
+	t.Run("removing separated orphans preserves the caller's slice", func(t *testing.T) {
+		orphan := map[string]any{"type": "function_call_output", "call_id": "missing"}
+		input := []any{orphan, "first", orphan, orphan, "last", orphan}
+		reqBody := map[string]any{"input": input}
+		require.True(t, sanitizeOpenAIResponsesOrphanToolOutputs(reqBody, input, false))
+		result, ok := reqBody["input"].([]any)
+		require.True(t, ok)
+		require.Equal(t, []any{"first", "last"}, result)
+		result[0] = "updated"
+		require.Equal(t, []any{orphan, "first", orphan, orphan, "last", orphan}, input)
 	})
 }
 

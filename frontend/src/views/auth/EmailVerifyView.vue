@@ -180,6 +180,7 @@
 <script setup lang="ts">
 import { computed, ref, onMounted, onUnmounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import { registrationRedirect } from '@/utils/embedded-url'
 import { useI18n } from 'vue-i18n'
 import { AuthLayout } from '@/components/layout'
 import Icon from '@/components/icons/Icon.vue'
@@ -500,6 +501,8 @@ function resolvePendingOAuthCallbackRoute(provider: string): string {
       return '/auth/oidc/callback'
     case 'wechat':
       return '/auth/wechat/callback'
+    case 'qq':
+      return '/auth/qq/callback'
     default:
       return '/auth/callback'
   }
@@ -763,7 +766,8 @@ function handleBack(): void {
   sessionStorage.removeItem('register_data')
 
   // Go back to registration
-  router.push('/register')
+  const redirect = registrationRedirect(pendingRedirect.value)
+  router.push(redirect ? { path: '/register', query: { redirect } } : '/register')
 }
 
 function buildEmailSuffixNotAllowedMessage(): string {

@@ -1,6 +1,7 @@
 package apicompat
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -55,8 +56,13 @@ func anthropicDocumentToResponses(block AnthropicContentBlock) (ResponsesContent
 	return part, nil
 }
 
-func responsesMediaToChatPart(part ResponsesContentPart) (ChatContentPart, error) {
+func responsesMediaToChatPart(part ResponsesContentPart, preserveFiles ...bool) (ChatContentPart, error) {
 	out := ChatContentPart{PromptCacheBreakpoint: part.PromptCacheBreakpoint}
+	if len(preserveFiles) > 0 && preserveFiles[0] && part.FileID != "" &&
+		(part.Type == "input_image" || part.Type == "input_file") {
+		out.Type, out.FileID = "file", part.FileID
+		return out, nil
+	}
 	switch part.Type {
 	case "input_image", "image_url":
 		if part.ImageURL == "" {
@@ -115,7 +121,7 @@ func responsesMediaToAnthropicBlock(part ResponsesContentPart) (AnthropicContent
 
 // Validate nested tool_result documents too: moving media into a follow-up user
 // message must never silently omit an unsupported document or video.
-func validateAnthropicRequestMedia(req *AnthropicRequest, target string) error {
+func validateAnthropicRequestMedia(req *AnthropicRequest, target string, preserveFiles ...bool) error {
 	for _, message := range req.Messages {
 		if message.Role == "assistant" {
 			var blocks []AnthropicContentBlock
@@ -126,7 +132,7 @@ func validateAnthropicRequestMedia(req *AnthropicRequest, target string) error {
 				}
 			}
 		}
-		if err := validateAnthropicMediaContent(message.Content, target); err != nil {
+		if err := validateAnthropicMediaContent(message.Content, target, preserveFiles...); err != nil {
 			return err
 		}
 	}
@@ -143,9 +149,9 @@ func validateChatRequestMedia(req *ChatCompletionsRequest) error {
 			switch part.Type {
 			case "video_url", "video", "input_video":
 				return unsupportedRequestConversion("Chat content type %q cannot be converted to Responses or Messages; use a native media-capable endpoint", part.Type)
-			case "audio", "input_audio":
+			case "audio":
 				return unsupportedRequestConversion("Chat audio content type %q is not implemented by this conversion; use a native audio-capable endpoint", part.Type)
-			case "file", "image_url":
+			case "file", "image_url", "input_audio":
 				if message.Role == "assistant" {
 					return unsupportedRequestConversion("Chat media type %q in role %q cannot be converted without losing content", part.Type, message.Role)
 				}
@@ -155,7 +161,7 @@ func validateChatRequestMedia(req *ChatCompletionsRequest) error {
 	return nil
 }
 
-func validateResponsesToolOutputMedia(input json.RawMessage) error {
+func validateResponsesToolOutputMedia(input json.RawMessage, preserveFiles ...bool) error {
 	var items []map[string]json.RawMessage
 	if json.Unmarshal(input, &items) != nil {
 		return nil
@@ -168,23 +174,27 @@ func validateResponsesToolOutputMedia(input json.RawMessage) error {
 		if !ok {
 			continue
 		}
+		output := bytes.TrimSpace(item["output"])
+		allowFileIDs := len(preserveFiles) > 0 && preserveFiles[0] && len(output) > 0 && output[0] == '['
 		if text, ok := value.(string); ok {
 			if nested, valid := decodeToolOutputJSON([]byte(text)); valid {
 				value = nested
 			}
 		}
-		if err := validateToolOutputMediaValue(value); err != nil {
+		if err := validateToolOutputMediaValue(value, allowFileIDs); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func validateToolOutputMediaValue(value any) error {
+func validateToolOutputMediaValue(value any, preserveFiles ...bool) error {
+	allowFileIDs := len(preserveFiles) > 0 && preserveFiles[0]
 	switch value := value.(type) {
 	case []any:
 		for _, item := range value {
-			if err := validateToolOutputMediaValue(item); err != nil {
+			_, nested := item.([]any)
+			if err := validateToolOutputMediaValue(item, allowFileIDs && !nested); err != nil {
 				return err
 			}
 		}
@@ -197,6 +207,9 @@ func validateToolOutputMediaValue(value any) error {
 				return err
 			}
 		case "input_image":
+			if fileID, _ := value["file_id"].(string); allowFileIDs && fileID != "" {
+				break
+			}
 			if _, ok := recognizedToolOutputImageURL(value); !ok {
 				return unsupportedRequestConversion("tool output input_image requires image_url for Chat conversion; file_id image references are not supported by this target")
 			}
@@ -210,12 +223,15 @@ func validateToolOutputMediaValue(value any) error {
 	return nil
 }
 
-func validateAnthropicMediaContent(raw json.RawMessage, target string) error {
+func validateAnthropicMediaContent(raw json.RawMessage, target string, preserveFiles ...bool) error {
 	var blocks []AnthropicContentBlock
 	if json.Unmarshal(raw, &blocks) != nil {
 		return nil // plain text and malformed input are handled by the converter
 	}
 	for _, block := range blocks {
+		if len(preserveFiles) > 0 && preserveFiles[0] && block.Source != nil && block.Source.Type == "file" && block.Source.FileID != "" && (block.Type == "document" || block.Type == "image") {
+			continue
+		}
 		switch block.Type {
 		case "document":
 			part, err := anthropicDocumentToResponses(block)
@@ -234,7 +250,7 @@ func validateAnthropicMediaContent(raw json.RawMessage, target string) error {
 		case "video", "video_url", "input_video", "audio", "input_audio":
 			return unsupportedRequestConversion("Messages content type %q has no %s conversion; media was not forwarded", block.Type, target)
 		case "tool_result":
-			if err := validateAnthropicMediaContent(block.Content, target); err != nil {
+			if err := validateAnthropicMediaContent(block.Content, target, preserveFiles...); err != nil {
 				return err
 			}
 		}

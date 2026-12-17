@@ -6,13 +6,13 @@ import AccountOpsView from '../AccountOpsView.vue'
 import AccountOpsGroupDialog from '@/components/admin/operations/AccountOpsGroupDialog.vue'
 import type { AccountOpsGroup, AccountOpsThresholdAccount } from '@/api/admin/accountOps'
 import { useAppStore } from '@/stores/app'
-import { getAccountOpsSettings, getAccountOpsEvents, getAccountOpsThresholdAccounts, getAccountOpsThresholdGroups, saveAccountOpsGroups, saveAccountOpsNotificationSettings, saveAccountOpsRulesBatch, saveAccountOpsRuleGroups, testAccountOpsWebhook } from '@/api/admin/accountOps'
+import { refreshAccountOpsBalance, getAccountOpsSettings, getAccountOpsEvents, getAccountOpsThresholdAccounts, getAccountOpsThresholdGroups, saveAccountOpsGroups, saveAccountOpsNotificationSettings, saveAccountOpsRulesBatch, saveAccountOpsRuleGroups, testAccountOpsWebhook } from '@/api/admin/accountOps'
 const state = vi.hoisted(() => ({ auth: null as any }))
 vi.mock('@/stores/auth', () => ({ useAuthStore: () => state.auth }))
 vi.mock('@/components/layout/AppLayout.vue', () => ({ default: { template: '<main><slot /></main>' } }))
 vi.mock('@/components/admin/operations/SmartOpsNav.vue', () => ({ default: { template: '<nav />' } }))
 vi.mock('vue-i18n', async importOriginal => ({ ...await importOriginal<typeof import('vue-i18n')>(), useI18n: () => ({ t: (key: string) => key }) }))
-vi.mock('@/api/admin/accountOps', () => ({ getAccountOpsSettings: vi.fn(), getAccountOpsEvents: vi.fn(), getAccountOpsThresholdAccounts: vi.fn(), getAccountOpsThresholdGroups: vi.fn(), saveAccountOpsNotificationSettings: vi.fn(), saveAccountOpsRulesBatch: vi.fn(), saveAccountOpsRuleGroups: vi.fn(), saveAccountOpsGroups: vi.fn(), deleteAccountOpsRule: vi.fn(), saveAccountOpsWebhook: vi.fn(), deleteAccountOpsWebhook: vi.fn(), testAccountOpsWebhook: vi.fn() }))
+vi.mock('@/api/admin/accountOps', () => ({ refreshAccountOpsBalance: vi.fn(), getAccountOpsSettings: vi.fn(), getAccountOpsEvents: vi.fn(), getAccountOpsThresholdAccounts: vi.fn(), getAccountOpsThresholdGroups: vi.fn(), saveAccountOpsNotificationSettings: vi.fn(), saveAccountOpsRulesBatch: vi.fn(), saveAccountOpsRuleGroups: vi.fn(), saveAccountOpsGroups: vi.fn(), deleteAccountOpsRule: vi.fn(), saveAccountOpsWebhook: vi.fn(), deleteAccountOpsWebhook: vi.fn(), testAccountOpsWebhook: vi.fn() }))
 const config = { enabled: false, recipient: '', balance_low: true, weekly_quota: true, cooldown_minutes: 60, webhooks: [], balance_thresholds: [], quota_thresholds: [] }
 const settings = () => ({ config: { ...config }, smtp_configured: true, dropped_signals: 0, storage_failures: 0, encryption_key_configured: true })
 const deferred = <T>() => { let resolve!: (value: T) => void; const promise = new Promise<T>(yes => { resolve = yes }); return { promise, resolve } }
@@ -26,6 +26,32 @@ const pollingAccounts = (): AccountOpsThresholdAccount[] => [1, 2, 60].map(id =>
 }))
 beforeEach(() => { vi.resetAllMocks(); state.auth = reactive({ user: { id: 1, role: 'admin' } }); vi.mocked(getAccountOpsSettings).mockResolvedValue(settings()); vi.mocked(getAccountOpsEvents).mockResolvedValue({ items: [], has_more: false }); vi.mocked(getAccountOpsThresholdAccounts).mockResolvedValue([]); vi.mocked(getAccountOpsThresholdGroups).mockResolvedValue([]); vi.mocked(saveAccountOpsGroups).mockResolvedValue(config); vi.mocked(saveAccountOpsRulesBatch).mockResolvedValue(config); vi.mocked(saveAccountOpsRuleGroups).mockResolvedValue(config); vi.mocked(testAccountOpsWebhook).mockResolvedValue({ ok: true }); vi.mocked(saveAccountOpsNotificationSettings).mockImplementation(async c => ({ ...config, ...c })) })
 describe('account operations tabs and independent saves', () => {
+  it('refreshes a CN balance and reloads the persisted threshold account through the rule list', async () => {
+    const initial: AccountOpsThresholdAccount = { account_id: 1, account_name: 'CN fixture', platform: 'deepseek', type: 'apikey', balance: null, unit: 'CNY', balance_status: 'unknown', received_at: null, usage_windows: [], probe_enabled: true }
+    vi.mocked(getAccountOpsThresholdAccounts).mockResolvedValue([initial])
+    vi.mocked(getAccountOpsThresholdGroups).mockResolvedValue([pollingGroups()[0]!])
+    vi.mocked(refreshAccountOpsBalance).mockResolvedValue({ account_id: 1, balance_status: 'ok' })
+    const wrapper = create()
+    try {
+      await flushPromises()
+      expect(refreshAccountOpsBalance).not.toHaveBeenCalled()
+      expect(wrapper.get('[data-testid="balance-status-1"]').text()).toContain('accountOps.observations.unknown')
+      vi.mocked(getAccountOpsThresholdAccounts).mockResolvedValue([{ ...initial, balance: 0, balance_status: 'ok', received_at: '2026-12-01T06:00:00Z' }])
+      await wrapper.get('[data-testid="refresh-balance-1"]').trigger('click')
+      await flushPromises()
+      expect(refreshAccountOpsBalance).toHaveBeenCalledTimes(1)
+      expect(refreshAccountOpsBalance).toHaveBeenCalledWith(1)
+      expect(getAccountOpsThresholdAccounts).toHaveBeenCalledTimes(2)
+      expect(wrapper.get('[data-testid="balance-status-1"]').text()).toContain('0.00 CNY')
+      vi.mocked(refreshAccountOpsBalance).mockResolvedValue({ account_id: 1, balance_status: 'failed' })
+      vi.mocked(getAccountOpsThresholdAccounts).mockResolvedValue([{ ...initial, balance_status: 'failed' }])
+      await wrapper.get('[data-testid="refresh-balance-1"]').trigger('click')
+      await flushPromises()
+      expect(getAccountOpsThresholdAccounts).toHaveBeenCalledTimes(3)
+      expect(wrapper.get('[data-testid="balance-status-1"]').text()).toContain('accountOps.observations.failed')
+      expect(wrapper.get('[data-testid="balance-status-1"]').text()).not.toContain('0.00 CNY')
+    } finally { wrapper.unmount() }
+  })
   it('reopens from saved memberships before the post-save groups read completes', async () => {
     vi.mocked(getAccountOpsThresholdGroups).mockImplementation(async () => pollingGroups())
     vi.mocked(getAccountOpsThresholdAccounts).mockImplementation(async () => pollingAccounts())
@@ -56,6 +82,106 @@ describe('account operations tabs and independent saves', () => {
         expect.objectContaining({ id: 'manual-beta', account_ids: [60, 998] }),
       ])
     } finally { wrapper.unmount() }
+  })
+
+  it('keeps a failed threshold poll inline and recovers on the next successful poll', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+    const wrapper = create()
+    try {
+      await flushPromises()
+      const toast = vi.spyOn(useAppStore(), 'showError')
+      vi.mocked(getAccountOpsThresholdAccounts).mockRejectedValue(new Error('Threshold accounts unavailable'))
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await vi.advanceTimersByTimeAsync(30_000)
+        await flushPromises()
+        expect(wrapper.text()).toContain('Threshold accounts unavailable')
+        expect(toast).not.toHaveBeenCalled()
+      }
+      vi.mocked(getAccountOpsThresholdAccounts).mockResolvedValue([])
+      await vi.advanceTimersByTimeAsync(30_000)
+      await flushPromises()
+      expect(wrapper.text()).not.toContain('Threshold accounts unavailable')
+    } finally {
+      wrapper.unmount()
+      visibility.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps a failed threshold read occupied until its sibling settles', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+    vi.mocked(getAccountOpsThresholdAccounts).mockResolvedValue(pollingAccounts())
+    vi.mocked(getAccountOpsThresholdGroups).mockResolvedValue(pollingGroups())
+    const pendingGroups = deferred<AccountOpsGroup[]>()
+    const wrapper = create()
+    try {
+      await flushPromises()
+      const toast = vi.spyOn(useAppStore(), 'showError')
+      expect(wrapper.text()).toContain('Demo 1')
+      vi.mocked(getAccountOpsThresholdAccounts).mockRejectedValueOnce(new Error('Threshold accounts unavailable'))
+      vi.mocked(getAccountOpsThresholdGroups).mockReturnValueOnce(pendingGroups.promise)
+      await vi.advanceTimersByTimeAsync(30_000)
+      await flushPromises()
+      expect(wrapper.text()).toContain('Threshold accounts unavailable')
+      expect(wrapper.text()).toContain('Demo 1')
+      expect(toast).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(30_000)
+      await flushPromises()
+      expect(getAccountOpsThresholdAccounts).toHaveBeenCalledTimes(2)
+      expect(getAccountOpsThresholdGroups).toHaveBeenCalledTimes(2)
+      pendingGroups.resolve(pollingGroups())
+      await flushPromises()
+      expect(wrapper.text()).toContain('Threshold accounts unavailable')
+      await vi.advanceTimersByTimeAsync(30_000)
+      await flushPromises()
+      expect(getAccountOpsThresholdAccounts).toHaveBeenCalledTimes(3)
+      expect(getAccountOpsThresholdGroups).toHaveBeenCalledTimes(3)
+      expect(wrapper.text()).not.toContain('Threshold accounts unavailable')
+      expect(wrapper.text()).toContain('Demo 1')
+      expect(toast).not.toHaveBeenCalled()
+    } finally {
+      pendingGroups.resolve(pollingGroups())
+      wrapper.unmount()
+      visibility.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps a manual refresh occupied across the next poll and reports its error immediately', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+    vi.mocked(getAccountOpsThresholdAccounts).mockResolvedValue(pollingAccounts())
+    vi.mocked(getAccountOpsThresholdGroups).mockResolvedValue(pollingGroups())
+    const pendingGroups = deferred<AccountOpsGroup[]>()
+    const wrapper = create()
+    try {
+      await flushPromises()
+      const toast = vi.spyOn(useAppStore(), 'showError')
+      await vi.advanceTimersByTimeAsync(29_000)
+      vi.mocked(getAccountOpsThresholdAccounts).mockRejectedValueOnce(new Error('Threshold accounts unavailable'))
+      vi.mocked(getAccountOpsThresholdGroups).mockReturnValueOnce(pendingGroups.promise)
+      await wrapper.get('button.btn-secondary').trigger('click')
+      await flushPromises()
+      expect(toast).toHaveBeenCalledOnce()
+      expect(wrapper.text()).toContain('Threshold accounts unavailable')
+      expect(wrapper.text()).toContain('Demo 1')
+      await vi.advanceTimersByTimeAsync(1_000)
+      expect(getAccountOpsThresholdAccounts).toHaveBeenCalledTimes(2)
+      expect(getAccountOpsThresholdGroups).toHaveBeenCalledTimes(2)
+      pendingGroups.resolve(pollingGroups())
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(30_000)
+      await flushPromises()
+      expect(wrapper.text()).not.toContain('Threshold accounts unavailable')
+      expect(getAccountOpsThresholdGroups).toHaveBeenCalledTimes(3)
+    } finally {
+      pendingGroups.resolve(pollingGroups())
+      wrapper.unmount()
+      visibility.mockRestore()
+      vi.useRealTimers()
+    }
   })
 
   it('fences old post-save group reads and account polls after a newer save succeeds', async () => {
@@ -298,6 +424,30 @@ describe('account operations tabs and independent saves', () => {
     expect(wrapper.find('#account-ops-email').exists()).toBe(true)
     wrapper.unmount()
   })
+  it('adds another email when one exists even without an available robot slot', async () => {
+    vi.mocked(getAccountOpsSettings).mockResolvedValue({ ...settings(), config: { ...config, recipient: 'ops@example.test', email_name: 'Team', webhooks: Array.from({ length: 5 }, (_, i) => ({ id: `hook-${i}`, provider: 'custom', enabled: true })) }, encryption_key_configured: false })
+    const wrapper = create(); await flushPromises()
+    expect(wrapper.get('[data-testid="account-ops-add-channel"]').attributes('disabled')).toBeUndefined()
+    await wrapper.get('[data-testid="account-ops-add-channel"]').trigger('click'); await flushPromises()
+    expect(wrapper.get('[data-testid="add-channel-email"]').attributes('disabled')).toBeUndefined()
+    await wrapper.get('[data-testid="add-channel-email"]').trigger('click'); await flushPromises()
+    await wrapper.get('#account-ops-email').setValue('oncall@example.test')
+    await wrapper.get('#account-ops-email-form').trigger('submit'); await flushPromises()
+    expect(saveAccountOpsNotificationSettings).toHaveBeenCalledWith({ recipient: 'ops@example.test\noncall@example.test', email_name: 'Team' })
+    expect(wrapper.get('[data-testid="account-ops-email-channel"]').text()).toContain('ops@example.test')
+    expect(wrapper.get('[data-testid="account-ops-email-channel"]').text()).toContain('oncall@example.test')
+    wrapper.unmount()
+  })
+
+  it('disables additions at ten emails while retaining the edit entry', async () => {
+    vi.mocked(getAccountOpsSettings).mockResolvedValue({ ...settings(), config: { ...config, recipient: Array.from({ length: 10 }, (_, i) => `ops${i}@example.test`).join(',') }, encryption_key_configured: false })
+    const wrapper = create(); await flushPromises()
+    expect(wrapper.get('[data-testid="account-ops-add-channel"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-testid="edit-email-channel"]').trigger('click'); await flushPromises()
+    expect((wrapper.get('#account-ops-email').element as HTMLTextAreaElement).value.split('\n')).toHaveLength(10)
+    wrapper.unmount()
+  })
+
   it('offers only email and Webhook and opens an automatic Webhook editor', async () => {
     const wrapper = create(); await flushPromises()
     await wrapper.get('[data-testid="account-ops-add-channel"]').trigger('click'); await flushPromises()
@@ -368,8 +518,7 @@ describe('account operations tabs and independent saves', () => {
     ])
     vi.mocked(getAccountOpsThresholdGroups).mockResolvedValue([{ id: 'manual-mixed', name: 'Mixed', default_name: 'Mixed', provider: 'sub2api', site: 'https://example.com', mode: 'manual', account_ids: [1, 2] }])
     const wrapper = create(); await flushPromises()
-    const inputs = wrapper.get('[data-testid="rule-row-manual-mixed"]').findAll('input')
-    await inputs[1]!.setValue(false); await flushPromises()
+    await wrapper.get('[data-testid="toggle-rule-manual-mixed"]').setValue(false); await flushPromises()
     expect(saveAccountOpsRuleGroups).toHaveBeenCalledWith([{ account_ids: [1, 2], rule: { metric: 'balance', enabled: false, enabled_only: true } }])
     wrapper.unmount()
   })

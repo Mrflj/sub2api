@@ -8,7 +8,7 @@ import (
 
 type responsesToolOutputMedia struct {
 	callID string
-	part   map[string]any
+	part   ResponsesContentPart
 }
 
 // LiftResponsesToolOutputMedia moves image/file parts out of Responses tool outputs
@@ -17,6 +17,10 @@ type responsesToolOutputMedia struct {
 // returns an array containing input_image. Keeping the image inside the tool
 // output makes the upstream report "No tool output found for tool call ...".
 func LiftResponsesToolOutputMedia(input any) (any, bool) {
+	return LiftResponsesToolOutputMediaForTarget(input, false)
+}
+
+func LiftResponsesToolOutputMediaForTarget(input any, preserveFiles bool) (any, bool) {
 	items, ok := input.([]any)
 	if !ok {
 		return input, false
@@ -49,7 +53,7 @@ func LiftResponsesToolOutputMedia(input any) (any, bool) {
 				break
 			}
 			if isResponsesToolOutputItem(item) {
-				rewrittenItem, media, didRewrite := liftResponsesToolOutputMediaItem(item)
+				rewrittenItem, media, didRewrite := liftResponsesToolOutputMediaItem(item, preserveFiles)
 				if didRewrite {
 					batchChanged = true
 					pending = append(pending, media...)
@@ -85,7 +89,7 @@ func LiftResponsesToolOutputMedia(input any) (any, bool) {
 	return rewritten, true
 }
 
-func liftResponsesToolOutputMediaItem(item map[string]any) (any, []responsesToolOutputMedia, bool) {
+func liftResponsesToolOutputMediaItem(item map[string]any, preserveFiles bool) (any, []responsesToolOutputMedia, bool) {
 	output, exists := item["output"]
 	if !exists {
 		return item, nil, false
@@ -95,7 +99,7 @@ func liftResponsesToolOutputMediaItem(item map[string]any) (any, []responsesTool
 		return item, nil, false
 	}
 
-	outputText, media, didRewrite := extractToolOutputMedia(outputRaw)
+	outputText, media, didRewrite := extractToolOutputMedia(outputRaw, toolOutputMediaOptions{preserveFiles: preserveFiles})
 	if !didRewrite {
 		return item, nil, false
 	}
@@ -104,30 +108,8 @@ func liftResponsesToolOutputMediaItem(item map[string]any) (any, []responsesTool
 	callID := strings.TrimSpace(stringValue(item["call_id"]))
 	lifted := make([]responsesToolOutputMedia, 0, len(media))
 	for _, part := range media {
-		var responsePart map[string]any
-		if part.ImageURL != nil && strings.TrimSpace(part.ImageURL.URL) != "" {
-			responsePart = map[string]any{"type": "input_image", "image_url": part.ImageURL.URL}
-			if part.ImageURL.Detail != "" {
-				responsePart["detail"] = part.ImageURL.Detail
-			}
-		} else if part.File != nil {
-			responsePart = map[string]any{"type": "input_file"}
-			if part.File.FileData != "" {
-				responsePart["file_data"] = part.File.FileData
-			}
-			if part.File.FileID != "" {
-				responsePart["file_id"] = part.File.FileID
-			}
-			if part.File.Filename != "" {
-				responsePart["filename"] = part.File.Filename
-			}
-		} else {
-			continue
-		}
-		lifted = append(lifted, responsesToolOutputMedia{
-			callID: callID,
-			part:   responsePart,
-		})
+		part.ImageURL = strings.TrimSpace(part.ImageURL)
+		lifted = append(lifted, responsesToolOutputMedia{callID: callID, part: part})
 	}
 	return item, lifted, true
 }
@@ -147,7 +129,15 @@ func buildResponsesToolOutputMediaMessage(pending []responsesToolOutputMedia) ma
 			})
 			lastCallID = media.callID
 		}
-		content = append(content, media.part)
+		encoded, err := json.Marshal(media.part)
+		if err != nil {
+			continue
+		}
+		var part map[string]any
+		if json.Unmarshal(encoded, &part) != nil {
+			continue
+		}
+		content = append(content, part)
 	}
 
 	return map[string]any{

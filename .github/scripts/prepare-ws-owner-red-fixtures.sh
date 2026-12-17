@@ -65,11 +65,20 @@ exclude_new_fixture() {
 # New service tests require new private proof/diagnostic types. Their own RED
 # uses handler tests; every candidate GREEN retains them and all negative cases.
 exclude_new_fixture backend/internal/service/openai_ws_owner_conflict_test.go
+exclude_new_fixture backend/internal/service/openai_agent_quota_failover_test.go
+# PR1114's independent context matrix requires the current namespace endpoint,
+# proof store and OAuth projection APIs, absent from these historical overlays.
+# It is not a selected old recovery oracle; clean candidate GREEN retains it.
+exclude_new_fixture backend/internal/service/openai_standalone_context_boundaries_test.go
 # Issue892's later matrix also imports the OAuth dial seam and 400/842 test
 # helpers absent from these historical overlays. It is not a selected oracle
 # here; its own RED and every clean candidate GREEN retain both exact files.
 exclude_new_fixture backend/internal/handler/openai_issue892_timezone_test.go
 exclude_new_fixture backend/internal/service/openai_issue892_timezone_test.go
+# Issue914 uses the same newer HTTP/WS harness and replay entry points.
+# These tests are unrelated to the old selected defect and remain in GREEN.
+exclude_new_fixture backend/internal/handler/openai_issue914_legacy_test.go
+exclude_new_fixture backend/internal/service/openai_issue914_legacy_test.go
 # Very old Issue805 baselines intentionally exclude the later readable harness.
 # Only that dependency absence permits removing its new consumer as well.
 if ! test -f "$tree/backend/internal/handler/openai_409_ws_rebuild_test.go"; then

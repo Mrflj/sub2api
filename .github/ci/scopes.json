@@ -37,6 +37,9 @@
       ".github/ci/go_tests.py",
       ".github/ci/go-test-weights.json"
     ],
+    "offline-controller": [
+      "deploy/lb-controller/**"
+    ],
     "integration-test": [
       "backend/**",
       "Makefile",
@@ -45,7 +48,9 @@
       "deploy/tests/docker-compose-trusted-proxies-env-test.sh",
       "deploy/docker-compose*",
       ".github/ci/go_tests.py",
-      ".github/ci/go-test-weights.json"
+      ".github/ci/go-test-weights.json",
+      ".github/scripts/assert-test-log-clean.sh",
+      ".github/scripts/anthropic_integrity_sdk*"
     ]
   },
   "security-scan.yml": {
@@ -72,6 +77,9 @@
   },
   "vip-auto-credit.yml": {
     "postgres-repository": [
+      "backend/**"
+    ],
+    "payment-admission": [
       "backend/**"
     ]
   }

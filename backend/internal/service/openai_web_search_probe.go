@@ -39,7 +39,7 @@ func openAIWebSearchProbeResult(account *Account, status int, body []byte, pat b
 		message = fmt.Sprintf("Search probe returned HTTP %d", status)
 	}
 	// A missing model is not evidence that the endpoint itself is missing.
-	if !pat && isOpenAIAlphaSearchEndpointUnsupported(account, status) &&
+	if !pat && isOpenAIAlphaSearchEndpointUnsupported(account, status, message) &&
 		!strings.Contains(strings.ToLower(message), "model") {
 		return known(false), truncateString(message, 1024)
 	}

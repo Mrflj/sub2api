@@ -42,7 +42,7 @@ func degradationChainFixture(t *testing.T, current int, empty bool) (*service.Ac
 	var policy map[string]any
 	require.NoError(t, json.Unmarshal(raw, &policy))
 	policy["revision"] = fmt.Sprintf("chain-%d", time.Now().UnixNano())
-	policy["degradation_action"] = map[string]any{"enabled": true, "threshold_percent": 50, "target_concurrency": 10, "models": []string{"gpt-6-luna"}}
+	policy["degradation_action"] = map[string]any{"enabled": true, "threshold_percent": 50, "upstream_429_enabled": false, "target_concurrency": 10, "models": []string{"gpt-6-luna"}}
 	raw, err = json.Marshal(policy)
 	require.NoError(t, err)
 	_, err = integrationDB.ExecContext(ctx, "INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value", service.SettingKeyOAuthAutoConfig, string(raw))
@@ -76,6 +76,7 @@ func degradationChainFixture(t *testing.T, current int, empty bool) (*service.Ac
 		_, err = integrationDB.ExecContext(ctx, `INSERT INTO scheduled_test_results(plan_id,status,started_at,finished_at,created_at,pelican_config,quality_round_id,quality_action,quality_judgment,error_message) VALUES($1,$2,NOW()-INTERVAL '1 minute',NOW()-INTERVAL '50 seconds',NOW()-INTERVAL '50 seconds','{"parallel_count":1}',$3,'evaluated',jsonb_build_object('verdict',$4::text),$5)`, plan, status, fmt.Sprintf("chain-%d-%d", a.ID, i), verdict, message)
 		require.NoError(t, err)
 	}
+	prepareConfirmedProbeFixture(t, a.ID)
 	return a, group
 }
 
@@ -236,7 +237,7 @@ func TestOAuthDegradationOutboxSchedulerChain(t *testing.T) {
 	}{
 		{"live_compensation", false, false, 20},
 		{"restart_durable_retry", true, false, 20},
-		{"empty_intersection_low_concurrency", true, true, 3},
+		{"disjoint_replacement_low_concurrency", true, true, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -266,7 +267,7 @@ func TestOAuthDegradationOutboxSchedulerChain(t *testing.T) {
 			setWrites(false)
 			startOps := func() *service.AccountOpsService {
 				s := service.NewAccountOpsService(NewSettingRepository(integrationEntClient), NewAccountOpsRepository(integrationDB), nil)
-				s.SetNotificationDependencies(repo, nil, false, "UTC")
+				s.SetNotificationDependencies(confirmedProbeAccounts{repo}, nil, false, "UTC")
 				s.Start()
 				return s
 			}
@@ -333,53 +334,44 @@ func TestOAuthDegradationOutboxSchedulerChain(t *testing.T) {
 			reader := service.NewSchedulerSnapshotService(NewSchedulerCache(rdb), outbox, repo, groups, readerCfg)
 			repaired, _, err := reader.ListSchedulableAccounts(ctx, &group.ID, service.PlatformOpenAI, true)
 			require.NoError(t, err, "fresh Redis candidates must be ready without database fallback")
-			if tc.empty {
-				require.Empty(t, repaired, "native schedulable=false removes an empty intersection from Redis candidates")
-			} else {
-				require.Len(t, repaired, 1)
-				require.Equal(t, a.ID, repaired[0].ID)
-				require.Contains(t, repaired[0].Extra, "oauth_degradation_action")
-				require.Equal(t, min(tc.current, 10), repaired[0].Concurrency)
-			}
+			require.Len(t, repaired, 1)
+			require.Equal(t, a.ID, repaired[0].ID)
+			require.Contains(t, repaired[0].Extra, "oauth_degradation_action")
+			require.Equal(t, min(tc.current, 10), repaired[0].Concurrency)
 			fresh := degradationGateway(t, repo, reader, rdb)
 			selection, _, err = fresh.SelectAccountWithScheduler(ctx, &group.ID, "", "", "gpt-6.1-terra", nil, service.OpenAIUpstreamTransportHTTPSSE, false)
 			require.ErrorIs(t, err, service.ErrNoAvailableAccounts, "fresh actual scheduler must reject the former model after outbox compensation")
 			require.Nil(t, selection)
-			if tc.empty {
+			capacity := min(tc.current, 10)
+			var releases []func()
+			defer func() {
+				for _, release := range releases {
+					release()
+				}
+			}()
+			for range capacity {
 				selection, _, err = fresh.SelectAccountWithScheduler(ctx, &group.ID, "", "", "gpt-6-luna", nil, service.OpenAIUpstreamTransportHTTPSSE, false)
-				require.ErrorIs(t, err, service.ErrNoAvailableAccounts, "empty authorization intersection must reject every model at actual selection")
-				require.Nil(t, selection)
-			} else {
-				var releases []func()
-				defer func() {
-					for _, release := range releases {
-						release()
-					}
-				}()
-				for range 10 {
-					selection, _, err = fresh.SelectAccountWithScheduler(ctx, &group.ID, "", "", "gpt-6-luna", nil, service.OpenAIUpstreamTransportHTTPSSE, false)
-					require.NoError(t, err)
-					require.True(t, selection.Acquired)
-					releases = append(releases, selection.ReleaseFunc)
-					require.Equal(t, a.ID, selection.Account.ID)
-					require.Equal(t, 10, selection.Account.Concurrency)
-				}
-				selection, _, err = fresh.SelectAccountWithScheduler(ctx, &group.ID, "", "", "gpt-6-luna", nil, service.OpenAIUpstreamTransportHTTPSSE, false)
-				if selection != nil && selection.Acquired {
-					selection.ReleaseFunc()
-					t.Fatal("actual scheduler acquired an eleventh Redis slot after concurrency was capped at 10")
-				}
-				require.True(t, err != nil || selection != nil, "busy scheduling must produce an error or a wait plan")
-				if err == nil {
-					require.NotNil(t, selection.WaitPlan)
-					require.Equal(t, 10, selection.WaitPlan.MaxConcurrency)
-				} else {
-					require.ErrorIs(t, err, service.ErrNoAvailableAccounts)
-				}
-				inFlight, err := NewConcurrencyCache(rdb, 1, 1).GetAccountConcurrency(ctx, a.ID)
 				require.NoError(t, err)
-				require.Equal(t, 10, inFlight, "actual Redis must contain exactly the ten retained scheduler slots")
+				require.True(t, selection.Acquired)
+				releases = append(releases, selection.ReleaseFunc)
+				require.Equal(t, a.ID, selection.Account.ID)
+				require.Equal(t, capacity, selection.Account.Concurrency)
 			}
+			selection, _, err = fresh.SelectAccountWithScheduler(ctx, &group.ID, "", "", "gpt-6-luna", nil, service.OpenAIUpstreamTransportHTTPSSE, false)
+			if selection != nil && selection.Acquired {
+				selection.ReleaseFunc()
+				t.Fatal("actual scheduler acquired a Redis slot beyond the configured cap")
+			}
+			require.True(t, err != nil || selection != nil, "busy scheduling must produce an error or a wait plan")
+			if err == nil {
+				require.NotNil(t, selection.WaitPlan)
+				require.Equal(t, capacity, selection.WaitPlan.MaxConcurrency)
+			} else {
+				require.ErrorIs(t, err, service.ErrNoAvailableAccounts)
+			}
+			inFlight, err := NewConcurrencyCache(rdb, 1, 1).GetAccountConcurrency(ctx, a.ID)
+			require.NoError(t, err)
+			require.Equal(t, capacity, inFlight, "actual Redis must enforce the resulting concurrency")
 			current, err := repo.GetByID(ctx, a.ID)
 			require.NoError(t, err)
 			require.Equal(t, min(tc.current, 10), current.Concurrency)

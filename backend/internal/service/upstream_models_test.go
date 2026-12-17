@@ -12,8 +12,55 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/stretchr/testify/require"
 )
+
+func TestAnthropicModelRegistryBaseURLAndProvider(t *testing.T) {
+	registry := map[string]modelsDevProvider{
+		"anthropic": {Models: map[string]modelsDevModel{"claude-test": {}}},
+		"gateway":   {ID: "gateway", API: "https://gateway.example/v1", Models: map[string]modelsDevModel{"custom": {}}},
+	}
+	for _, accountType := range []string{AccountTypeOAuth, AccountTypeSetupToken, AccountTypeAPIKey} {
+		for _, test := range []struct {
+			name, credential, wantURL, wantProvider string
+		}{
+			{"default", "", "https://api.anthropic.com", "anthropic"},
+			{"blank", " \t ", "https://api.anthropic.com", "anthropic"},
+			{"official", " https://api.anthropic.com/v1/ ", "https://api.anthropic.com/v1/", "anthropic"},
+			{"custom", " https://gateway.example/v1 ", "https://gateway.example/v1", "gateway"},
+			{"unknown", "https://unknown.example/v1", "https://unknown.example/v1", ""},
+		} {
+			t.Run(accountType+"/"+test.name, func(t *testing.T) {
+				account := &Account{Platform: PlatformAnthropic, Type: accountType,
+					Credentials: map[string]any{"base_url": test.credential}}
+				baseURL := upstreamModelRegistryBaseURL(account)
+				require.Equal(t, test.wantURL, baseURL)
+				provider, ok := matchModelsDevProvider(registry, baseURL)
+				require.Equal(t, test.wantProvider != "", ok)
+				require.Equal(t, test.wantProvider, provider.ID)
+			})
+		}
+	}
+}
+
+func TestFetchModelsDevMetadataAnthropicOAuthAndSetupToken(t *testing.T) {
+	for _, accountType := range []string{AccountTypeOAuth, AccountTypeSetupToken} {
+		t.Run(accountType, func(t *testing.T) {
+			upstream := &httpUpstreamRecorder{responses: []*http.Response{{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"anthropic":{"models":{"claude-test":{"id":"claude-test","limit":{"context":1000000}}}}}`)),
+			}}}
+			svc := &AccountTestService{httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+			metadata, err := svc.fetchModelsDevMetadata(context.Background(), &Account{
+				Platform: PlatformAnthropic, Type: accountType,
+			}, []string{"claude-test"})
+			require.NoError(t, err)
+			require.Equal(t, int64(1_000_000), metadata["claude-test"].ContextWindow)
+		})
+	}
+}
 
 type upstreamModelMetadataRepoStub struct {
 	AccountRepository
@@ -339,8 +386,11 @@ func TestBuildUpstreamModelsRequestsForAPIKeyAccounts(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
-	require.Equal(t, "https://openai.example.com/v1/models", openAIReq.URL.String())
+	require.Equal(t, "https://openai.example.com/v1/models?client_version="+CodexCanonicalClientVersion()+"&format=codex", openAIReq.URL.String())
 	require.Equal(t, "Bearer openai-key", openAIReq.Header.Get("Authorization"))
+	require.Equal(t, openai.CodexDefaultOriginator, openAIReq.Header.Get("Originator"))
+	require.Equal(t, CodexCanonicalUserAgent(), openAIReq.Header.Get("User-Agent"))
+	require.Equal(t, CodexCanonicalClientVersion(), openAIReq.Header.Get("Version"))
 
 	grokReq, err := svc.buildUpstreamModelsRequest(ctx, &Account{
 		Platform: PlatformGrok,
@@ -470,8 +520,64 @@ func TestFetchUpstreamSupportedModelsParsesOpenAIResponse(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, []string{"gpt-5", "o3"}, models)
-	require.Equal(t, "https://openai.example.com/v1/models", upstream.lastReq.URL.String())
+	require.Equal(t, "https://openai.example.com/v1/models?client_version="+CodexCanonicalClientVersion()+"&format=codex", upstream.lastReq.URL.String())
 	require.Equal(t, "Bearer openai-key", upstream.lastReq.Header.Get("Authorization"))
+}
+
+func TestSyncUpstreamModelCatalogUsesCodexManifestAndPreservesAliasTargetMetadata(t *testing.T) {
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body: io.NopCloser(strings.NewReader(`{"models":[{
+			"slug":"gpt-6.2-astra",
+			"display_name":"GPT-6.2 Astra",
+			"description":"Codex Astra target fixture",
+			"reasoning":true,
+			"default_reasoning_level":"medium",
+			"supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"high"}],
+			"input_modalities":["text","image"],
+			"context_window":1200000,
+			"max_context_window":1200000,
+			"model_messages":{"instructions_template":"fixture"},
+			"multi_agent_version":"v2",
+			"multi_agent_reasoning_effort":"xhigh"
+		}]}`)),
+	}}
+	repo := &upstreamModelMetadataRepoStub{}
+	svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+	account := &Account{
+		ID:       111,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeAPIKey,
+		Credentials: map[string]any{
+			"api_key":       "sk-fixture",
+			"base_url":      "https://provider.example/v1",
+			"model_mapping": map[string]any{"gpt-6.3-astra": "gpt-6.2-astra"},
+		},
+	}
+
+	catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), account)
+	require.NoError(t, err)
+	require.Equal(t, []string{"gpt-6.2-astra"}, catalog.Models)
+	require.Equal(t, "https://provider.example/v1/models?client_version="+CodexCanonicalClientVersion()+"&format=codex", upstream.lastReq.URL.String())
+
+	metadata := catalog.Metadata["gpt-6.2-astra"]
+	require.Equal(t, "GPT-6.2 Astra", metadata.DisplayName)
+	require.Equal(t, "Codex Astra target fixture", metadata.Description)
+	require.NotNil(t, metadata.Reasoning)
+	require.True(t, *metadata.Reasoning)
+	require.Equal(t, []string{"low", "medium", "high"}, metadata.SupportedReasoningLevels)
+	require.Equal(t, []string{"text", "image"}, metadata.InputModalities)
+	require.Equal(t, int64(1_200_000), metadata.ContextWindow)
+	require.Equal(t, int64(1_200_000), metadata.MaxContextWindow)
+	require.Contains(t, metadata.CodexToolCapabilities, "multi_agent_version")
+	require.Contains(t, metadata.CodexToolCapabilities, "multi_agent_reasoning_effort")
+
+	var snapshot UpstreamModelMetadataSnapshot
+	encoded, err := json.Marshal(repo.updates[UpstreamModelMetadataExtraKey])
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(encoded, &snapshot))
+	require.Equal(t, metadata, snapshot.Models["gpt-6.2-astra"])
 }
 
 // Scenario: ID-only 模型列表从 Models.dev 补齐能力。
@@ -611,7 +717,7 @@ func TestSyncUpstreamModelCatalogUsesConfiguredModelsWhenListEndpointUnsupported
 	require.Equal(t, []string{"glm-5.3"}, catalog.Models)
 	require.Empty(t, catalog.Warnings)
 	require.Len(t, upstream.requests, 2)
-	require.Equal(t, "https://provider.example/v1/models", upstream.requests[0].URL.String())
+	require.Equal(t, "https://provider.example/v1/models?client_version="+CodexCanonicalClientVersion()+"&format=codex", upstream.requests[0].URL.String())
 	require.Equal(t, modelsDevRegistryURL, upstream.requests[1].URL.String())
 	metadata := catalog.Metadata["glm-5.3"]
 	require.Equal(t, []string{"low", "medium", "high"}, metadata.SupportedReasoningLevels)
@@ -986,6 +1092,50 @@ func TestMatchModelsDevProviderFallsBackToOpenAIProviderWithoutAPIField(t *testi
 	require.Equal(t, "opencode", provider.ID)
 }
 
+// Scenario: ollama.com 账号的模型 registry 元数据能匹配到 models.dev 的
+// ollama-cloud provider（实测 provider ID 为 `ollama-cloud`，非 "ollama"）。
+// registry 带 api 字段（当前真实形态 https://ollama.com/v1）时走 API-URL
+// 匹配；api 字段缺失（registry 形态漂移）时 known-host 兜底仍命中；
+// 反代 host 不继承官方 provider，避免跨厂商错误归因。
+func TestMatchModelsDevProviderOllamaCloud(t *testing.T) {
+	t.Parallel()
+
+	newRegistry := func(withAPI bool) map[string]modelsDevProvider {
+		provider := modelsDevProvider{
+			ID:   "ollama-cloud",
+			Name: "Ollama Cloud",
+			Models: map[string]modelsDevModel{
+				"gpt-oss:120b": {ID: "gpt-oss:120b", Name: "GPT-OSS 120B"},
+			},
+		}
+		if withAPI {
+			provider.API = "https://ollama.com/v1"
+		}
+		return map[string]modelsDevProvider{"ollama-cloud": provider}
+	}
+
+	// registry 带 api 字段：API-URL 匹配直接命中。
+	for _, baseURL := range []string{
+		"https://ollama.com/v1",
+		"https://ollama.com",
+	} {
+		provider, ok := matchModelsDevProvider(newRegistry(true), baseURL)
+		require.True(t, ok, baseURL)
+		require.Equal(t, "ollama-cloud", provider.ID, baseURL)
+		require.Contains(t, provider.Models, "gpt-oss:120b", baseURL)
+	}
+
+	// registry api 字段缺失（形态漂移）：known-host 兜底命中官方 host。
+	provider, ok := matchModelsDevProvider(newRegistry(false), "https://ollama.com/v1")
+	require.True(t, ok)
+	require.Equal(t, "ollama-cloud", provider.ID)
+	require.Contains(t, provider.Models, "gpt-oss:120b")
+
+	// 反代/自定义 host 不命中：同前缀名字不得跨厂商归因到 ollama-cloud。
+	_, ok = matchModelsDevProvider(newRegistry(true), "https://relay.example.com/v1")
+	require.False(t, ok, "custom hosts must not inherit the official ollama-cloud provider by name")
+}
+
 // Scenario: 官方 OpenAI ID-only /models + 无 api 字段的 models.dev openai 条目仍能补齐并落库。
 func TestSyncUpstreamModelCatalogEnrichesOfficialOpenAIHostWithoutRegistryAPIField(t *testing.T) {
 	upstream := &httpUpstreamRecorder{responses: []*http.Response{
@@ -1241,4 +1391,94 @@ func TestMatchModelsDevProviderOfficialHostsWithoutAPI(t *testing.T) {
 		Reasoning: new(bool), InputModalities: []string{"text"}, ContextWindow: 1050000,
 	}}
 	require.False(t, upstreamCatalogNeedsRegistry(capabilitySyncModelIDs([]string{"gpt-6-astra", "gpt-image-2"}), metadata))
+}
+
+func clineModelSyncResponse(status int, body string) *http.Response {
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+// clineModelSyncAccount 只带 api_key：端点来自 provider profile（官方主机）。
+func clineModelSyncAccount(id int64) *Account {
+	return &Account{ID: id, Platform: PlatformCline, Type: AccountTypeAPIKey, Concurrency: 1,
+		Credentials: map[string]any{"api_key": "cline_test_key", "api_protocol": APIProtocolAdaptive}}
+}
+
+const clineModelSyncListBody = `{"object":"list","data":[{"id":"z-ai/glm-5"},{"id":"anthropic/claude-sonnet-4-6"},{"id":"cline-free/nemotron"}]}`
+
+// Scenario: 官方主机的 Cline 账号同步时补上 recommended-models 的 ClinePass 与免费模型（#8016）。
+func TestFetchUpstreamSupportedModelsAddsClineRecommendedModels(t *testing.T) {
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{
+		clineModelSyncResponse(http.StatusOK, clineModelSyncListBody),
+		clineModelSyncResponse(http.StatusOK, `{
+			"recommended":[{"id":"openai/recommended-only","name":"x"}],
+			"free":[{"id":"cline-free/nemotron","name":"cline-free/nemotron"},{"id":"nvidia/nemotron-free","name":"Nemotron Free"}],
+			"clinePass":[{"id":"cline-pass/glm-5.3-flash","name":"GLM"},{"id":"cline-pass/kimi-k3","name":"Kimi"},{"id":" "}],
+			"clineCloud":[]}`),
+	}}
+	svc := &AccountTestService{httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+
+	models, err := svc.FetchUpstreamSupportedModels(context.Background(), clineModelSyncAccount(81))
+	require.NoError(t, err)
+	require.Equal(t, []string{
+		"anthropic/claude-sonnet-4-6",
+		"cline-free/nemotron",
+		"cline-pass/glm-5.3-flash",
+		"cline-pass/kimi-k3",
+		"nvidia/nemotron-free",
+		"z-ai/glm-5",
+	}, models)
+	require.Len(t, upstream.requests, 2)
+	require.Equal(t, "https://api.cline.bot/api/v1/models", upstream.requests[0].URL.String())
+	require.Equal(t, clineRecommendedModelsURL, upstream.requests[1].URL.String())
+	require.Equal(t, http.MethodGet, upstream.requests[1].Method)
+	require.Equal(t, "Bearer cline_test_key", upstream.requests[1].Header.Get("Authorization"))
+}
+
+// Scenario: recommended-models 失败或返回坏数据时，同步结果与 /models 一致且不报错。
+func TestFetchUpstreamSupportedModelsIgnoresClineRecommendedFailures(t *testing.T) {
+	want := []string{"anthropic/claude-sonnet-4-6", "cline-free/nemotron", "z-ai/glm-5"}
+	for name, resp := range map[string]*http.Response{
+		"http 500":    clineModelSyncResponse(http.StatusInternalServerError, `{"clinePass":[{"id":"cline-pass/x"}]}`),
+		"malformed":   clineModelSyncResponse(http.StatusOK, `<html>bad gateway</html>`),
+		"wrong shape": clineModelSyncResponse(http.StatusOK, `{"clinePass":"cline-pass/x"}`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			upstream := &httpUpstreamRecorder{responses: []*http.Response{
+				clineModelSyncResponse(http.StatusOK, clineModelSyncListBody), resp,
+			}}
+			svc := &AccountTestService{httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+
+			models, err := svc.FetchUpstreamSupportedModels(context.Background(), clineModelSyncAccount(82))
+			require.NoError(t, err)
+			require.Equal(t, want, models)
+			require.Len(t, upstream.requests, 2)
+		})
+	}
+}
+
+// Scenario: 自定义中转的 Cline 账号与其他平台账号（即使指向 Cline 主机）不发补充请求。
+func TestFetchUpstreamSupportedModelsSkipsClineRecommendedOutsideOfficialCline(t *testing.T) {
+	relay := clineModelSyncAccount(83)
+	relay.Credentials["base_url"] = "https://relay.example.com/api/v1"
+	openAI := &Account{ID: 84, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{
+		"api_key": "openai-key", "base_url": "https://api.cline.bot/api/v1",
+	}}
+	for name, account := range map[string]*Account{"custom cline base": relay, "non-cline platform": openAI} {
+		t.Run(name, func(t *testing.T) {
+			upstream := &httpUpstreamRecorder{responses: []*http.Response{
+				clineModelSyncResponse(http.StatusOK, clineModelSyncListBody),
+				clineModelSyncResponse(http.StatusOK, `{"clinePass":[{"id":"cline-pass/glm-5.3-flash"}]}`),
+			}}
+			svc := &AccountTestService{httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+
+			models, err := svc.FetchUpstreamSupportedModels(context.Background(), account)
+			require.NoError(t, err)
+			require.Equal(t, []string{"anthropic/claude-sonnet-4-6", "cline-free/nemotron", "z-ai/glm-5"}, models)
+			require.Len(t, upstream.requests, 1)
+		})
+	}
 }

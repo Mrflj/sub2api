@@ -4,8 +4,9 @@ import (
 	"bytes"
 	"context"
 
-	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 )
 
 // Keep the established handler entry points for compact and recovery callers.

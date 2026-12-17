@@ -34,7 +34,7 @@ export interface NotifyEmailEntry {
 
 // ==================== User & Auth Types ====================
 
-export type UserAuthProvider = 'email' | 'linuxdo' | 'oidc' | 'wechat' | 'github' | 'google' | 'dingtalk'
+export type UserAuthProvider = 'email' | 'linuxdo' | 'oidc' | 'wechat' | 'github' | 'google' | 'dingtalk' | 'qq'
 
 export interface UserAuthBindingStatus {
   bound?: boolean
@@ -84,6 +84,7 @@ export interface User {
   linuxdo_bound?: boolean
   oidc_bound?: boolean
   wechat_bound?: boolean
+  qq_bound?: boolean
   role: 'admin' | 'user' | 'observer' // User role for authorization
   balance: number // User balance for API usage
   frozen_balance?: number // Balance currently held by async batch jobs
@@ -102,7 +103,20 @@ export interface User {
   deleted_at?: string | null
 }
 
+export interface UserDisplayMetric {
+  value: number | null
+  sampled_at: string | null
+  stale: boolean
+}
+export interface UserDisplaySnapshot {
+  concurrency: UserDisplayMetric
+  rpm: UserDisplayMetric
+  refreshing: boolean
+}
+
 export interface AdminUser extends User {
+  live_usage?: UserDisplaySnapshot
+
   auto_credit_outstanding?: string
   // 管理员备注（普通用户接口不返回）
   notes: string
@@ -167,6 +181,7 @@ export interface UserAffiliateDetail {
   aff_history_quota: number
   /** 当前用户作为邀请人时实际生效的返利比例（专属覆盖全局）。0-100。 */
   effective_rebate_rate_percent: number
+  is_agent?: boolean
   invitees: AffiliateInvitee[]
 }
 
@@ -215,6 +230,14 @@ export interface LoginAgreementDocument {
 }
 
 export interface PublicSettings {
+ teams_enabled?:boolean
+ subsites_enabled?:boolean
+ subsite_id?:number|null
+  theme_primary?: string
+  theme_neutral?: string
+  theme_radius?: number
+  theme_font?: string
+  theme_default_mode?: string
   excel_bps_enabled?: boolean
   prism_browser_enabled?: boolean
   registration_enabled: boolean
@@ -253,10 +276,12 @@ export interface PublicSettings {
   risk_control_enabled: boolean
   table_default_page_size: number
   table_page_size_options: number[]
+  catfk_enabled?: boolean
   custom_menu_items: CustomMenuItem[]
   custom_endpoints: CustomEndpoint[]
   linuxdo_oauth_enabled: boolean
   dingtalk_oauth_enabled?: boolean
+  qq_oauth_enabled?: boolean
   wechat_oauth_enabled: boolean
   wechat_oauth_open_enabled?: boolean
   wechat_oauth_mp_enabled?: boolean
@@ -289,6 +314,7 @@ export interface PublicSettings {
   pelican_showcase_enabled?: boolean
   /** When false, the whole user-facing subscription surface is hidden. Default true. */
   subscription_enabled: boolean
+  api_key_multi_group_enabled?: boolean
   /** Mirrors payment config BALANCE_PAYMENT_DISABLED; true = balance top-up closed (subscription-only site). */
   payment_balance_disabled: boolean
   model_plaza_enabled: boolean
@@ -299,6 +325,7 @@ export interface PublicSettings {
   lottery_enabled?: boolean
   service_quota_enabled: boolean
   affiliate_enabled: boolean
+  agent_reseller_enabled?: boolean
   allow_user_view_error_requests?: boolean
   /** Usage 表中长上下文计费 x2 徽标的展示开关（后端默认开启，缺失时按开启处理） */
   usage_show_long_context_badge?: boolean
@@ -308,6 +335,8 @@ export interface PublicSettings {
   usage_show_cache_rate_to_users?: boolean
   /** 是否向终端用户展示上游响应里声明的实际模型。缺失时按关闭处理。 */
   usage_show_upstream_response_model_to_users?: boolean
+  /** True when the deployment configures MCP_PUBLIC_URL; MCP is disabled otherwise. */
+  mcp_enabled?: boolean
 }
 
 export interface AuthResponse {
@@ -665,6 +694,8 @@ export interface AdminGroup extends Group {
   // 管理端的 name / description 始终是原字段，各语言译文另放在 i18n 里
   i18n?: GroupI18n
   force_openai_fast: boolean
+  force_openai_fast_oauth_only?: boolean
+  force_openai_ultrafast_oauth_only?: boolean
   force_openai_ultrafast: boolean
   free_openai_fast: boolean
   free_openai_ultrafast: boolean
@@ -714,6 +745,8 @@ export interface CodexModelsManifestConfig {
   enabled: boolean
   account_ids: number[]
   fallback_to_scheduler: boolean
+  // Keep upstream-hidden Codex automatic modes (codex-auto-*) in the manifest.
+  keep_hidden_auto_modes?: boolean
 }
 
 export type CompositeRouteMatchType = 'exact' | 'prefix'
@@ -728,7 +761,7 @@ export type CompositeRouteEndpoint =
   | 'images'
   | 'gemini'
 
-export type CompositeRouteSource = 'route' | 'detector' | string
+export type CompositeRouteSource = 'route' | 'account_model' | 'account_pool' | 'detector' | string
 
 export interface CompositeModelRoute {
   id: number
@@ -768,6 +801,7 @@ export interface CompositeRouteDecision {
   public_model: string
   target_platform: Exclude<GroupPlatform, 'composite'> | ''
   upstream_model: string
+  candidate_platforms?: Array<Exclude<GroupPlatform, 'composite'>>
   endpoint: CompositeRouteEndpoint
   route?: CompositeModelRoute
   reason?: string
@@ -809,6 +843,7 @@ export interface ApiKey {
   reasoning_effort?: string
   allow_long_context?: boolean
   context_token_limit?: number
+  allowed_account_ids?: number[]
 }
 
 export interface ApiKeyConcurrencySnapshot {
@@ -868,6 +903,8 @@ export interface CreateGroupRequest {
   monthly_limit_usd?: number | null
   long_context_pricing_enabled?: boolean
   force_openai_fast?: boolean
+  force_openai_fast_oauth_only?: boolean
+  force_openai_ultrafast_oauth_only?: boolean
   force_openai_ultrafast?: boolean
   free_openai_fast?: boolean
   free_openai_ultrafast?: boolean
@@ -943,6 +980,8 @@ export interface UpdateGroupRequest {
   monthly_limit_usd?: number | null
   long_context_pricing_enabled?: boolean
   force_openai_fast?: boolean
+  force_openai_fast_oauth_only?: boolean
+  force_openai_ultrafast_oauth_only?: boolean
   force_openai_ultrafast?: boolean
   free_openai_fast?: boolean
   free_openai_ultrafast?: boolean
@@ -1005,13 +1044,13 @@ export interface UpdateGroupRequest {
 // ==================== Account & Proxy Types ====================
 
 /** 前端内置专属界面（图标、配色、表单等）的平台。 */
-export type KnownAccountPlatform = 'anthropic' | 'openai' | 'gemini' | 'antigravity' | 'grok' | 'kimi' | 'zhipu' | 'deepseek' | 'minimax' | 'opencode_go' | 'typesafe' | 'command_code' | 'cline' | 'mistral'
+export type KnownAccountPlatform = 'anthropic' | 'openai' | 'gemini' | 'antigravity' | 'grok' | 'kimi' | 'zhipu' | 'deepseek' | 'minimax' | 'opencode_go' | 'typesafe' | 'command_code' | 'cline' | 'mistral' | 'ollama_cloud'
 /**
  * 账号平台：内置平台，或后端平台清单中新登记的平台（任意字符串）。
  * `string & {}` 保留内置平台的字面量补全。
  */
 export type AccountPlatform = KnownAccountPlatform | (string & {})
-export type AccountType = 'oauth' | 'setup-token' | 'apikey' | 'upstream' | 'bedrock' | 'service_account'
+export type AccountType = 'gateway' | 'oauth' | 'setup-token' | 'apikey' | 'upstream' | 'bedrock' | 'service_account'
 export type OAuthAddMethod = 'oauth' | 'setup-token'
 export type ProxyProtocol = 'http' | 'https' | 'socks5' | 'socks5h'
 
@@ -1026,6 +1065,7 @@ export interface ClaudeModel {
 }
 
 export interface Proxy {
+  initial_static_eligible?: boolean
   id: number
   name: string
   protocol: ProxyProtocol
@@ -1035,6 +1075,7 @@ export interface Proxy {
   username: string | null
   password?: string | null
   status: 'active' | 'inactive' | 'expired'
+  oauth_usage_today?: number // Automatic OAuth IP selections today (Asia/Shanghai)
   account_count?: number // Number of accounts using this proxy
   latency_ms?: number
   latency_status?: 'success' | 'failed'
@@ -1049,6 +1090,7 @@ export interface Proxy {
   quality_grade?: string
   quality_summary?: string
   quality_checked?: number
+  latency_checked_at?: string
   expires_at: string | null
   fallback_mode: 'none' | 'proxy' | 'direct'
   backup_proxy_id?: number | null
@@ -1082,6 +1124,8 @@ export interface ProxyQualityCheckResult {
   exit_ip?: string
   country?: string
   country_code?: string
+  region?: string
+  city?: string
   base_latency_ms?: number
   passed_count: number
   warn_count: number
@@ -1214,6 +1258,9 @@ export interface UpstreamBalanceData {
   // headroom, depending on how the upstream bills the key.
   remaining?: number
   wallet_balance?: number
+  raw_wallet_balance?: number
+  raw_unit?: 'USD'
+  display_exchange_rate?: number
   // Subscription without any spending limit.
   unlimited?: boolean
   quota_limit?: number
@@ -1256,7 +1303,7 @@ export interface NewAPIUpstreamConfig {
   configured: boolean
   user_id?: number
   encryption_key_configured: boolean
-  accounts: Array<{ account_id: number; name: string; configured_user_id?: number }>
+  accounts: Array<{ account_id: number; name: string; configured_user_id?: number; cost_multiplier_scale?: number; cn_provider?: boolean; cost_auto_sync_enabled?: boolean; apply_usd_rate?: boolean }>
 }
 
 export interface NewAPIUpstreamConfigRequest {
@@ -1264,12 +1311,13 @@ export interface NewAPIUpstreamConfigRequest {
   access_token?: string
   account_ids: number[]
   token_selections?: Record<string, number>
+  apply_usd_rate?: Record<string, boolean>
 }
 
 export interface NewAPIUpstreamPreview {
   site_url: string
   user_id: number
-  wallet: { amount: number; unit: 'USD' }
+  wallet: { amount: number; unit: string }
   accounts: Array<{
     account_id: number
     name: string
@@ -1277,6 +1325,11 @@ export interface NewAPIUpstreamPreview {
     token_id?: number
     group?: string
     rate?: number
+    cost_multiplier_scale?: number
+    cn_provider?: boolean
+    cost_auto_sync_enabled?: boolean
+    apply_usd_rate?: boolean
+    cost_multiplier?: number
     error?: string
     token_options: Array<{ token_id: number; name: string; group: string; masked_key: string }>
   }>
@@ -1342,6 +1395,12 @@ export interface OllamaCloudUsageSnapshot {
 export interface OllamaCloudUsageState {
   account_id: number
   eligible: boolean
+  /** eligible=false 的原因码（后端 EligibleReason，"" 缺省表示合格）。 */
+  eligible_reason?: 'platform_not_eligible' | 'wrong_account_type' | 'unsupported_base_url'
+  /** 双额度模式：legacy=5h/7d 滚动窗口，credits=月度美元信用池；非 ollama_cloud 平台缺省。 */
+  mode?: 'ollama_legacy' | 'ollama_credits'
+  /** credits 模式的月度信用池（USD，credentials.monthly_credit_usd）；未录入时缺省。 */
+  monthly_credit_usd?: number
   configured: boolean
   auto_refresh_enabled: boolean
   encryption_key_configured: boolean
@@ -1464,10 +1523,13 @@ export interface Account {
   opencode_go_usage?: OpenCodeGoUsageState
   // Extra fields including Codex usage, OpenAI compact capability, and model-level rate limits.
   extra?: (CodexUsageSnapshot & OpenAICompactState & {
+    model_whitelist_auto_sync?: { enabled: boolean }
     model_rate_limits?: Record<string, { rate_limited_at: string; rate_limit_reset_at: string }>
     antigravity_credits_overages?: Record<string, { activated_at: string; active_until: string }>
     upstream_billing_provider?: 'new_api'
+    new_api_apply_usd_rate?: boolean
     upstream_billing_probe_enabled?: boolean
+    upstream_billing_group_sync_enabled?: boolean
     upstream_billing_rate_sync_enabled?: boolean
     upstream_billing_probe?: UpstreamBillingProbeSnapshot
     codex_reset_credit_snapshot?: {
@@ -1480,6 +1542,8 @@ export interface Account {
     }
     codex_referral_snapshot?: import('./openaiReferrals').OpenAIReferralEligibility | null
     auto_reset_credit_enabled?: boolean
+    auto_reset_credit_5h_disabled?: boolean
+    auto_reset_credit_7d_disabled?: boolean
     auto_reset_credit_5h_threshold?: number
     auto_reset_credit_7d_threshold?: number
     codex_auto_reset_credit_state?: {
@@ -1496,7 +1560,7 @@ export interface Account {
   proxy_fallback_origin_name?: string | null
   concurrency: number
   load_factor?: number | null
-  current_concurrency?: number // Real-time concurrency count from Redis
+  current_concurrency?: number | null // Redis slot count; null means observation unavailable
   scheduler_score?: {
     base_score: number
     sticky_score?: number
@@ -1616,6 +1680,9 @@ export interface AccountSchedulerGroupScore {
 
 // Account Usage types
 export interface WindowStats {
+  updated_at?: string
+  lifetime_status?: 'loading' | 'ready' | 'stale' | 'unavailable'
+  lifetime_updated_at?: string
   requests: number
   tokens: number
   cost: number // Account cost (account multiplier)
@@ -1623,6 +1690,7 @@ export interface WindowStats {
   user_cost?: number
   lifetime_tokens?: number // All-time totals (no time filter)
   lifetime_cost?: number
+  upstream_errors?: number | null // Today stats only; absent when ops monitoring is disabled
 }
 
 export interface UsageProgress {
@@ -1743,9 +1811,9 @@ export interface AccountUsageInfo {
   // 状态标记（后端自动推导）
   needs_verify?: boolean    // 需要人工验证（forbidden_type=validation）
   is_banned?: boolean       // 账号被封（forbidden_type=violation）
-  needs_reauth?: boolean    // token 失效需重新授权（401）
+  needs_reauth?: boolean    // 已确认需要重新授权
 
-  // 机器可读错误码：forbidden / unauthenticated / rate_limited / network_error
+  // 机器可读错误码：forbidden / unauthenticated / access_token_expired / rate_limited / network_error
   error_code?: string
 
   error?: string            // usage 获取失败时的错误信息
@@ -1778,7 +1846,7 @@ export interface CodexUsageSnapshot {
 
 export type OpenAICompactMode = 'auto' | 'force_on' | 'force_off'
 export type OpenAIResponsesMode = 'auto' | 'force_responses' | 'force_chat_completions'
-export type OpenAIEndpointCapability = 'chat_completions' | 'embeddings' | 'seedance'
+export type OpenAIEndpointCapability = 'chat_completions' | 'embeddings' | 'seedance' | 'videos'
 
 export interface OpenAICompactState {
   openai_compact_mode?: OpenAICompactMode
@@ -1814,6 +1882,7 @@ export interface CreateAccountRequest {
   expires_at?: number | null
   auto_pause_on_expired?: boolean
   upstream_billing_probe_enabled?: boolean
+  upstream_billing_group_sync_enabled?: boolean
   confirm_mixed_channel_risk?: boolean
 }
 
@@ -1827,7 +1896,14 @@ export interface AccountGroupBinding {
   created_at: string
 }
 
+export interface UpstreamGroupSyncGuard {
+  source: string
+  name: string
+  notes: string | null
+}
+
 export interface UpdateAccountRequest {
+  upstream_group_guard?: UpstreamGroupSyncGuard
 	platform?: AccountPlatform
   name?: string
   notes?: string | null
@@ -1847,6 +1923,7 @@ export interface UpdateAccountRequest {
   expires_at?: number | null
   auto_pause_on_expired?: boolean
   upstream_billing_probe_enabled?: boolean
+  upstream_billing_group_sync_enabled?: boolean
   upstream_billing_rate_sync_enabled?: boolean
   confirm_mixed_channel_risk?: boolean
 }
@@ -2042,6 +2119,9 @@ export interface CustomerCacheCostDetail {
 
 export interface CustomerCostDetails {
   cache_cost_details?: CustomerCacheCostDetail[]
+  image_minimum_charge?: number
+  image_minimum_charge_adjustment?: number
+  probe_penalty?: { minimum_charge: number; adjustment: number; actual_cost: number; original_output_tokens: number; billing_output_tokens: number; output_token_price: number }
   version: number
   free_fast: boolean
   free_ultrafast?: boolean
@@ -2057,6 +2137,8 @@ export interface CustomerCostDetails {
 }
 
 export interface UsageLog {
+  /** Verified matching terminal error; absent means unknown, not success. */
+  image_failure_reason?: 'safety_rejected' | 'request_failed'
   customer_cost_details?: CustomerCostDetails | null
   id: number
   user_id: number
@@ -2064,6 +2146,8 @@ export interface UsageLog {
   account_id: number | null
   request_id: string
   model: string
+  /** Final response model; only present for user rows when the channel enables expose_response_model. */
+  response_model?: string | null
   service_tier?: string | null
   reasoning_effort?: string | null
   inbound_endpoint?: string | null
@@ -2524,6 +2608,7 @@ export interface UserErrorRequest {
 }
 
 export interface UserErrorRequestDetail extends UserErrorRequest {
+  request_id?: string
   reset_reason?: string
   error_body: string
   upstream_status_code?: number
@@ -2574,6 +2659,7 @@ export interface AccountUsageHistory {
   cost: number
   actual_cost: number // Account cost (account multiplier)
   user_cost: number // User/API key billed cost (group multiplier)
+  upstream_errors?: number | null // Absent when ops monitoring is disabled
 }
 
 export interface AccountUsageSummary {
@@ -2589,6 +2675,8 @@ export interface AccountUsageSummary {
   avg_daily_requests: number
   avg_daily_tokens: number
   avg_duration_ms: number
+  total_upstream_errors?: number | null // Absent when ops monitoring is disabled
+  today_upstream_errors?: number | null
   today: {
     date: string
     cost: number
@@ -2793,7 +2881,7 @@ export interface QualityJudgeConfig {
   prompt: string
 }
 export interface QualityJudgment {
-  kind?: 'llm' | 'jev'
+  kind?: 'llm' | 'jev' | 'ciallo'
   rules_version?: string
   latency_ms?: number
   verdict: 'correct' | 'incorrect' | 'unknown'
@@ -2867,6 +2955,8 @@ export interface PelicanQuestion {
 }
 
 export interface PelicanTestConfig {
+  quality_http_status?: number
+  quality_429_streak?: number
   prompt_mode?: 'custom' | 'random'
   pelican_question?: PelicanQuestion
   actual_prompt?: string
@@ -2877,7 +2967,8 @@ export interface PelicanTestConfig {
   quality_model_actions?: Record<string, string>
   trigger_source?: string
   quality?: QualityPolicy
-  question_kind?: 'candy' | 'pelican' | 'state_probe' | 'random_reasoning'
+  question_kind?: 'candy' | 'pelican' | 'state_probe' | 'random_reasoning' | 'ciallo'
+  ciallo?: { template_version: string; judge_version: string; protocol?: string }
   // Result-only identity of a runtime-generated question.
   random_question?: { id: string; family: 'paths' | 'weighted_xor'; version: string }
   quality_batch?: {

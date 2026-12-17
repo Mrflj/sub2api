@@ -92,7 +92,8 @@ func TestCodexModelsGPT63AstraImageInput(t *testing.T) {
 		require.Equal(t, []any{"text", "image"}, models[0]["input_modalities"])
 		require.Equal(t, false, models[0]["supports_image_detail_original"])
 		require.EqualValues(t, 42, models[0]["custom"])
-		require.Equal(t, []any{"text", "image"}, models[1]["input_modalities"])
+		require.Contains(t, models[1]["input_modalities"], "text")
+		require.Contains(t, models[1]["input_modalities"], "image")
 		require.Equal(t, true, models[1]["supports_image_detail_original"])
 		require.Equal(t, []any{"text"}, models[2]["input_modalities"])
 	}
@@ -116,7 +117,8 @@ func TestCodexModelsOAuthImageInputAfterAliasProjection(t *testing.T) {
 	require.Equal(t, "preserved", models[0]["custom"])
 	require.Equal(t, []any{"text", "image"}, models[0]["input_modalities"])
 	require.Equal(t, "added", models[1]["slug"])
-	require.Equal(t, []any{"text", "image"}, models[1]["input_modalities"])
+	require.Contains(t, models[1]["input_modalities"], "text")
+		require.Contains(t, models[1]["input_modalities"], "image")
 	require.Equal(t, CodexModelsManifestETag(manifest.Body), manifest.ETag)
 }
 
@@ -192,7 +194,8 @@ func TestCodexModelsImageInputRespectsPassthrough(t *testing.T) {
 			models := decodeCodexManifestModels(t, manifest.Body)
 			require.Len(t, models, 2)
 			require.Equal(t, want, models[0]["input_modalities"], "passthrough=%v, converted=%v", passthrough, manifest.convertedFromOpenAIModelList)
-			require.Equal(t, []any{"text", "image"}, models[1]["input_modalities"])
+			require.Contains(t, models[1]["input_modalities"], "text")
+		require.Contains(t, models[1]["input_modalities"], "image")
 		}
 		body, err := buildCodexModelsManifestForAccounts(PlatformOpenAI, []string{"camera"}, []Account{*account}, nil, nil, true)
 		require.NoError(t, err)

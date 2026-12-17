@@ -12,7 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestIssue805MergedOwnerOptOutNeverUsesPoolRetry(t *testing.T) {
+func TestIssue805MergedOwnerOptOutPreservesConfiguredToolRetries(t *testing.T) {
 	for _, known := range []bool{false, true} {
 		for _, toolResult := range []bool{false, true} {
 			t.Run(fmt.Sprintf("known=%t/tool=%t", known, toolResult), func(t *testing.T) {
@@ -40,7 +40,11 @@ func TestIssue805MergedOwnerOptOutNeverUsesPoolRetry(t *testing.T) {
 				key.(*service.APIKey).ID = 99
 				h.Responses(c)
 				require.True(t, service.OpenAIAgentRecoveryPreservesHistory(c.Request.Context()))
-				require.Equal(t, 1, upstream.failures, "the opt-out allows one intact attempt even with configured retries")
+				wantAttempts := 1
+				if toolResult {
+					wantAttempts = 4
+				}
+				require.Equal(t, wantAttempts, upstream.failures, "only complete tool-result history retains configured same-account retries")
 				require.NotEmpty(t, rec.Body.String())
 			})
 		}

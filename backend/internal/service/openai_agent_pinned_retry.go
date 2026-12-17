@@ -12,9 +12,10 @@ import (
 )
 
 const (
-	OpenAIAgentHTTP429RetryReason GatewayFailureReason = "openai_agent_http_429_same_account_retry"
-	OpenAIAgentSSE429RetryReason  GatewayFailureReason = "openai_agent_sse_429_same_account_retry"
-	OpenAIAgentHTTP502RetryReason GatewayFailureReason = "openai_agent_http_502_same_account_retry"
+	OpenAIAgentHTTP429RetryReason        GatewayFailureReason = "openai_agent_http_429_same_account_retry"
+	OpenAIAgentSSE429RetryReason         GatewayFailureReason = "openai_agent_sse_429_same_account_retry"
+	OpenAIAgentHTTP502RetryReason        GatewayFailureReason = "openai_agent_http_502_same_account_retry"
+	OpenAIAgentConfiguredHTTPRetryReason GatewayFailureReason = "openai_agent_configured_http_same_account_retry"
 )
 
 type openAIAgentPinnedRetryKey struct{}
@@ -27,7 +28,40 @@ type openAIAgentPinnedRetry struct {
 }
 
 func (e *UpstreamFailoverError) IsOpenAIAgentPinnedRetry() bool {
-	return e != nil && (e.Reason == OpenAIAgentHTTP429RetryReason || e.Reason == OpenAIAgentSSE429RetryReason || e.Reason == OpenAIAgentHTTP502RetryReason)
+	return e != nil && (e.Reason == OpenAIAgentHTTP429RetryReason || e.Reason == OpenAIAgentSSE429RetryReason || e.Reason == OpenAIAgentHTTP502RetryReason || e.Reason == OpenAIAgentConfiguredHTTPRetryReason)
+}
+
+// Preserve this fork's configured 5xx retries for complete tool-result history.
+// The pinned snapshot verifies the same body, credentials, model and egress on
+// every attempt; it cannot turn into a retry on a different account.
+func (s *OpenAIGatewayService) newOpenAIAgentConfiguredHTTPRetryError(ctx context.Context, c *gin.Context, account *Account, req *http.Request, resp *http.Response, payload []byte) *UpstreamFailoverError {
+	if resp == nil || resp.StatusCode < 500 || resp.StatusCode == http.StatusBadGateway ||
+		!OpenAIAgentToolResultContinuation(ctx) || OpenAIImageGenerationIntentFromContext(ctx) {
+		return nil
+	}
+	r := s.openAIAgentPinnedRetryRequest(ctx, c, account, resp.StatusCode)
+	if r == nil || req == nil || req.GetBody == nil {
+		return nil
+	}
+	reader, err := req.GetBody()
+	if err != nil {
+		return nil
+	}
+	defer reader.Close()
+	wireBody, err := io.ReadAll(reader)
+	if err != nil || !gjson.ValidBytes(wireBody) || !openAIEncryptedJSONUnambiguous(wireBody) ||
+		openAI409HasProviderState(wireBody) ||
+		!openAIAgentHTTP502ClientTools(gjson.GetBytes(wireBody, "tools")) ||
+		!openAIAgentHTTP502ClientTools(gjson.GetBytes(wireBody, "additional_tools")) ||
+		gjson.GetBytes(wireBody, "background").Bool() {
+		return nil
+	}
+	proxy := openAIAgentHTTP502RetryProxy(account, openAIAccountProxyURL(account))
+	if proxy == nil {
+		return nil
+	}
+	message := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(payload)))
+	return newOpenAIAgentPinnedHTTPRetryError(ctx, c, account, req, r, resp, payload, message, OpenAIAgentConfiguredHTTPRetryReason, proxy)
 }
 
 func openAIAgentPinnedRetryFromContext(ctx context.Context) *openAIAgentPinnedRetry {
@@ -68,7 +102,7 @@ func (s *OpenAIGatewayService) openAIAgentPinnedRetryRequest(ctx context.Context
 	if ctx.Err() != nil || isControlledExperiment(ctx) || c == nil || c.Request == nil || c.Request.Context().Err() != nil ||
 		s == nil || s.accountRepo == nil || account == nil || account.Platform != PlatformOpenAI ||
 		!account.IsPoolMode() || account.GetPoolModeRetryCount() <= 0 || !account.IsPoolModeRetryableStatus(status) ||
-		r == nil || !r.disableOwnerBinding || len(r.items) == 0 || r.omittedHistory || r.omitted400History || r.disallowLearning || r.delivery == nil ||
+		r == nil || (!r.disableOwnerBinding && r.releasedOwnerID <= 0) || len(r.items) == 0 || r.omittedHistory || r.omitted400History || r.disallowLearning || r.delivery == nil ||
 		IsResponseCommitted(c) || openAIStreamClientOutputStarted(c, false) {
 		return nil
 	}

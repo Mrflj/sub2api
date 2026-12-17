@@ -67,17 +67,17 @@ describe('request capture setting', () => {
 })
 
 describe('smart operations menu preferences', () => {
-  it('uses the six-entry default for missing preferences and preserves saved choices on refresh', async () => {
+  it('uses defaults for missing preferences and preserves saved choices on refresh', async () => {
     const store = useAdminSettingsStore()
     expect(store.smartOpsHiddenMenuItems).toEqual(DEFAULT_SMART_OPS_HIDDEN_MENU_ITEMS)
     await store.fetch()
     expect(store.smartOpsHiddenMenuItems).toEqual(DEFAULT_SMART_OPS_HIDDEN_MENU_ITEMS)
-    mocks.getSettings.mockResolvedValueOnce({ smart_ops_hidden_menu_items: ['/admin/token-guard'] })
+    mocks.getSettings.mockResolvedValueOnce({ smart_ops_hidden_menu_items: ['/admin/channel-config'] })
     await store.fetch(true)
-    expect(store.smartOpsHiddenMenuItems).toEqual(['/admin/token-guard'])
+    expect(store.smartOpsHiddenMenuItems).toEqual(['/admin/channel-config'])
     mocks.getSettings.mockRejectedValueOnce(new Error('Offline'))
     await store.fetch(true)
-    expect(store.smartOpsHiddenMenuItems).toEqual(['/admin/token-guard'])
+    expect(store.smartOpsHiddenMenuItems).toEqual(['/admin/channel-config'])
     mocks.getSettings.mockResolvedValueOnce({ smart_ops_hidden_menu_items: [] })
     await store.fetch(true)
     expect(store.smartOpsHiddenMenuItems).toEqual([])

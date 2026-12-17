@@ -18,6 +18,9 @@ type astraCandySkipObservationKey struct{}
 // to routing, ticket observation, account state or scheduling. Capacity pressure
 // drops this optional beta observation instead of delaying a business request.
 func (s *OpenAIGatewayService) observeScheduledAstraCandy(ctx context.Context, headers http.Header, account *Account, ticket *openAICodexTicket) {
+	if account.RequireInitialProxy() {
+		return
+	}
 	if skip, _ := ctx.Value(astraCandySkipObservationKey{}).(bool); skip {
 		return
 	}
@@ -47,7 +50,7 @@ func (s *OpenAIGatewayService) observeScheduledAstraCandy(ctx context.Context, h
 	s.astraCandyRunning++
 	s.astraCandyMu.Unlock()
 	h := headers.Clone()
-	id, name := account.ID, account.Name
+	id := account.ID
 	// The stream's request context is commonly cancelled immediately after close.
 	// Use a separate bounded lifetime, carrying no caller cancellation/deadline.
 	go func() {
@@ -60,12 +63,7 @@ func (s *OpenAIGatewayService) observeScheduledAstraCandy(ctx context.Context, h
 			s.astraCandyMu.Unlock()
 			return
 		}
-		reason := s.runScheduledAstraCandy(probeCtx, h, id, &copy)
-		kind := "candy_fail"
-		if reason == "candy_passed" {
-			kind = "candy_pass"
-		}
-		recordCodexHarvestFlow(CodexHarvestFlowEvent{Stage: "select", Kind: kind, AccountID: id, AccountName: name, Model: copy.Model, Reason: reason, Result: reason, Detail: reason})
+		s.runScheduledAstraCandy(probeCtx, h, id, &copy)
 	}()
 }
 
@@ -83,7 +81,7 @@ func (s *OpenAIGatewayService) runScheduledAstraCandy(ctx context.Context, heade
 	if err != nil || !astraTicketAccountEligible(ctx, account) || !ticketIdentityMatches(account, ticket) || headers.Get("Authorization") == "" || headers.Get("ChatGPT-Account-ID") != account.GetCredential("chatgpt_account_id") || !s.openAICodexTicketEnabledContext(ctx) {
 		return "candy_stale"
 	}
-	proxy, release, err := s.pinStoredCodexTicketEgress(ctx, ticket, openAIAccountProxyURL(account))
+	proxy, release, err := s.pinStoredCodexTicketEgress(ctx, account, ticket, openAIAccountProxyURL(account))
 	if err != nil {
 		release()
 		return "candy_unavailable"
@@ -97,7 +95,7 @@ func (s *OpenAIGatewayService) runScheduledAstraCandy(ctx context.Context, heade
 	}
 	routeChanged := false
 	shot, err := fireOpenAICodexPromptShotRequest(ctx, headers, ticket.Model, ticket.State, strings.Join(ticket.HarvestCookies, "; "), "只输出最终答案数字，不要解释。", CandyPrompt, func(req *http.Request) (*http.Response, error) {
-		req = req.WithContext(WithHTTPUpstreamRedirectsDisabled(context.WithValue(req.Context(), boundAstraTicketContextKey{}, true)))
+		req = req.WithContext(WithHTTPUpstreamRedirectsDisabled(req.Context()))
 		restoreBoundCodexTicketHarvestIdentity(req.Header, ticket)
 		pinBoundCodexTicketHarvestIdentityRequestBody(req, ticket)
 		resp, err := s.httpUpstream.Do(req, proxy, account.ID, account.Concurrency)

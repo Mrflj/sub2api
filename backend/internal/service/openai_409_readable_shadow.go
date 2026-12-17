@@ -70,11 +70,25 @@ func (r *openAIAgentRecoveryRequest) shadowEpochKey(item [32]byte) string {
 // client intent or unpaired tool work. Existing readable requests never consult
 // shadow. A miss/error leaves ordinary routing/refusal intact, never invents text.
 func (s *OpenAIGatewayService) RestoreOpenAIReadableShadow(ctx context.Context, c *gin.Context, body []byte, session string) (restoredCtx context.Context, restoredBody []byte) {
+	if s.openAILegacyCompatibility() {
+		return ctx, body
+	}
 	state := openAIRecoveryShadowState{lookup: "not_consulted", epoch: "not_checked"}
 	defer func() { restoredCtx = context.WithValue(restoredCtx, openAIRecoveryShadowStateKey{}, state) }()
-	if s == nil || s.settingService == nil || openAI409HasReadableIntent(body) ||
-		isOpenAIResponsesCompactPath(c) || isOpenAINativeCompactionV2(c) ||
-		!utf8.Valid(body) || !openAIEncryptedJSONUnambiguous(body) {
+	if s == nil || s.settingService == nil || isOpenAIResponsesCompactPath(c) || isOpenAINativeCompactionV2(c) {
+		return ctx, body
+	}
+	// These request-scoped prerequisites cannot be supplied by scanning body.
+	// Keep the persisted Beta read below the body checks: it is not a cached
+	// request snapshot and must still observe a concurrent disable fail-closed.
+	store, hasStore := s.cache.(OpenAIReadableShadowCache)
+	epochs, hasEpoch := s.cache.(OpenAIAgentRecoveryEpochCache)
+	keyID := getAPIKeyIDFromContext(c)
+	userID := openAIReadableRecoveryUser(c, keyID)
+	if !hasStore || !hasEpoch || keyID <= 0 || userID <= 0 || session == "" {
+		return ctx, body
+	}
+	if openAI409HasReadableIntent(body) || !utf8.Valid(body) || !openAIEncryptedJSONUnambiguous(body) {
 		return ctx, body
 	}
 	items := openAIAgentRecoveryItemDigests(body)
@@ -88,21 +102,15 @@ func (s *OpenAIGatewayService) RestoreOpenAIReadableShadow(ctx context.Context, 
 			return ctx, body
 		}
 	}
-	keyID := getAPIKeyIDFromContext(c)
-	r := &openAIAgentRecoveryRequest{keyID: keyID, userID: openAIReadableRecoveryUser(c, keyID),
+	r := &openAIAgentRecoveryRequest{keyID: keyID, userID: userID,
 		groupID: getOpenAIGroupIDFromContext(c), session: session, shadowModel: gjson.GetBytes(body, "model").String()}
-	store, ok := s.cache.(OpenAIReadableShadowCache)
-	if !ok || r.userID <= 0 || r.keyID <= 0 || r.session == "" || r.shadowModel == "" ||
+	if r.shadowModel == "" ||
 		!s.settingService.IsOpenAI409OmitEncryptedHistoryEnabled(ctx) {
 		return ctx, body
 	}
 	storeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	task := r.shadowTaskKey(items[0])
-	epochs, ok := s.cache.(OpenAIAgentRecoveryEpochCache)
-	if !ok {
-		return ctx, body
-	}
 	var epoch string
 	state.lookup, state.epoch = "miss", "unknown"
 	for {
@@ -239,28 +247,40 @@ func (s *OpenAIGatewayService) checkOpenAIReadableShadowFences(ctx context.Conte
 // calls/results. Unknown items or unpaired calls/results lose shadow
 // availability without rejecting the original request or resubmitting a tool.
 func openAIReadableShadowCandidate(body []byte) *openAIReadableShadow {
-	if !utf8.Valid(body) || !openAIEncryptedJSONUnambiguous(body) || !openAI409HasReadableIntent(body) {
+	if !utf8.Valid(body) || !openAIEncryptedJSONUnambiguous(body) {
+		return nil
+	}
+	input := gjson.GetBytes(body, "input")
+	items := input.Array()
+	if !openAI409InputHasReadableIntent(body, input, items) {
 		return nil
 	}
 	clean := body
-	if input := gjson.GetBytes(clean, "input"); input.Type == gjson.String {
+	if input.Type == gjson.String {
 		value, _ := json.Marshal([]any{map[string]any{"type": "message", "role": "user", "content": input.String()}})
 		clean, _ = sjson.SetRawBytes(clean, "input", value)
+		items = gjson.GetBytes(clean, "input").Array()
 	}
 	// Inspect the original typed envelopes before omission turns them into
 	// ordinary user messages. An envelope with no supplied readable content
 	// contributes only gateway attribution/omission notices, not a newer task.
 	// Its identity still belongs to the original request's owner/epoch fences.
 	// Never identify generated messages by text: clients can supply that text.
-	items := gjson.GetBytes(clean, "input").Array()
+	// An image in an ordinary message survives omission and cannot pass
+	// the final text-only check. Large ciphertext alone may still shrink.
+	checkImages := input.IsArray() && len(input.Raw) > OpenAIReadableShadowMaxBytes && strings.Contains(input.Raw, `"input_image"`)
 	portable := make([]json.RawMessage, 0, len(items))
 	independent := make([]json.RawMessage, 0, len(items))
 	removed := false
 	for _, item := range items {
-		if item.Get("type").String() != "agent_message" {
+		kind := item.Get("type").String()
+		if checkImages && (kind == "" || kind == "message") && item.Get(`content.#(type=="input_image")`).Exists() {
+			return nil
+		}
+		if kind != "agent_message" {
 			independent = append(independent, json.RawMessage(item.Raw))
 		}
-		if item.Get("type").String() == "agent_message" &&
+		if kind == "agent_message" &&
 			openAIReadableShadowAgentTextEmpty(item.Get("content")) &&
 			openAIReadableShadowAgentTextEmpty(item.Get("summary")) {
 			removed = true
@@ -291,7 +311,10 @@ func openAIReadableShadowCandidate(body []byte) *openAIReadableShadow {
 		return nil
 	}
 	hasIndependentIntent := openAI409HasReadableIntent(independentBody)
-	originalItems := gjson.GetBytes(clean, "input").Array()
+	originalItems := items
+	if removed {
+		originalItems = gjson.GetBytes(clean, "input").Array()
+	}
 	if omitted, changed := omitOpenAIHistoricalCiphertext(clean); changed {
 		clean = omitted
 	}
@@ -344,13 +367,13 @@ func openAIReadableShadowCandidate(body []byte) *openAIReadableShadow {
 	if err != nil {
 		return nil
 	}
-	input := gjson.GetBytes(clean, "input")
+	input = gjson.GetBytes(clean, "input")
 	if !input.IsArray() || len(input.Raw) > OpenAIReadableShadowMaxBytes {
 		return nil
 	}
 	calls, outputs := make(map[string]string), make(map[string]string)
 	for _, item := range input.Array() {
-		if IsStandaloneResponseInput(item) {
+		if isStandaloneResponseInput(item) {
 			// Preserve the complete external input in place, outside both pairing
 			// maps. It cannot establish intent, an invocation or execution proof.
 			if openAIWSHasOpaqueField(item, 0) || (item.Get("status").Exists() && item.Get("status").String() != "completed") {

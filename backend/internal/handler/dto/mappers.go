@@ -79,14 +79,28 @@ func UserFromServiceAdmin(u *service.User) *AdminUser {
 	}
 }
 
+func APIKeyFromServiceAdmin(k *service.APIKey) *AdminAPIKey {
+	if k == nil {
+		return nil
+	}
+	return &AdminAPIKey{
+		APIKey:            *APIKeyFromService(k),
+		AllowedAccountIDs: append([]int64{}, k.AllowedAccountIDs...),
+	}
+}
+
 func APIKeyFromService(k *service.APIKey) *APIKey {
 	if k == nil {
 		return nil
 	}
+	key := k.Key
+	if strings.HasPrefix(key, "app:") {
+		key = ""
+	}
 	out := &APIKey{
 		ID:                 k.ID,
 		UserID:             k.UserID,
-		Key:                k.Key,
+		Key:                key,
 		Name:               k.Name,
 		GroupIDs:           k.ConfiguredGroupIDs(),
 		GroupID:            k.GroupID,
@@ -130,6 +144,9 @@ func APIKeyFromService(k *service.APIKey) *APIKey {
 		t := k.Window7dStart.Add(service.RateLimitWindow7d)
 		out.Reset7dAt = &t
 	}
+	if k.TeamID != nil && !strings.HasPrefix(k.Key, "tk_") {
+		out.Key = ""
+	}
 	return out
 }
 
@@ -155,32 +172,34 @@ func GroupFromServiceAdmin(g *service.Group) *AdminGroup {
 		return nil
 	}
 	out := &AdminGroup{
-		Group:                       groupFromServiceBase(g),
-		IgnoreClientSystemPrompt:    g.IgnoreClientSystemPrompt,
-		ForceOpenAIFast:             g.ForceOpenAIFast,
-		WebSearchAccountID:          g.WebSearchAccountID,
-		ForceOpenAIUltrafast:        g.ForceOpenAIUltrafast,
-		FreeOpenAIFast:              g.FreeOpenAIFast,
-		FreeOpenAIUltrafast:         g.FreeOpenAIUltrafast,
-		StreamOnly:                  g.StreamOnly,
-		CodexCLIOnly:                g.CodexCLIOnly,
-		BlockSubagents:              g.BlockSubagents,
-		ProfitControlEnabled:        g.ProfitControlEnabled,
-		ProfitMinMargin:             g.ProfitMinMargin,
-		ProfitSafetyBuffer:          g.ProfitSafetyBuffer,
-		ModelPricing:                g.ModelPricing,
-		ModelRouting:                g.ModelRouting,
-		ModelRoutingEnabled:         g.ModelRoutingEnabled,
-		MCPXMLInject:                g.MCPXMLInject,
-		DefaultMappedModel:          g.DefaultMappedModel,
-		MessagesDispatchModelConfig: g.MessagesDispatchModelConfig,
-		ModelAllowlist:              g.ModelAllowlist,
-		CodexModelsManifestConfig:   g.CodexModelsManifestConfig,
-		SupportedModelScopes:        g.SupportedModelScopes,
-		AccountCount:                g.AccountCount,
-		ActiveAccountCount:          g.ActiveAccountCount,
-		RateLimitedAccountCount:     g.RateLimitedAccountCount,
-		SortOrder:                   g.SortOrder,
+		IgnoreClientSystemPrompt:      g.IgnoreClientSystemPrompt,
+		WebSearchAccountID:            g.WebSearchAccountID,
+		Group:                         groupFromServiceBase(g),
+		ForceOpenAIFast:               g.ForceOpenAIFast,
+		ForceOpenAIUltrafast:          g.ForceOpenAIUltrafast,
+		ForceOpenAIUltrafastOAuthOnly: g.ForceOpenAIUltrafastOAuthOnly,
+		ForceOpenAIFastOAuthOnly:      g.ForceOpenAIFastOAuthOnly,
+		FreeOpenAIFast:                g.FreeOpenAIFast,
+		FreeOpenAIUltrafast:           g.FreeOpenAIUltrafast,
+		StreamOnly:                    g.StreamOnly,
+		CodexCLIOnly:                  g.CodexCLIOnly,
+		BlockSubagents:                g.BlockSubagents,
+		ProfitControlEnabled:          g.ProfitControlEnabled,
+		ProfitMinMargin:               g.ProfitMinMargin,
+		ProfitSafetyBuffer:            g.ProfitSafetyBuffer,
+		ModelPricing:                  g.ModelPricing,
+		ModelRouting:                  g.ModelRouting,
+		ModelRoutingEnabled:           g.ModelRoutingEnabled,
+		MCPXMLInject:                  g.MCPXMLInject,
+		DefaultMappedModel:            g.DefaultMappedModel,
+		MessagesDispatchModelConfig:   g.MessagesDispatchModelConfig,
+		ModelAllowlist:                g.ModelAllowlist,
+		CodexModelsManifestConfig:     g.CodexModelsManifestConfig,
+		SupportedModelScopes:          g.SupportedModelScopes,
+		AccountCount:                  g.AccountCount,
+		ActiveAccountCount:            g.ActiveAccountCount,
+		RateLimitedAccountCount:       g.RateLimitedAccountCount,
+		SortOrder:                     g.SortOrder,
 	}
 	if len(g.AccountGroups) > 0 {
 		out.AccountGroups = make([]AccountGroup, 0, len(g.AccountGroups))
@@ -255,7 +274,11 @@ func AccountFromServiceShallow(a *service.Account) *Account {
 	redactedCreds, credsStatus := RedactCredentials(a.Credentials)
 	extra := redactAccountManagedExtra(a.Extra)
 	var ollamaCloudUsage *service.OllamaCloudUsageState
-	if state := service.OllamaCloudUsageStateFromAccount(a); state.Eligible {
+	// platform=ollama_cloud 一律下发 state：不合格账号（反代 base_url、oauth
+	// 类型）也要把 EligibleReason 送到前端用量格做可解释提示。legacy 宿主
+	// 平台（openai/anthropic/国产）无法与普通同平台账号区分，维持仅在
+	// eligible 时下发，避免给正常 CN/OpenAI 账号挂上无意义的 ineligible 状态。
+	if state := service.OllamaCloudUsageStateFromAccount(a); state.Eligible || a.Platform == service.PlatformOllamaCloud {
 		ollamaCloudUsage = state
 	}
 	var openCodeGoUsage *service.OpenCodeGoUsageState
@@ -554,20 +577,21 @@ func ProxyFromService(p *service.Proxy) *Proxy {
 		return nil
 	}
 	return &Proxy{
-		ID:             p.ID,
-		Name:           p.Name,
-		Protocol:       p.Protocol,
-		Host:           p.Host,
-		Port:           p.Port,
-		MihomoNodeID:   p.MihomoNodeID,
-		Username:       p.Username,
-		Status:         p.Status,
-		CreatedAt:      p.CreatedAt,
-		UpdatedAt:      p.UpdatedAt,
-		ExpiresAt:      p.ExpiresAt,
-		FallbackMode:   p.FallbackMode,
-		BackupProxyID:  p.BackupProxyID,
-		ExpiryWarnDays: p.ExpiryWarnDays,
+		InitialStaticEligible: service.IsInitialStaticProxy(p, time.Now()),
+		ID:                    p.ID,
+		Name:                  p.Name,
+		Protocol:              p.Protocol,
+		Host:                  p.Host,
+		Port:                  p.Port,
+		MihomoNodeID:          p.MihomoNodeID,
+		Username:              p.Username,
+		Status:                p.Status,
+		CreatedAt:             p.CreatedAt,
+		UpdatedAt:             p.UpdatedAt,
+		ExpiresAt:             p.ExpiresAt,
+		FallbackMode:          p.FallbackMode,
+		BackupProxyID:         p.BackupProxyID,
+		ExpiryWarnDays:        p.ExpiryWarnDays,
 	}
 }
 
@@ -591,6 +615,7 @@ func ProxyWithAccountCountFromService(p *service.ProxyWithAccountCount) *ProxyWi
 		QualityGrade:   p.QualityGrade,
 		QualitySummary: p.QualitySummary,
 		QualityChecked: p.QualityChecked,
+		LatencyChecked: p.LatencyChecked,
 	}
 }
 
@@ -621,21 +646,23 @@ func ProxyWithAccountCountFromServiceAdmin(p *service.ProxyWithAccountCount) *Ad
 		return nil
 	}
 	return &AdminProxyWithAccountCount{
-		AdminProxy:     *admin,
-		AccountCount:   p.AccountCount,
-		LatencyMs:      p.LatencyMs,
-		LatencyStatus:  p.LatencyStatus,
-		LatencyMessage: p.LatencyMessage,
-		IPAddress:      p.IPAddress,
-		Country:        p.Country,
-		CountryCode:    p.CountryCode,
-		Region:         p.Region,
-		City:           p.City,
-		QualityStatus:  p.QualityStatus,
-		QualityScore:   p.QualityScore,
-		QualityGrade:   p.QualityGrade,
-		QualitySummary: p.QualitySummary,
-		QualityChecked: p.QualityChecked,
+		AdminProxy:      *admin,
+		OAuthUsageToday: p.OAuthUsageToday,
+		AccountCount:    p.AccountCount,
+		LatencyMs:       p.LatencyMs,
+		LatencyStatus:   p.LatencyStatus,
+		LatencyMessage:  p.LatencyMessage,
+		IPAddress:       p.IPAddress,
+		Country:         p.Country,
+		CountryCode:     p.CountryCode,
+		Region:          p.Region,
+		City:            p.City,
+		QualityStatus:   p.QualityStatus,
+		QualityScore:    p.QualityScore,
+		QualityGrade:    p.QualityGrade,
+		QualitySummary:  p.QualitySummary,
+		QualityChecked:  p.QualityChecked,
+		LatencyChecked:  p.LatencyChecked,
 	}
 }
 
@@ -723,6 +750,7 @@ func usageLogFromServiceUser(l *service.UsageLog) UsageLog {
 		requestedModel = l.Model
 	}
 	return UsageLog{
+		ImageFailureReason:        l.ImageFailureReason,
 		ID:                        l.ID,
 		UserID:                    l.UserID,
 		APIKeyID:                  l.APIKeyID,
@@ -759,7 +787,6 @@ func usageLogFromServiceUser(l *service.UsageLog) UsageLog {
 		FirstTokenMs:              l.FirstTokenMs,
 		QueueWaitMs:               l.QueueWaitMs,
 		QueueTiming:               l.QueueTiming,
-		ContentTiming:             l.ContentTiming,
 		CustomerCostDetails:       l.CustomerCostDetails,
 		ImageCount:                l.ImageCount,
 		ImageSize:                 l.ImageSize,
@@ -813,6 +840,28 @@ func visibleUpstreamResponseModel(value *string) *string {
 	return &trimmed
 }
 
+// ApplyResponseModel fills ResponseModel with the final response model of l
+// (upstream_response_model → upstream_model → model). It is left empty when the
+// final model equals the client-facing requested model, so users only ever see
+// "requested model" and "final response model", never the mapping chain.
+func (u *UsageLog) ApplyResponseModel(l *service.UsageLog) {
+	if u == nil || l == nil {
+		return
+	}
+	final := strings.TrimSpace(derefString(l.UpstreamResponseModel))
+	if final == "" {
+		final = strings.TrimSpace(derefString(l.UpstreamModel))
+	}
+	if final == "" {
+		final = strings.TrimSpace(l.Model)
+	}
+	if final == "" || final == u.Model {
+		u.ResponseModel = nil
+		return
+	}
+	u.ResponseModel = &final
+}
+
 // UsageLogFromServiceAdmin converts a service UsageLog to DTO for admin users.
 // It includes minimal Account info (ID, Name only) and IP address.
 func UsageLogFromServiceAdmin(l *service.UsageLog) *AdminUsageLog {
@@ -833,6 +882,7 @@ func UsageLogFromServiceAdmin(l *service.UsageLog) *AdminUsageLog {
 		BillingTier:             l.BillingTier,
 		AccountRateMultiplier:   l.AccountRateMultiplier,
 		AccountStatsCost:        l.AccountStatsCost,
+		ProcurementCostSnapshot: l.ProcurementCostSnapshot,
 		IPAddress:               l.IPAddress,
 		Account:                 AccountSummaryFromService(l.Account),
 	}

@@ -21,3 +21,7 @@
 没有数据库迁移或历史账单重算。源码合并不表示生产配置已经更新；部署后才生效，回退旧二进制会恢复缺少 6.3 兜底价卡的行为。
 
 回归用例位于 `backend/internal/service/openai_gpt63_pricing_test.go`，覆盖内置/空远端/旧远端/打包目录、统一 resolver 与旧计费入口、272K 边界、混合缓存 TTL、Fast、显式覆盖和未公布型号隔离。运行结果以对应 PR 当前 head 的 CI 为准。
+
+## Local Reasoning Policy
+
+This fork advertises none, minimal, low, medium, high, xhigh, max and ultra for every GPT model, including GPT-6.3 Astra. Local image capability declarations remain authoritative when provider metadata is refreshed. Explicit group mappings and upstream request validation remain separate from catalog declarations.

@@ -374,7 +374,7 @@ func (r *dashboardAggregationRepository) upsertHourlyAggregates(ctx context.Cont
 				COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
 				COALESCE(SUM(total_cost), 0) AS total_cost,
 				COALESCE(SUM(actual_cost), 0) AS actual_cost,
-				COALESCE(SUM(COALESCE(account_stats_cost, total_cost) * COALESCE(account_rate_multiplier, 1)), 0) AS account_cost,
+				COALESCE(SUM(COALESCE(account_stats_cost, usage_free_tier_quote(customer_cost_details, rate_multiplier), total_cost) * COALESCE(account_rate_multiplier, 1)), 0) AS account_cost,
 				COALESCE(SUM(COALESCE(duration_ms, 0)), 0) AS total_duration_ms
 			FROM usage_logs
 			WHERE created_at >= $1 AND created_at < $2
@@ -608,6 +608,17 @@ func (r *dashboardAggregationRepository) dropUsageLogsPartition(ctx context.Cont
 			return err
 		}
 		if _, err := q.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s", pq.QuoteIdentifier(name))); err != nil {
+			return err
+		}
+		// Dropping a partition bypasses row DELETE triggers. Rebuild any
+		// published slices from that month after the partition disappears.
+		month, err := time.Parse("200601", strings.TrimPrefix(name, "usage_logs_"))
+		if err != nil {
+			return err
+		}
+		if _, err := q.ExecContext(ctx, `INSERT INTO account_usage_financial_pending
+ SELECT DISTINCT bucket FROM account_usage_financial_rollups WHERE bucket >= $1 AND bucket < $2
+ ON CONFLICT DO NOTHING`, month, month.AddDate(0, 1, 0)); err != nil {
 			return err
 		}
 		if earliestRetained.Valid {

@@ -66,6 +66,9 @@ type SuccessfulTestRecoveryResult struct {
 type AccountRecoveryOptions struct {
 	InvalidateToken          bool
 	preserveGrokScopedBlocks bool
+	// Scheduled Grok tests recover only the observed rate-limit generation after
+	// saving. The generic callback must not clear newer or separately owned state.
+	preserveGrokRuntimeState bool
 }
 
 type geminiUsageCacheEntry struct {
@@ -389,6 +392,9 @@ func (s *RateLimitService) handleUpstreamErrorAfterStreakReset(ctx context.Conte
 		s.observeAccountOps(ctx, account, statusCode, headers, responseBody)
 		return false
 	}
+	if isOpenAIWrappedConcurrency401(account, statusCode, responseBody) {
+		return false
+	}
 	ctx, disabledOn429 := s.maybeDisableOpenAISchedulingOn429(ctx, account, statusCode, headers)
 	if disabledOn429 {
 		defer func() { shouldDisable = true }()
@@ -429,6 +435,35 @@ func (s *RateLimitService) handleUpstreamErrorAfterStreakReset(ctx context.Conte
 	// 同请求内与 fastpath 调用点的重复触发由方法内去重吸收。
 	s.maybeHandleOpenAITeamLinkedError(ctx, account, statusCode, responseBody)
 	customErrorCodesEnabled := account.IsCustomErrorCodesEnabled()
+
+	// Explicit wallet exhaustion is temporary, including on pooled relay keys.
+	// Respect configured cooldown thresholds and never escalate it to an auth ban.
+	if account.ShouldHandleErrorCode(statusCode) && isOpenAIWallet403(account, statusCode, responseBody) {
+		if stop, triggered := s.consumeTempUnschedAttempt(ctx, account, statusCode, responseBody); stop {
+			return triggered
+		}
+		until := time.Now().Add(time.Duration(openAI403CooldownMinutesDefault) * time.Minute)
+		const reason = string(OpenAIWalletExhaustedReason)
+		s.notifyAccountSchedulingBlocked(account, until, reason)
+		if err := s.accountRepo.SetTempUnschedulable(ctx, account.ID, until, reason); err != nil {
+			slog.Warn("openai_wallet_cooldown_failed", "account_id", account.ID, "error", err)
+		}
+		return true
+	}
+
+	// 池模式默认不标记本地账号状态；但管理员显式配置的临时不可调度规则优先。
+	// 401 只在非凭据级且命中显式模型级规则时由规则处理，其余保留池模式现有的认证处理。
+	if account.IsPoolMode() && !customErrorCodesEnabled {
+		if stop, triggered := s.consumeTempUnschedAttempt(ctx, account, statusCode, responseBody); stop {
+			if triggered {
+				return true
+			}
+			slog.Info("pool_mode_temp_unsched_pending", "account_id", account.ID, "status_code", statusCode)
+			return false
+		}
+		slog.Info("pool_mode_error_skipped", "account_id", account.ID, "status_code", statusCode)
+		return false
+	}
 
 	// apikey 类型账号：检查自定义错误码配置
 	// 如果启用且错误码不在列表中，则不处理（不停止调度、不标记限流/过载）
@@ -541,7 +576,7 @@ func (s *RateLimitService) handleUpstreamErrorAfterStreakReset(ctx context.Conte
 			authAccount = resolved
 		}
 		// OpenAI: token_invalidated / token_revoked 表示 token 被永久作废（非过期），直接标记 error
-		openai401Code := extractUpstreamErrorCode(responseBody)
+		openai401Code := strings.ToLower(strings.TrimSpace(extractUpstreamErrorCode(responseBody)))
 		if authAccount.Platform == PlatformOpenAI && (openai401Code == "token_invalidated" || openai401Code == "token_revoked") {
 			msg := "Token revoked (401): account authentication permanently revoked"
 			if upstreamMsg != "" {
@@ -558,6 +593,26 @@ func (s *RateLimitService) handleUpstreamErrorAfterStreakReset(ctx context.Conte
 				msg = "Unauthorized (401): " + upstreamMsg
 			}
 			s.handleAuthError(ctx, authAccount, msg)
+			shouldDisable = true
+			break
+		}
+		if handled, disabled := s.markOpenAIRecoverableAuth(ctx, authAccount, headers, responseBody); handled {
+			shouldDisable = disabled
+			break
+		}
+		// These explicit credential rejections have no supported refresh recovery
+		// classification. Keep them visible as errors even when a refresh token
+		// exists; the old OAuth cooldown would leave rejected credentials active.
+		if authAccount.Platform == PlatformOpenAI &&
+			(openai401Code == "invalid_credentials" || openai401Code == "credential_invalid" ||
+				openai401Code == "invalid_api_key" || openai401Code == "api_key_disabled") &&
+			isOpenAIExplicitAccountCredential401(statusCode, headers, responseBody) {
+			if authAccount.Type == AccountTypeOAuth && s.tokenCacheInvalidator != nil {
+				if err := s.tokenCacheInvalidator.InvalidateToken(ctx, authAccount); err != nil {
+					slog.Warn("oauth_401_invalidate_cache_failed", "account_id", authAccount.ID, "error", err)
+				}
+			}
+			s.handleAuthError(ctx, authAccount, "Authentication failed (401): account credentials rejected")
 			shouldDisable = true
 			break
 		}
@@ -1113,6 +1168,9 @@ func (s *RateLimitService) handle403(ctx context.Context, account *Account, upst
 		return false
 	}
 
+	if s.handleUpstreamBalance403(ctx, account, responseBody) {
+		return true
+	}
 	if account.Platform == PlatformAntigravity {
 		return s.handleAntigravity403(ctx, account, upstreamMsg, responseBody)
 	}
@@ -2027,7 +2085,15 @@ func parseOpenAIRateLimitResetTime(body []byte) *int64 {
 		return nil
 	}
 
-	errObj, ok := parsed["error"].(map[string]any)
+	errorValue, present := parsed["error"]
+	if !present && parsed["type"] == "response.failed" {
+		// HTTP 200 SSE failures carry the same quota error one level down.
+		// An explicit top-level error, including null or an unknown type, wins.
+		if response, ok := parsed["response"].(map[string]any); ok {
+			errorValue = response["error"]
+		}
+	}
+	errObj, ok := errorValue.(map[string]any)
 	if !ok {
 		return nil
 	}
@@ -2452,7 +2518,7 @@ func (s *RateLimitService) RecoverAccountState(ctx context.Context, accountID in
 
 	hasScopedGrokState := account.IsGrok() && !options.preserveGrokScopedBlocks &&
 		(hasGrokModelQuotaBlockForAccount(account.ID) || hasGrokTeamModelRateLimitForAccount(account))
-	if hasRecoverableRuntimeState(account) || hasScopedGrokState {
+	if (hasRecoverableRuntimeState(account) || hasScopedGrokState) && (!account.IsGrok() || !options.preserveGrokRuntimeState) {
 		if err := s.clearRateLimit(ctx, accountID, options.preserveGrokScopedBlocks && account.IsGrok()); err != nil {
 			return nil, err
 		}
@@ -2819,13 +2885,14 @@ const tempUnschedMessageMaxBytes = 2048
 // to fail the current attempt over to another account; the scheduler skips the
 // (account, model) pair via IsSchedulableForModelWithContext until the
 // cooldown expires, instead of re-selecting an account that can never serve
-// the model.
+// the model. A pool-mode account (without custom error codes) still fails the
+// current attempt over, but no cooldown is written: the pool may serve the model
+// again as soon as its members recover, so local state must not lock it out.
 func (s *RateLimitService) HandleUpstreamModelNotFound(ctx context.Context, account *Account, requestedModel string, statusCode int, responseBody []byte) bool {
 	if s == nil || account == nil || s.accountRepo == nil {
 		return false
 	}
-	// A pool relay owns its member/model availability, including when an
-	// account also has custom error-code handling configured.
+	// Pool-member model availability must not persist a local route cooldown.
 	if account.IsPoolMode() {
 		return false
 	}
@@ -2849,6 +2916,18 @@ func (s *RateLimitService) HandleUpstreamModelNotFound(ctx context.Context, acco
 		return false
 	}
 	if shouldSkipCodexPlanGatedImageModelCooldown(ctx, reason, requestedModel, modelKey) {
+		return true
+	}
+	if account.IsPoolMode() && !account.IsCustomErrorCodesEnabled() {
+		// Pool mode only skips the default cooldown. A temporary-unschedulable
+		// rule the admin configured explicitly still applies, matching the
+		// pool-mode branch of HandleUpstreamError.
+		ruleCtx := withTempUnschedulableModel(ctx, []string{requestedModel})
+		if tempUnschedRulesApply(account, statusCode, responseBody, tempUnschedulableModel(ruleCtx, nil)) &&
+			s.tryTempUnschedulable(ruleCtx, account, statusCode, responseBody) {
+			return true
+		}
+		slog.Info("upstream_model_not_found_pool_mode_cooldown_skipped", "account_id", account.ID, "model", modelKey, "reason", reason)
 		return true
 	}
 	resetAt := time.Now().Add(cooldown)
