@@ -1300,8 +1300,8 @@ export default {
         }
       },
       ignoreClientSystemPrompt: {
-        title: 'Ignore client system prompts',
-        hint: 'Off by default. Removes client system/developer messages and instructions while preserving user messages, tools, tool results and server-managed group prompts. Available for Claude and GPT groups only.'
+        title: 'Ignore client identity prompts',
+        hint: 'Off by default. Filters dedicated identity tags (identity, client_identity) and identity headings (such as ## Identity), including rewritten wording, with known Devin, Cursor and Kiro identity sentences as fallback. Preserves tool sections, tool rules and server-managed group prompts. Ambiguous mixed content stays unchanged. Available for Claude and GPT groups only.'
       },
       claudeCode: {
         title: 'Claude Code Client Restriction',

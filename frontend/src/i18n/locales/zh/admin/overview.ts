@@ -1297,8 +1297,8 @@ export default {
         }
       },
       ignoreClientSystemPrompt: {
-        title: '忽略客户端系统提示词',
-        hint: '默认关闭。开启后移除客户端的 system、developer 消息及 instructions；保留用户消息、工具定义、工具结果和本站配置的分组提示词。仅适用于 Claude 和 GPT 分组。'
+        title: '忽略客户端身份提示词',
+        hint: '默认关闭。优先按独立身份标签（如 identity、client_identity）和身份标题（如 ## Identity、## 身份设定）过滤，兼容区块内文案改写，并识别已知 Devin、Cursor、Kiro 身份句。保留工具区块、工具规则及本站分组提示词；无法明确分隔的混合内容保持原样。仅适用于 Claude 和 GPT 分组。'
       },
       claudeCode: {
         title: 'Claude Code 客户端限制',

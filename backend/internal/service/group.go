@@ -82,7 +82,7 @@ type Group struct {
 
 	// Claude Code 客户端限制
 	ClaudeCodeOnly           bool
-	IgnoreClientSystemPrompt bool // 忽略客户端系统提示词（仅 OpenAI/Anthropic 分组）
+	IgnoreClientSystemPrompt bool // 仅过滤已识别的客户端身份声明，保留工具规则（OpenAI/Anthropic）
 	FallbackGroupID          *int64
 	// 无效请求兜底分组（仅 anthropic 平台使用）
 	FallbackGroupIDOnInvalidRequest *int64
