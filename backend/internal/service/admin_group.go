@@ -626,6 +626,7 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		AudioTTSPricePerMillionChars:    audioTTSPricePerMillionChars,
 		AudioSTTPricePerHour:            audioSTTPricePerHour,
 		ClaudeCodeOnly:                  input.ClaudeCodeOnly,
+		IgnoreClientSystemPrompt:        input.IgnoreClientSystemPrompt,
 		StreamOnly:                      input.StreamOnly,
 		CodexCLIOnly:                    input.CodexCLIOnly,
 		BlockSubagents:                  input.BlockSubagents,
@@ -652,6 +653,9 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		MaxReasoningEffort:          maxReasoningEffort,
 		MaxReasoningEffortOverLimit: maxReasoningEffortOverLimit,
 		ReasoningEffortMappings:     reasoningEffortMappings,
+	}
+	if group.Platform != PlatformOpenAI && group.Platform != PlatformAnthropic {
+		group.IgnoreClientSystemPrompt = false
 	}
 	sanitizeGroupMessagesDispatchFields(group)
 	sanitizeGroupOpenAIFast(group)
@@ -979,6 +983,9 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	if input.ClaudeCodeOnly != nil {
 		group.ClaudeCodeOnly = *input.ClaudeCodeOnly
 	}
+	if input.IgnoreClientSystemPrompt != nil {
+		group.IgnoreClientSystemPrompt = *input.IgnoreClientSystemPrompt
+	}
 	if input.StreamOnly != nil {
 		group.StreamOnly = *input.StreamOnly
 	}
@@ -1106,6 +1113,9 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 			return nil, infraerrors.Newf(http.StatusBadRequest, "INVALID_REASONING_EFFORT_MAPPING", "%v", err)
 		}
 		group.ReasoningEffortMappings = reasoningEffortMappings
+	}
+	if group.Platform != PlatformOpenAI && group.Platform != PlatformAnthropic {
+		group.IgnoreClientSystemPrompt = false
 	}
 	sanitizeGroupMessagesDispatchFields(group)
 	sanitizeGroupOpenAIFast(group)

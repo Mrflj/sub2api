@@ -229,6 +229,7 @@ type CreateGroupRequest struct {
 	AudioTtsPricePerMillionChars    *float64                      `json:"audio_tts_price_per_million_chars"`
 	AudioSttPricePerHour            *float64                      `json:"audio_stt_price_per_hour"`
 	ClaudeCodeOnly                  bool                          `json:"claude_code_only"`
+	IgnoreClientSystemPrompt        bool                          `json:"ignore_client_system_prompt"`
 	StreamOnly                      bool                          `json:"stream_only"`
 	CodexCLIOnly                    bool                          `json:"codex_cli_only"`
 	BlockSubagents                  bool                          `json:"block_subagents"`
@@ -312,6 +313,7 @@ type UpdateGroupRequest struct {
 	AudioTtsPricePerMillionChars    *float64                      `json:"audio_tts_price_per_million_chars"`
 	AudioSttPricePerHour            *float64                      `json:"audio_stt_price_per_hour"`
 	ClaudeCodeOnly                  *bool                         `json:"claude_code_only"`
+	IgnoreClientSystemPrompt        *bool                         `json:"ignore_client_system_prompt"`
 	StreamOnly                      *bool                         `json:"stream_only"`
 	CodexCLIOnly                    *bool                         `json:"codex_cli_only"`
 	BlockSubagents                  *bool                         `json:"block_subagents"`
@@ -733,6 +735,7 @@ func (h *GroupHandler) Create(c *gin.Context) {
 		AudioTTSPricePerMillionChars:    req.AudioTtsPricePerMillionChars,
 		AudioSTTPricePerHour:            req.AudioSttPricePerHour,
 		ClaudeCodeOnly:                  req.ClaudeCodeOnly,
+		IgnoreClientSystemPrompt:        req.IgnoreClientSystemPrompt,
 		StreamOnly:                      req.StreamOnly,
 		CodexCLIOnly:                    req.CodexCLIOnly,
 		BlockSubagents:                  req.BlockSubagents,
@@ -887,6 +890,7 @@ func (h *GroupHandler) Update(c *gin.Context) {
 		AudioTTSPricePerMillionChars:    req.AudioTtsPricePerMillionChars,
 		AudioSTTPricePerHour:            req.AudioSttPricePerHour,
 		ClaudeCodeOnly:                  req.ClaudeCodeOnly,
+		IgnoreClientSystemPrompt:        req.IgnoreClientSystemPrompt,
 		StreamOnly:                      req.StreamOnly,
 		CodexCLIOnly:                    req.CodexCLIOnly,
 		BlockSubagents:                  req.BlockSubagents,

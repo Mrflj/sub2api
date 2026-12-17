@@ -303,6 +303,7 @@ type CreateGroupInput struct {
 	AudioTTSPricePerMillionChars *float64
 	AudioSTTPricePerHour         *float64
 	ClaudeCodeOnly               bool   // 仅允许 Claude Code 客户端
+	IgnoreClientSystemPrompt     bool   // 忽略客户端系统提示词（仅 OpenAI/Anthropic 分组）
 	FallbackGroupID              *int64 // 降级分组 ID
 	// 无效请求兜底分组 ID（仅 anthropic 平台使用）
 	FallbackGroupIDOnInvalidRequest *int64
@@ -392,6 +393,7 @@ type UpdateGroupInput struct {
 	AudioTTSPricePerMillionChars *float64
 	AudioSTTPricePerHour         *float64
 	ClaudeCodeOnly               *bool  // 仅允许 Claude Code 客户端
+	IgnoreClientSystemPrompt     *bool  // 忽略客户端系统提示词（仅 OpenAI/Anthropic 分组）
 	FallbackGroupID              *int64 // 降级分组 ID
 	// 无效请求兜底分组 ID（仅 anthropic 平台使用）
 	FallbackGroupIDOnInvalidRequest *int64

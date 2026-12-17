@@ -208,6 +208,9 @@ func (Group) Fields() []ent.Field {
 		field.Bool("claude_code_only").
 			Default(false).
 			Comment("是否仅允许 Claude Code 客户端"),
+		field.Bool("ignore_client_system_prompt").
+			Default(false).
+			Comment("是否忽略客户端传入的系统提示词（仅 OpenAI/Anthropic 分组）"),
 		field.Int64("fallback_group_id").
 			Optional().
 			Nillable().

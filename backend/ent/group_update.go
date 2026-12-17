@@ -875,6 +875,20 @@ func (_u *GroupUpdate) SetNillableClaudeCodeOnly(v *bool) *GroupUpdate {
 	return _u
 }
 
+// SetIgnoreClientSystemPrompt sets the "ignore_client_system_prompt" field.
+func (_u *GroupUpdate) SetIgnoreClientSystemPrompt(v bool) *GroupUpdate {
+	_u.mutation.SetIgnoreClientSystemPrompt(v)
+	return _u
+}
+
+// SetNillableIgnoreClientSystemPrompt sets the "ignore_client_system_prompt" field if the given value is not nil.
+func (_u *GroupUpdate) SetNillableIgnoreClientSystemPrompt(v *bool) *GroupUpdate {
+	if v != nil {
+		_u.SetIgnoreClientSystemPrompt(*v)
+	}
+	return _u
+}
+
 // SetFallbackGroupID sets the "fallback_group_id" field.
 func (_u *GroupUpdate) SetFallbackGroupID(v int64) *GroupUpdate {
 	_u.mutation.ResetFallbackGroupID()
@@ -1935,6 +1949,9 @@ func (_u *GroupUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if value, ok := _u.mutation.ClaudeCodeOnly(); ok {
 		_spec.SetField(group.FieldClaudeCodeOnly, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.IgnoreClientSystemPrompt(); ok {
+		_spec.SetField(group.FieldIgnoreClientSystemPrompt, field.TypeBool, value)
 	}
 	if value, ok := _u.mutation.FallbackGroupID(); ok {
 		_spec.SetField(group.FieldFallbackGroupID, field.TypeInt64, value)
@@ -3212,6 +3229,20 @@ func (_u *GroupUpdateOne) SetNillableClaudeCodeOnly(v *bool) *GroupUpdateOne {
 	return _u
 }
 
+// SetIgnoreClientSystemPrompt sets the "ignore_client_system_prompt" field.
+func (_u *GroupUpdateOne) SetIgnoreClientSystemPrompt(v bool) *GroupUpdateOne {
+	_u.mutation.SetIgnoreClientSystemPrompt(v)
+	return _u
+}
+
+// SetNillableIgnoreClientSystemPrompt sets the "ignore_client_system_prompt" field if the given value is not nil.
+func (_u *GroupUpdateOne) SetNillableIgnoreClientSystemPrompt(v *bool) *GroupUpdateOne {
+	if v != nil {
+		_u.SetIgnoreClientSystemPrompt(*v)
+	}
+	return _u
+}
+
 // SetFallbackGroupID sets the "fallback_group_id" field.
 func (_u *GroupUpdateOne) SetFallbackGroupID(v int64) *GroupUpdateOne {
 	_u.mutation.ResetFallbackGroupID()
@@ -4302,6 +4333,9 @@ func (_u *GroupUpdateOne) sqlSave(ctx context.Context) (_node *Group, err error)
 	}
 	if value, ok := _u.mutation.ClaudeCodeOnly(); ok {
 		_spec.SetField(group.FieldClaudeCodeOnly, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.IgnoreClientSystemPrompt(); ok {
+		_spec.SetField(group.FieldIgnoreClientSystemPrompt, field.TypeBool, value)
 	}
 	if value, ok := _u.mutation.FallbackGroupID(); ok {
 		_spec.SetField(group.FieldFallbackGroupID, field.TypeInt64, value)

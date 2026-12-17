@@ -106,6 +106,8 @@ const (
 	FieldModelPricing = "model_pricing"
 	// FieldClaudeCodeOnly holds the string denoting the claude_code_only field in the database.
 	FieldClaudeCodeOnly = "claude_code_only"
+	// FieldIgnoreClientSystemPrompt holds the string denoting the ignore_client_system_prompt field in the database.
+	FieldIgnoreClientSystemPrompt = "ignore_client_system_prompt"
 	// FieldFallbackGroupID holds the string denoting the fallback_group_id field in the database.
 	FieldFallbackGroupID = "fallback_group_id"
 	// FieldFallbackGroupIDOnInvalidRequest holds the string denoting the fallback_group_id_on_invalid_request field in the database.
@@ -284,6 +286,7 @@ var Columns = []string{
 	FieldLongContextPricingEnabled,
 	FieldModelPricing,
 	FieldClaudeCodeOnly,
+	FieldIgnoreClientSystemPrompt,
 	FieldFallbackGroupID,
 	FieldFallbackGroupIDOnInvalidRequest,
 	FieldBlockSubagents,
@@ -418,6 +421,8 @@ var (
 	DefaultLongContextPricingEnabled bool
 	// DefaultClaudeCodeOnly holds the default value on creation for the "claude_code_only" field.
 	DefaultClaudeCodeOnly bool
+	// DefaultIgnoreClientSystemPrompt holds the default value on creation for the "ignore_client_system_prompt" field.
+	DefaultIgnoreClientSystemPrompt bool
 	// DefaultBlockSubagents holds the default value on creation for the "block_subagents" field.
 	DefaultBlockSubagents bool
 	// DefaultCodexCliOnly holds the default value on creation for the "codex_cli_only" field.
@@ -694,6 +699,11 @@ func ByLongContextPricingEnabled(opts ...sql.OrderTermOption) OrderOption {
 // ByClaudeCodeOnly orders the results by the claude_code_only field.
 func ByClaudeCodeOnly(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldClaudeCodeOnly, opts...).ToFunc()
+}
+
+// ByIgnoreClientSystemPrompt orders the results by the ignore_client_system_prompt field.
+func ByIgnoreClientSystemPrompt(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldIgnoreClientSystemPrompt, opts...).ToFunc()
 }
 
 // ByFallbackGroupID orders the results by the fallback_group_id field.

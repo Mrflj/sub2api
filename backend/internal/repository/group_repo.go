@@ -132,6 +132,7 @@ func createGroupRecord(ctx context.Context, client *dbent.Client, groupIn *servi
 		SetModelPricing(modelPricing).
 		SetDefaultValidityDays(groupIn.DefaultValidityDays).
 		SetClaudeCodeOnly(groupIn.ClaudeCodeOnly).
+		SetIgnoreClientSystemPrompt(groupIn.IgnoreClientSystemPrompt).
 		SetStreamOnly(groupIn.StreamOnly).
 		SetCodexCliOnly(groupIn.CodexCLIOnly).
 		SetBlockSubagents(groupIn.BlockSubagents).
@@ -325,6 +326,7 @@ func (r *groupRepository) Update(ctx context.Context, groupIn *service.Group) er
 		SetModelPricing(modelPricing).
 		SetDefaultValidityDays(groupIn.DefaultValidityDays).
 		SetClaudeCodeOnly(groupIn.ClaudeCodeOnly).
+		SetIgnoreClientSystemPrompt(groupIn.IgnoreClientSystemPrompt).
 		SetStreamOnly(groupIn.StreamOnly).
 		SetCodexCliOnly(groupIn.CodexCLIOnly).
 		SetBlockSubagents(groupIn.BlockSubagents).

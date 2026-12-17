@@ -156,6 +156,7 @@ func GroupFromServiceAdmin(g *service.Group) *AdminGroup {
 	}
 	out := &AdminGroup{
 		Group:                       groupFromServiceBase(g),
+		IgnoreClientSystemPrompt:    g.IgnoreClientSystemPrompt,
 		ForceOpenAIFast:             g.ForceOpenAIFast,
 		WebSearchAccountID:          g.WebSearchAccountID,
 		ForceOpenAIUltrafast:        g.ForceOpenAIUltrafast,

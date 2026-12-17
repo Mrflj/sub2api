@@ -138,6 +138,7 @@ func cloneGroupForDuplicate(source *Group, operationID string) *Group {
 		AudioTTSPricePerMillionChars:    cloneGroupValuePointer(source.AudioTTSPricePerMillionChars),
 		AudioSTTPricePerHour:            cloneGroupValuePointer(source.AudioSTTPricePerHour),
 		ClaudeCodeOnly:                  source.ClaudeCodeOnly,
+		IgnoreClientSystemPrompt:        source.IgnoreClientSystemPrompt,
 		StreamOnly:                      source.StreamOnly,
 		CodexCLIOnly:                    source.CodexCLIOnly,
 		BlockSubagents:                  source.BlockSubagents,

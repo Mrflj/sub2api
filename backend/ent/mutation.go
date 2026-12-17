@@ -22662,6 +22662,7 @@ type GroupMutation struct {
 	model_pricing                           *jsontext.Value
 	appendmodel_pricing                     jsontext.Value
 	claude_code_only                        *bool
+	ignore_client_system_prompt             *bool
 	fallback_group_id                       *int64
 	addfallback_group_id                    *int64
 	fallback_group_id_on_invalid_request    *int64
@@ -25158,6 +25159,42 @@ func (m *GroupMutation) ResetClaudeCodeOnly() {
 	m.claude_code_only = nil
 }
 
+// SetIgnoreClientSystemPrompt sets the "ignore_client_system_prompt" field.
+func (m *GroupMutation) SetIgnoreClientSystemPrompt(b bool) {
+	m.ignore_client_system_prompt = &b
+}
+
+// IgnoreClientSystemPrompt returns the value of the "ignore_client_system_prompt" field in the mutation.
+func (m *GroupMutation) IgnoreClientSystemPrompt() (r bool, exists bool) {
+	v := m.ignore_client_system_prompt
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldIgnoreClientSystemPrompt returns the old "ignore_client_system_prompt" field's value of the Group entity.
+// If the Group object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *GroupMutation) OldIgnoreClientSystemPrompt(ctx context.Context) (v bool, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldIgnoreClientSystemPrompt is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldIgnoreClientSystemPrompt requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldIgnoreClientSystemPrompt: %w", err)
+	}
+	return oldValue.IgnoreClientSystemPrompt, nil
+}
+
+// ResetIgnoreClientSystemPrompt resets all changes to the "ignore_client_system_prompt" field.
+func (m *GroupMutation) ResetIgnoreClientSystemPrompt() {
+	m.ignore_client_system_prompt = nil
+}
+
 // SetFallbackGroupID sets the "fallback_group_id" field.
 func (m *GroupMutation) SetFallbackGroupID(i int64) {
 	m.fallback_group_id = &i
@@ -26751,7 +26788,7 @@ func (m *GroupMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *GroupMutation) Fields() []string {
-	fields := make([]string, 0, 74)
+	fields := make([]string, 0, 75)
 	if m.created_at != nil {
 		fields = append(fields, group.FieldCreatedAt)
 	}
@@ -26886,6 +26923,9 @@ func (m *GroupMutation) Fields() []string {
 	}
 	if m.claude_code_only != nil {
 		fields = append(fields, group.FieldClaudeCodeOnly)
+	}
+	if m.ignore_client_system_prompt != nil {
+		fields = append(fields, group.FieldIgnoreClientSystemPrompt)
 	}
 	if m.fallback_group_id != nil {
 		fields = append(fields, group.FieldFallbackGroupID)
@@ -27072,6 +27112,8 @@ func (m *GroupMutation) Field(name string) (ent.Value, bool) {
 		return m.ModelPricing()
 	case group.FieldClaudeCodeOnly:
 		return m.ClaudeCodeOnly()
+	case group.FieldIgnoreClientSystemPrompt:
+		return m.IgnoreClientSystemPrompt()
 	case group.FieldFallbackGroupID:
 		return m.FallbackGroupID()
 	case group.FieldFallbackGroupIDOnInvalidRequest:
@@ -27229,6 +27271,8 @@ func (m *GroupMutation) OldField(ctx context.Context, name string) (ent.Value, e
 		return m.OldModelPricing(ctx)
 	case group.FieldClaudeCodeOnly:
 		return m.OldClaudeCodeOnly(ctx)
+	case group.FieldIgnoreClientSystemPrompt:
+		return m.OldIgnoreClientSystemPrompt(ctx)
 	case group.FieldFallbackGroupID:
 		return m.OldFallbackGroupID(ctx)
 	case group.FieldFallbackGroupIDOnInvalidRequest:
@@ -27610,6 +27654,13 @@ func (m *GroupMutation) SetField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.SetClaudeCodeOnly(v)
+		return nil
+	case group.FieldIgnoreClientSystemPrompt:
+		v, ok := value.(bool)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetIgnoreClientSystemPrompt(v)
 		return nil
 	case group.FieldFallbackGroupID:
 		v, ok := value.(int64)
@@ -28471,6 +28522,9 @@ func (m *GroupMutation) ResetField(name string) error {
 		return nil
 	case group.FieldClaudeCodeOnly:
 		m.ResetClaudeCodeOnly()
+		return nil
+	case group.FieldIgnoreClientSystemPrompt:
+		m.ResetIgnoreClientSystemPrompt()
 		return nil
 	case group.FieldFallbackGroupID:
 		m.ResetFallbackGroupID()

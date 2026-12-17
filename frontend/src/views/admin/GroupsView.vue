@@ -1473,6 +1473,14 @@
         </div>
 
         <!-- Claude Code 客户端限制（仅 anthropic 平台） -->
+        <div v-if="['openai', 'anthropic'].includes(createForm.platform)" class="border-t pt-4" data-testid="create-ignore-client-system-prompt">
+          <label class="mb-1.5 block text-sm font-medium text-gray-700 dark:text-gray-300">
+            {{ t("admin.groups.ignoreClientSystemPrompt.title") }}
+          </label>
+          <Toggle v-model="createForm.ignore_client_system_prompt" />
+          <p class="input-hint">{{ t("admin.groups.ignoreClientSystemPrompt.hint") }}</p>
+        </div>
+
         <div v-if="createForm.platform === 'anthropic'" class="border-t pt-4">
           <div class="mb-1.5 flex items-center gap-1">
             <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
@@ -3206,6 +3214,14 @@
         </div>
 
         <!-- Claude Code 客户端限制（仅 anthropic 平台） -->
+        <div v-if="['openai', 'anthropic'].includes(editForm.platform)" class="border-t pt-4" data-testid="edit-ignore-client-system-prompt">
+          <label class="mb-1.5 block text-sm font-medium text-gray-700 dark:text-gray-300">
+            {{ t("admin.groups.ignoreClientSystemPrompt.title") }}
+          </label>
+          <Toggle v-model="editForm.ignore_client_system_prompt" />
+          <p class="input-hint">{{ t("admin.groups.ignoreClientSystemPrompt.hint") }}</p>
+        </div>
+
         <div v-if="editForm.platform === 'anthropic'" class="border-t pt-4">
           <div class="mb-1.5 flex items-center gap-1">
             <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
@@ -5244,6 +5260,7 @@ const createForm = reactive({
   profit_safety_buffer_percent: 0,
   // Claude Code 客户端限制（仅 anthropic 平台使用）
   claude_code_only: false,
+  ignore_client_system_prompt: false,
   fallback_group_id: null as number | null,
   fallback_group_id_on_invalid_request: null as number | null,
   // OpenAI Messages 调度配置（仅 openai 平台使用）
@@ -5618,6 +5635,7 @@ const editForm = reactive({
   profit_safety_buffer_percent: 0,
   // Claude Code 客户端限制（仅 anthropic 平台使用）
   claude_code_only: false,
+  ignore_client_system_prompt: false,
   fallback_group_id: null as number | null,
   fallback_group_id_on_invalid_request: null as number | null,
   // OpenAI Messages 调度配置（仅 openai 平台使用）
@@ -6103,6 +6121,7 @@ const closeCreateModal = () => {
   createForm.profit_min_margin_percent = 0;
   createForm.profit_safety_buffer_percent = 0;
   createForm.claude_code_only = false;
+  createForm.ignore_client_system_prompt = false;
   createForm.fallback_group_id = null;
   createForm.fallback_group_id_on_invalid_request = null;
   resetMessagesDispatchFormState(createForm);
@@ -6213,6 +6232,7 @@ const handleCreateGroup = async () => {
     // 构建请求数据，包含模型路由配置
     const requestData = {
       ...createGroupForm,
+      ignore_client_system_prompt: ["openai", "anthropic"].includes(createForm.platform) && createForm.ignore_client_system_prompt,
       force_openai_fast: normalizeGroupOpenAIFast(
         createForm.platform,
         createForm.force_openai_fast,
@@ -6416,6 +6436,7 @@ const handleEdit = async (group: AdminGroup) => {
     group.profit_safety_buffer ?? 0,
   );
   editForm.claude_code_only = group.claude_code_only || false;
+  editForm.ignore_client_system_prompt = group.ignore_client_system_prompt ?? false;
   editForm.fallback_group_id = group.fallback_group_id;
   editForm.fallback_group_id_on_invalid_request =
     group.fallback_group_id_on_invalid_request;
@@ -6574,6 +6595,7 @@ const handleUpdateGroup = async () => {
     // 转换 fallback_group_id: null -> 0 (后端使用 0 表示清除)
     const payload = {
       ...editForm,
+      ignore_client_system_prompt: ["openai", "anthropic"].includes(editForm.platform) && editForm.ignore_client_system_prompt,
       force_openai_fast: normalizeGroupOpenAIFast(
         editForm.platform,
         editForm.force_openai_fast,
@@ -7018,6 +7040,9 @@ watch(
 watch(
   () => createForm.platform,
   (newVal) => {
+    if (!["openai", "anthropic"].includes(newVal)) {
+      createForm.ignore_client_system_prompt = false;
+    }
     if (!["anthropic", "antigravity"].includes(newVal)) {
       createForm.fallback_group_id_on_invalid_request = null;
     }
@@ -7076,6 +7101,9 @@ watch(
 watch(
   () => editForm.platform,
   (newVal) => {
+    if (!["openai", "anthropic"].includes(newVal)) {
+      editForm.ignore_client_system_prompt = false;
+    }
     if (!["anthropic", "antigravity"].includes(newVal)) {
       editForm.fallback_group_id_on_invalid_request = null;
     }

@@ -1299,6 +1299,10 @@ export default {
           detector: 'Detector'
         }
       },
+      ignoreClientSystemPrompt: {
+        title: 'Ignore client system prompts',
+        hint: 'Off by default. Removes client system/developer messages and instructions while preserving user messages, tools, tool results and server-managed group prompts. Available for Claude and GPT groups only.'
+      },
       claudeCode: {
         title: 'Claude Code Client Restriction',
         tooltip: 'When enabled, this group only allows official Claude Code clients. Non-Claude Code requests will be rejected or fallback to the specified group.',

@@ -1296,6 +1296,10 @@ export default {
           detector: '内置识别'
         }
       },
+      ignoreClientSystemPrompt: {
+        title: '忽略客户端系统提示词',
+        hint: '默认关闭。开启后移除客户端的 system、developer 消息及 instructions；保留用户消息、工具定义、工具结果和本站配置的分组提示词。仅适用于 Claude 和 GPT 分组。'
+      },
       claudeCode: {
         title: 'Claude Code 客户端限制',
         tooltip:

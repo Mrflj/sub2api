@@ -102,11 +102,18 @@ func (s *SettingService) SetGroupPrompt(ctx context.Context, id int64, config gr
 // passthrough ingress, using the group policy bound at the WS handshake.
 func applyOpenAIWSGroupPrompt(ctx context.Context, payload []byte, model string) ([]byte, error) {
 	prompt := groupprompt.FromContext(ctx).Prompt(model)
-	if prompt == "" {
+	if prompt == "" && !groupprompt.IgnoreClientSystemPromptFromContext(ctx) {
 		return payload, nil
 	}
 	if event := gjson.GetBytes(payload, "type").String(); event != "" && event != "response.create" {
 		return payload, nil
+	}
+	if groupprompt.IgnoreClientSystemPromptFromContext(ctx) {
+		var err error
+		payload, err = groupprompt.StripClientSystemPrompt(payload, "responses")
+		if err != nil {
+			return nil, err
+		}
 	}
 	return groupprompt.Prepend(payload, "responses", prompt)
 }
