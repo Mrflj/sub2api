@@ -41,6 +41,7 @@
                     t(`admin.settings.tabs.${tab.key}`)
                   }}</span>
                 </button>
+                <NewFeatureBadge v-if="tab.key === 'features'" class="settings-tab-badge" :notice-id="NEW_FEATURE_NOTICES.publicTransit" :user-id="authStore.user?.id" />
                 <NewFeatureBadge v-if="tab.key === 'features'" :notice-id="NEW_FEATURE_NOTICES.errorRequestInsights" :user-id="authStore.user?.id" class="settings-tab-badge" />
                 <NewFeatureBadge
                   v-if="tab.key === 'features'"
@@ -63,6 +64,18 @@
                 <NewFeatureBadge
                   v-if="tab.key === 'features'"
                   :notice-id="NEW_FEATURE_NOTICES.protocolFeatureSwitches"
+                  :user-id="authStore.user?.id"
+                  class="settings-tab-badge"
+                />
+                <NewFeatureBadge
+                  v-if="tab.key === 'features'"
+                  :notice-id="NEW_FEATURE_NOTICES.modelPlazaMode"
+                  :user-id="authStore.user?.id"
+                  class="settings-tab-badge"
+                />
+                <NewFeatureBadge
+                  v-if="tab.key === 'features' && form.model_plaza_mode === 'v2'"
+                  :notice-id="NEW_FEATURE_NOTICES.modelPlazaPerformance"
                   :user-id="authStore.user?.id"
                   class="settings-tab-badge"
                 />
@@ -7989,6 +8002,18 @@
           <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
             <h2 id="settings-section-features-model-plaza" tabindex="-1" class="text-lg font-semibold text-gray-900 dark:text-white">
               {{ t('admin.settings.features.modelPlaza.title') }}
+              <NewFeatureBadge
+                v-if="!form.model_plaza_enabled"
+                :notice-id="NEW_FEATURE_NOTICES.modelPlazaMode"
+                :user-id="authStore.user?.id"
+                class="ml-2 align-middle"
+              />
+              <NewFeatureBadge
+                v-if="!form.model_plaza_enabled && form.model_plaza_mode === 'v2'"
+                :notice-id="NEW_FEATURE_NOTICES.modelPlazaPerformance"
+                :user-id="authStore.user?.id"
+                class="ml-2 align-middle"
+              />
             </h2>
             <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
               {{ t('admin.settings.features.modelPlaza.description') }}
@@ -7997,14 +8022,59 @@
           <div class="space-y-5 p-6">
             <div class="flex items-center justify-between">
               <div>
-                <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
+                <label for="model-plaza-enabled" class="text-sm font-medium text-gray-700 dark:text-gray-300">
                   {{ t('admin.settings.features.modelPlaza.enabled') }}
                 </label>
                 <p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
                   {{ t('admin.settings.features.modelPlaza.enabledHint') }}
                 </p>
               </div>
-              <Toggle v-model="form.model_plaza_enabled" />
+              <Toggle id="model-plaza-enabled" v-model="form.model_plaza_enabled" />
+            </div>
+
+            <fieldset v-if="form.model_plaza_enabled" aria-describedby="model-plaza-mode-hint">
+              <legend class="flex items-center gap-2 text-sm font-medium text-gray-700 dark:text-gray-300">
+                {{ t('admin.settings.features.modelPlaza.mode') }}
+                <NewFeatureBadge :notice-id="NEW_FEATURE_NOTICES.modelPlazaMode" :user-id="authStore.user?.id" />
+              </legend>
+              <div class="mt-1.5 inline-flex w-full max-w-xl rounded-lg border border-gray-200 bg-gray-50 p-1 dark:border-dark-600 dark:bg-dark-900/40">
+                <button
+                  v-for="mode in modelPlazaModes"
+                  :key="mode"
+                  type="button"
+                  :aria-pressed="form.model_plaza_mode === mode"
+                  :data-testid="`settings-model-plaza-mode-${mode}`"
+                  class="inline-flex flex-1 items-center justify-center rounded-md px-3 py-2 text-sm font-medium transition"
+                  :class="form.model_plaza_mode === mode
+                    ? 'bg-white text-primary-700 shadow-sm dark:bg-dark-800 dark:text-primary-300'
+                    : 'text-gray-600 hover:text-gray-900 dark:text-dark-300 dark:hover:text-white'"
+                  @click="form.model_plaza_mode = mode"
+                >
+                  {{ t(`admin.settings.features.modelPlaza.mode${mode.toUpperCase()}`) }}
+                </button>
+              </div>
+              <p id="model-plaza-mode-hint" class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
+                {{ t(`admin.settings.features.modelPlaza.mode${form.model_plaza_mode.toUpperCase()}Hint`) }}
+              </p>
+            </fieldset>
+
+            <div v-if="form.model_plaza_enabled && form.model_plaza_mode === 'v2'" id="model-plaza-performance" class="flex items-center justify-between gap-4">
+              <div>
+                <div class="flex items-center gap-2">
+                  <label for="model-plaza-performance-enabled" class="text-sm font-medium text-gray-700 dark:text-gray-300">
+                    {{ t('admin.settings.features.modelPlaza.performance') }}
+                  </label>
+                  <NewFeatureBadge :notice-id="NEW_FEATURE_NOTICES.modelPlazaPerformance" :user-id="authStore.user?.id" />
+                </div>
+                <p id="model-plaza-performance-hint" class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                  {{ t('admin.settings.features.modelPlaza.performanceHint') }}
+                </p>
+              </div>
+              <Toggle
+                id="model-plaza-performance-enabled"
+                v-model="form.model_plaza_performance_enabled"
+                aria-describedby="model-plaza-performance-hint"
+              />
             </div>
 
             <div v-if="form.model_plaza_enabled" class="flex items-center justify-between">
@@ -8019,7 +8089,11 @@
               <Toggle v-model="form.model_plaza_require_auth" />
             </div>
 
-            <ModelPlazaCurrencySettings v-if="form.model_plaza_enabled" v-model="form.model_plaza_currency" />
+            <ModelPlazaCurrencySettings
+              v-if="form.model_plaza_enabled"
+              v-model="form.model_plaza_currency"
+              :mode="form.model_plaza_mode"
+            />
             <div v-if="form.model_plaza_enabled">
               <label for="plaza-exchange-rate" class="flex items-center gap-2 text-sm font-medium text-gray-700 dark:text-gray-300">
                 {{ t('admin.settings.features.modelPlaza.displayExchangeRate') }}
@@ -8043,6 +8117,22 @@
                 class="input font-mono text-sm"
               ></textarea>
             </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="flex items-start justify-between gap-4 border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+            <div>
+              <h2 class="text-lg font-semibold text-gray-900 dark:text-white">{{ t('admin.settings.features.publicTransit.title') }} <NewFeatureBadge :notice-id="NEW_FEATURE_NOTICES.publicTransit" :user-id="authStore.user?.id" /></h2>
+              <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">{{ t('admin.settings.features.publicTransit.description') }}</p>
+            </div>
+            <router-link to="/admin/public-transit" class="shrink-0 text-sm font-medium text-primary-600 hover:underline dark:text-primary-400">
+              {{ t('admin.settings.features.publicTransit.previewLink') }}
+            </router-link>
+          </div>
+          <div class="space-y-5 p-6">
+            <div class="flex items-center justify-between"><div><label class="text-sm font-medium">{{ t('admin.settings.features.publicTransit.apiEnabled') }}</label><p class="mt-0.5 text-xs text-gray-500">{{ t('admin.settings.features.publicTransit.apiEnabledHint') }}</p></div><Toggle v-model="form.public_transit_enabled" /></div>
+            <div class="flex items-center justify-between border-t border-gray-100 pt-5" :class="{ 'opacity-60': !form.public_transit_enabled }"><div><label class="text-sm font-medium">{{ t('admin.settings.features.publicTransit.pageEnabled') }}</label><p class="mt-0.5 text-xs text-gray-500">{{ t('admin.settings.features.publicTransit.pageEnabledHint') }}</p></div><Toggle v-model="form.public_transit_page_enabled" :disabled="!form.public_transit_enabled" /></div>
           </div>
         </div>
 
@@ -9932,6 +10022,7 @@ import type {
 import type {
   AdminGroup,
   LoginAgreementDocument,
+  ModelPlazaMode,
   NotifyEmailEntry,
   Proxy,
 } from "@/types";
@@ -10686,6 +10777,8 @@ type SettingsForm = Omit<
   channel_monitor_hide_throughput: boolean;
   channel_monitor_show_quota: boolean;
   channel_monitor_hide_user_ranking: boolean;
+  model_plaza_mode: ModelPlazaMode;
+  model_plaza_performance_enabled: boolean;
   smtp_password: string;
   resend_api_key: string;
   turnstile_secret_key: string;
@@ -10739,6 +10832,27 @@ const schedulingThresholdPlatforms = SCHEDULING_THRESHOLD_PLATFORMS;
 // made on the monitor page is not overwritten by this page's older copy.
 let loadedChannelMonitorMode: 'v1' | 'v2' | 'v3' = 'v1'
 const channelMonitorModes = ['v1', 'v2', 'v3'] as const
+const modelPlazaModes = ['v1', 'v2'] as const
+let loadedModelPlazaMode: ModelPlazaMode = 'v1'
+let loadedPlazaPerformance = false
+let loadedPlazaCurrency = defaultPlazaCurrencySettings()
+
+function applyModelPlazaSettings(settings: SystemSettings) {
+  loadedModelPlazaMode = settings.model_plaza_mode === 'v2' ? 'v2' : 'v1'
+  form.model_plaza_mode = loadedModelPlazaMode
+  loadedPlazaPerformance = settings.model_plaza_performance_enabled === true
+  form.model_plaza_performance_enabled = loadedPlazaPerformance
+  loadedPlazaCurrency = settings.model_plaza_currency ?? defaultPlazaCurrencySettings()
+}
+
+function plazaCurrencyForSave() {
+  const currency = form.model_plaza_currency
+  if (!currency || form.model_plaza_mode !== 'v2') return currency
+  // V2 只编辑实付价。切换前未保存的 V1 官方价草稿不能覆盖已保存的规则。
+  const { customer_currency, wallet_currency, wallet_unit_value } = currency
+  return { ...loadedPlazaCurrency, customer_currency, wallet_currency, wallet_unit_value }
+}
+
 // 平台限额表格的行：平台清单顺序中、已在归一化 map 里的平台（清单晚于设置加载时
 // 不渲染尚未归一化的平台，保持模板非空绑定）。
 function platformQuotaRows(map: DefaultPlatformQuotasMap | undefined): string[] {
@@ -11062,8 +11176,12 @@ const form = reactive<SettingsForm>({
   subscription_enabled: true,
   api_key_multi_group_enabled: true,
   api_key_group_quality_routing_enabled: false,
+  public_transit_enabled: false,
+  public_transit_page_enabled: false,
   // Model Plaza feature switches + description
   model_plaza_enabled: false,
+  model_plaza_mode: 'v1',
+  model_plaza_performance_enabled: false,
   model_plaza_require_auth: false,
   model_plaza_description: '',
   model_plaza_usd_to_cny_rate: 7,
@@ -12127,6 +12245,7 @@ async function loadSettings() {
         ? settings.channel_monitor_mode
         : "v1";
     loadedChannelMonitorMode = form.channel_monitor_mode;
+    applyModelPlazaSettings(settings);
     form.channel_monitor_hide_throughput = Boolean(
       settings.channel_monitor_hide_throughput
     );
@@ -12926,12 +13045,16 @@ async function saveSettings() {
       subscription_enabled: form.subscription_enabled,
       api_key_multi_group_enabled: form.api_key_multi_group_enabled,
       api_key_group_quality_routing_enabled: form.api_key_group_quality_routing_enabled,
+      public_transit_enabled: form.public_transit_enabled,
+      public_transit_page_enabled: form.public_transit_enabled && form.public_transit_page_enabled,
       // Model Plaza feature switches + description
       model_plaza_enabled: form.model_plaza_enabled,
+      model_plaza_mode:
+        form.model_plaza_mode === loadedModelPlazaMode ? undefined : form.model_plaza_mode,
       model_plaza_require_auth: form.model_plaza_require_auth,
       model_plaza_description: form.model_plaza_description,
       model_plaza_usd_to_cny_rate: form.model_plaza_usd_to_cny_rate,
-      model_plaza_currency: form.model_plaza_currency,
+      model_plaza_currency: plazaCurrencyForSave(),
       plugin_management_enabled: form.plugin_management_enabled,
       // Support tickets: blank category rows are dropped; the server trims and deduplicates.
       support_ticket_enabled: form.support_ticket_enabled,
@@ -12970,6 +13093,12 @@ async function saveSettings() {
       excel_bps_image_storage_entries: form.excel_bps_image_storage_entries,
       excel_bps_image_ttl_minutes: form.excel_bps_image_ttl_minutes,
     };
+
+    // Never publish a hidden V2 draft when saving V1 or disabling the plaza.
+    if (form.model_plaza_enabled && form.model_plaza_mode === 'v2' &&
+        form.model_plaza_performance_enabled !== loadedPlazaPerformance) {
+      payload.model_plaza_performance_enabled = form.model_plaza_performance_enabled;
+    }
 
     // 仅当 openai_fast_policy_settings 已成功从后端加载时才回写，
     // 否则省略整个字段，让后端保留既有规则（含默认值）。
@@ -13028,6 +13157,7 @@ async function saveSettings() {
     }
     Object.assign(authSourceDefaults, buildAuthSourceDefaultsState(updated));
     loadedChannelMonitorMode = form.channel_monitor_mode || 'v1';
+    applyModelPlazaSettings(updated);
     form.default_platform_quotas = normalizePlatformQuotasMap(updated.default_platform_quotas);
     form.account_scheduling_thresholds = normalizeAccountSchedulingThresholdsMap(
       updated.account_scheduling_thresholds,

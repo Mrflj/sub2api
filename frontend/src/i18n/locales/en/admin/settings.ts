@@ -124,11 +124,21 @@ export default {
             subscriptionOnly: 'The purchase page only offers subscription plans and the sidebar entry reads "Subscription"; balance top-up orders are rejected. Redeem codes, affiliate payouts and other balance credits are unaffected.',
           },
         },
+        publicTransit: {
+          title: 'Public Transit Export', description: 'Expose a standard public snapshot API and optional visual page.', configureLink: 'Open public data page', previewLink: 'Preview in admin', apiEnabled: 'Public data API', apiEnabledHint: 'Publishes group names, models, prices, cache hits and availability. Check display names before enabling.', pageEnabled: 'Public data page', pageEnabledHint: 'Expose /public/transit for visitors.'
+        },
         modelPlaza: {
           title: 'Model Plaza',
-          description: 'A public page showcasing available models and pricing by group. Disabled by default.',
+          description: 'Show available models and prices by group or by model. Disabled by default.',
           enabled: 'Enable Model Plaza',
           enabledHint: 'When enabled, an entry appears in the header and the page is reachable at /model-plaza.',
+          mode: 'Model Plaza version',
+          modeV1: 'V1 Group pricing',
+          modeV2: 'V2 Model catalog',
+          modeV1Hint: 'List available models and prices by group. This is the default.',
+          modeV2Hint: 'Browse by model and open a model to compare customer prices across groups.',
+          performance: 'Show group performance',
+          performanceHint: 'Applies only to Model Plaza V2. Visitors can see each model’s success rate, average time to first token (TTFT) and average response time over the last 24 hours for groups they can access. This includes anonymous visitors when sign-in is optional. Model Plaza controls visibility independently. Data comes from passive Channel Monitor V2/V3 statistics. No probes are sent.',
           requireAuth: 'Require sign-in to access',
           requireAuthHint: 'When on, anonymous visitors are redirected to the login page; when off, the page is public and anonymous visitors only see non-exclusive groups.',
           currencyHelp: 'These settings affect plaza display only. The default is 1 wallet credit = 1 USD, preserving existing USD price cards. Configure your own reference value; recharge and billing are unchanged.',

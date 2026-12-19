@@ -69,7 +69,7 @@ func (s *OpenAIGatewayService) forwardResponsesViaNativeAnthropic(
 		return nil, rejectGatewayRequest(c, writeResponsesError, err.Error(), err)
 	}
 	responsesReq.Model = upstreamModel
-	anthropicReq, err := apicompat.ResponsesToAnthropicRequestWithOptions(&responsesReq, apicompat.ResponsesToAnthropicOptions{StrictMedia: true, PreserveFileIDs: supportsDeepSeekFileIDs(account)})
+	anthropicReq, err := apicompat.ResponsesToAnthropicRequestWithOptions(&responsesReq, apicompat.ResponsesToAnthropicOptions{StrictMedia: true, NativeTarget: true, PreserveFileIDs: supportsDeepSeekFileIDs(account)})
 	if err != nil {
 		return nil, rejectGatewayRequest(c, writeResponsesError, err.Error(), fmt.Errorf("convert responses to anthropic: %w", err))
 	}
@@ -138,6 +138,10 @@ func (s *OpenAIGatewayService) forwardResponsesViaNativeAnthropic(
 		return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 	}
 
+	if len(anthropicReq.StopSeqs) > 0 {
+		c.Set(anthropicCompatStopsKey, anthropicReq.StopSeqs)
+		defer c.Set(anthropicCompatStopsKey, nil)
+	}
 	if clientStream {
 		return s.handleResponsesStreamingFromNativeAnthropic(resp, c, originalModel, billingModel, upstreamModel, reasoningEffort, startTime, clientToolMapping, account)
 	}
@@ -245,6 +249,7 @@ func (s *OpenAIGatewayService) handleResponsesBufferedFromNativeAnthropic(
 		return nil, fmt.Errorf("upstream stream ended without response")
 	}
 
+	streamStatus.finalizeEmptyCompletionUsage(&usage, nil)
 	normalizeAnthropicEventUsageForResponses(&apicompat.AnthropicStreamEvent{Message: finalResp}, usage)
 
 	if isClaude55SignedThinkingModel(upstreamModel) {
@@ -444,6 +449,7 @@ func (s *OpenAIGatewayService) handleResponsesStreamingFromNativeAnthropic(
 	// Finalize state machine（客户端已断开时仍推进，保证 usage 汇总完整；仅在
 	// 客户端仍连接时写出）。终态帧与逐事件路径一致过工具名反转与客户端工具还原，
 	// 避免流截断时终态帧携带改写后的工具名。
+	streamStatus.finalizeEmptyCompletionUsage(&usage, state)
 	if finalEvents := apicompat.FinalizeAnthropicResponsesStream(state); len(finalEvents) > 0 && !streamStatus.clientDisconnected {
 		wrote := false
 		for _, evt := range finalEvents {

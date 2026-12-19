@@ -124,11 +124,21 @@ export default {
             subscriptionOnly: '用户端购买页只保留订阅套餐，侧边栏入口显示为「订阅」，余额充值下单会被拒绝；兑换码、返利等余额入账不受影响。',
           },
         },
+        publicTransit: {
+          title: '公开资料出口', description: '开放标准公开快照接口，并可选开放可视化页面。', configureLink: '打开公开资料页面', previewLink: '在后台预览', apiEnabled: '公开资料接口', apiEnabledHint: '公开目录中的分组名称、模型、价格、缓存命中和可用性。启用前请检查公开名称。', pageEnabled: '公开资料页面', pageEnabledHint: '开放 /public/transit 给访客访问。'
+        },
         modelPlaza: {
           title: '模型广场',
-          description: '以分组为单位向访客展示可用模型与价格的公开页面。默认关闭。',
+          description: '展示可用模型和价格，支持按分组或按模型浏览。默认关闭。',
           enabled: '启用模型广场',
           enabledHint: '开启后顶栏显示入口，页面可通过 /model-plaza 独立访问。',
+          mode: '模型广场版本',
+          modeV1: 'V1 分组价目表',
+          modeV2: 'V2 模型比价',
+          modeV1Hint: '默认按分组列出可用模型和价格。',
+          modeV2Hint: '按模型浏览，点开模型可比较不同分组的实付价。',
+          performance: '展示分组性能',
+          performanceHint: '仅在模型广场 V2 生效。开启后，访客可查看该模型在可见分组中最近 24 小时的成功率、平均首字延迟和平均响应耗时。允许匿名访问时，未登录访客也能查看。权限由模型广场独立控制，仅使用渠道监控 V2/V3 的被动统计，不会发起主动探测。',
           requireAuth: '需要登录才可访问',
           requireAuthHint: '开启后未登录访问将跳转登录页；关闭则公开可见，匿名访客仅展示非专属分组。',
           currencyHelp: '以下仅控制广场展示。默认按 1 站内额度 = 1 USD 展示，适用于原有美元价卡；请按本站经营口径设置，不会改变充值或计费。',

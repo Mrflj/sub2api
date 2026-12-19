@@ -38,12 +38,17 @@ type BuildInfo struct {
 }
 
 // ProvidePricingService creates and initializes PricingService
-func ProvidePricingService(cfg *config.Config, remoteClient PricingRemoteClient) (*PricingService, error) {
+func ProvidePricingService(cfg *config.Config, remoteClient PricingRemoteClient, db *sql.DB) (*PricingService, error) {
 	svc := NewPricingService(cfg, remoteClient)
+	svc.catalog.db = db
+	if err := svc.refreshPriceCatalog(context.Background()); err != nil {
+		return nil, err
+	}
 	if err := svc.Initialize(); err != nil {
 		// Pricing service initialization failure should not block startup, use fallback prices
 		println("[Service] Warning: Pricing service initialization failed:", err.Error())
 	}
+	svc.startPriceCatalogWorker()
 	return svc, nil
 }
 
@@ -1183,7 +1188,9 @@ var ProviderSet = wire.NewSet(
 	NewGroupCapacityService,
 	NewChannelService,
 	wire.Bind(new(ChannelCacheInvalidator), new(*ChannelService)),
+	ProvidePublicTransitService,
 	NewModelPricingResolver,
+	NewModelPlazaPerformanceService,
 	NewModelPlazaService,
 	ProvideContentModerationService,
 	NewAffiliateService,
@@ -1246,6 +1253,26 @@ func (r *durableUsageBillingLanes) DeferUsageBillingCache(ctx context.Context, k
 		return retry.DeferUsageBillingCache(ctx, key)
 	}
 	return nil
+}
+
+// ProvidePublicTransitService wires the optional passive-monitor repository
+// without changing NewPublicTransitService's constructor contract.
+func ProvidePublicTransitService(
+	channelService *ChannelService,
+	monitorService *ChannelMonitorService,
+	settingService *SettingService,
+	paymentConfig *PaymentConfigService,
+	groupRepo GroupRepository,
+	usageRepo UsageLogRepository,
+	opsRepo OpsRepository,
+	monitorV2 *ChannelMonitorV2Service,
+) *PublicTransitService {
+	svc := NewPublicTransitService(channelService, monitorService, settingService, paymentConfig, groupRepo, usageRepo)
+	svc.SetChannelMonitorV2Service(monitorV2)
+	if passiveRepo, ok := any(opsRepo).(PublicTransitPassiveMonitorRepository); ok {
+		svc.SetPassiveMonitorRepository(passiveRepo)
+	}
+	return svc
 }
 
 // ProvideUserPlatformQuotaUsageFlusher 创建并启动 UserPlatformQuotaUsageFlusher。

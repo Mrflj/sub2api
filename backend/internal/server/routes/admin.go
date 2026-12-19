@@ -41,6 +41,10 @@ func RegisterAdminRoutes(
 	admin.Use(h.Admin.Account.ScopedAdminKeyAccounts)
 	admin.Use(h.Admin.Account.InitialOAuthProxyGuard)
 	registerQQBotAdminRoutes(admin, h)
+	if h.Team != nil {
+		admin.GET("/users/:id/team-deposit-review", middleware.AdminOnly(), h.Team.PersonalTransferReview)
+		admin.POST("/users/:id/team-deposit-review", gin.HandlerFunc(stepUpAuth), middleware.AdminOnly(), h.Team.ChangePersonalTransferReview)
+	}
 	if h.Subsite != nil {
 		admin.GET("/collaboration/settings", h.Subsite.Settings)
 		admin.PUT("/collaboration/settings", gin.HandlerFunc(stepUpAuth), h.Subsite.SaveSettings)
@@ -1130,6 +1134,12 @@ func registerChannelRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	admin.POST("/providers/:id/profit-charges/sync", h.Admin.Channel.SyncProviderProfitCharges)
 	admin.GET("/providers/:id/profit-charges/sync/:job", h.Admin.Channel.ProviderProfitSyncStatus)
 	admin.GET("/upstream-operations/snapshot", h.Admin.Channel.UpstreamOperations)
+	catalog := admin.Group("/price-catalog")
+	catalog.GET("", h.Admin.Channel.PriceCatalog)
+	catalog.PUT("/source", h.Admin.Channel.ConfigurePriceCatalog)
+	catalog.PUT("/model", h.Admin.Channel.EditPriceCatalog)
+	catalog.POST("/preview", h.Admin.Channel.CheckPriceCatalog)
+	catalog.POST("/apply", h.Admin.Channel.ApplyPriceCatalog)
 	channels := admin.Group("/channels")
 	{
 		channels.GET("", h.Admin.Channel.List)

@@ -228,6 +228,8 @@ func (s *SettingService) InitializeDefaultSettings(ctx context.Context) error {
 
 		// Available channels feature (default disabled; opt-in)
 		SettingKeyAvailableChannelsEnabled: "false",
+		SettingKeyPublicTransitEnabled:     "false",
+		SettingKeyPublicTransitPageEnabled: "false",
 
 		// Pelican showcase (default disabled; opt-in). A missing config means the defaults.
 		SettingKeyPelicanShowcaseEnabled: "false",
@@ -237,11 +239,13 @@ func (s *SettingService) InitializeDefaultSettings(ctx context.Context) error {
 		SettingKeyAPIKeyMultiGroupEnabled: "true",
 
 		// Model plaza feature (default disabled; opt-in, public unless require_auth)
-		SettingKeyModelPlazaEnabled:       "false",
-		SettingKeyModelPlazaRequireAuth:   "false",
-		SettingKeyModelPlazaDescription:   "",
-		SettingKeyModelPlazaUSDToCNYRate:  strconv.FormatFloat(defaultModelPlazaUSDToCNYRate, 'f', -1, 64),
-		SettingKeyPluginManagementEnabled: "false",
+		SettingKeyModelPlazaEnabled:            "false",
+		SettingKeyModelPlazaMode:               ModelPlazaModeV1,
+		SettingKeyModelPlazaRequireAuth:        "false",
+		SettingKeyModelPlazaPerformanceEnabled: "false",
+		SettingKeyModelPlazaDescription:        "",
+		SettingKeyModelPlazaUSDToCNYRate:       strconv.FormatFloat(defaultModelPlazaUSDToCNYRate, 'f', -1, 64),
+		SettingKeyPluginManagementEnabled:      "false",
 
 		// Support tickets (default disabled; opt-in). A missing config means the defaults.
 		SettingKeySupportTicketEnabled: "false",
@@ -916,6 +920,8 @@ func (s *SettingService) parseSettings(settings map[string]string) *SystemSettin
 
 	// Available channels feature (default: disabled; strict true)
 	result.AvailableChannelsEnabled = settings[SettingKeyAvailableChannelsEnabled] == "true"
+	result.PublicTransitEnabled = settings[SettingKeyPublicTransitEnabled] == "true"
+	result.PublicTransitPageEnabled = publicTransitPageEnabledFromSettings(settings)
 
 	// Pelican showcase (default: disabled; strict true). A corrupt config is shown as the
 	// defaults so the admin page still loads; the runtime reader fails closed on it.
@@ -932,7 +938,9 @@ func (s *SettingService) parseSettings(settings map[string]string) *SystemSettin
 
 	// Model plaza feature (default: disabled; strict true)
 	result.ModelPlazaEnabled = settings[SettingKeyModelPlazaEnabled] == "true"
+	result.ModelPlazaMode = normalizeModelPlazaMode(settings[SettingKeyModelPlazaMode])
 	result.ModelPlazaRequireAuth = settings[SettingKeyModelPlazaRequireAuth] == "true"
+	result.ModelPlazaPerformanceEnabled = settings[SettingKeyModelPlazaPerformanceEnabled] == "true"
 	result.ModelPlazaDescription = settings[SettingKeyModelPlazaDescription]
 	result.ModelPlazaUSDToCNYRate = modelPlazaUSDToCNYRate(settings[SettingKeyModelPlazaUSDToCNYRate])
 	result.ModelPlazaCurrency = parseModelPlazaCurrency(settings[SettingKeyModelPlazaCurrency])
@@ -1245,6 +1253,10 @@ func isTrueSettingValue(value string) bool {
 	default:
 		return false
 	}
+}
+
+func publicTransitPageEnabledFromSettings(settings map[string]string) bool {
+	return settings[SettingKeyPublicTransitEnabled] == "true" && settings[SettingKeyPublicTransitPageEnabled] == "true"
 }
 
 func normalizeVisibleMethodSettingSource(method, source string, enabled bool) (string, error) {

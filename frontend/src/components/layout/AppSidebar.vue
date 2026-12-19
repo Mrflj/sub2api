@@ -130,6 +130,13 @@
 <span v-if="navBadge(item)" class="sidebar-nav-badge" :class="{ 'sidebar-nav-badge-collapsed': sidebarCollapsed }" data-testid="sidebar-nav-badge">{{ sidebarCollapsed ? '' : navBadgeText(item) }}</span>
               </router-link>
               <NewFeatureBadge
+                v-if="item.path === '/admin/announcements'"
+                :notice-id="NEW_FEATURE_NOTICES.announcementHeader"
+                :user-id="authStore.user?.id"
+                :compact="sidebarCollapsed"
+                :class="sidebarCollapsed ? 'absolute right-2 top-2 z-10' : 'absolute right-2 top-1/2 z-10 -translate-y-1/2'"
+              />
+              <NewFeatureBadge
                 v-if="item.path === '/admin/settings' && !sidebarCollapsed"
                 :notice-id="NEW_FEATURE_NOTICES.protocolFeatureSwitches"
                 :user-id="authStore.user?.id"
@@ -956,6 +963,7 @@ const adminNavItems = computed((): NavItem[] => {
       hideInSimpleMode: true,
       expandOnly: true,
       children: [
+        { path: '/admin/price-catalog', label: t('priceCatalog.title'), icon: PriceTagIcon, noticeId: NEW_FEATURE_NOTICES.globalPriceCatalog },
         { path: '/admin/channels/pricing', label: t('nav.channelPricing'), icon: PriceTagIcon },
         { path: '/admin/channels/monitor', label: t('nav.channelMonitor'), icon: SignalIcon, featureFlag: flagChannelMonitor },
       ],

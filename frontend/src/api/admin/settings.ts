@@ -11,6 +11,7 @@ import type {
   CustomEndpoint,
   CustomMenuItem,
   LoginAgreementDocument,
+  ModelPlazaMode,
   NotifyEmailEntry,
 } from "@/types";
 import type { RechargeBonusTier } from "@/utils/rechargeBonus";
@@ -814,9 +815,13 @@ export interface SystemSettings {
   subscription_enabled: boolean;
   api_key_multi_group_enabled?: boolean;
   api_key_group_quality_routing_enabled?: boolean;
+  public_transit_enabled: boolean;
+  public_transit_page_enabled: boolean;
 
   // Model Plaza feature switches + description
   model_plaza_enabled: boolean;
+  model_plaza_mode?: ModelPlazaMode;
+  model_plaza_performance_enabled?: boolean;
   model_plaza_require_auth: boolean;
   model_plaza_description: string;
   model_plaza_usd_to_cny_rate?: number;
@@ -1192,9 +1197,13 @@ export interface UpdateSettingsRequest {
   subscription_enabled?: boolean;
   api_key_multi_group_enabled?: boolean;
   api_key_group_quality_routing_enabled?: boolean;
+  public_transit_enabled?: boolean;
+  public_transit_page_enabled?: boolean;
 
   // Model Plaza feature switches + description
   model_plaza_enabled?: boolean;
+  model_plaza_mode?: ModelPlazaMode;
+  model_plaza_performance_enabled?: boolean;
   model_plaza_require_auth?: boolean;
   model_plaza_description?: string;
   model_plaza_usd_to_cny_rate?: number;

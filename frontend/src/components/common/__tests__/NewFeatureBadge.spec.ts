@@ -23,6 +23,8 @@ describe('NewFeatureBadge', () => {
 
 
   it.each([
+    ['Global model price catalog', NEW_FEATURE_NOTICES.globalPriceCatalog],
+    ['Public transit export', NEW_FEATURE_NOTICES.publicTransit],
     ['Codex video reads', NEW_FEATURE_NOTICES.codexVideoReadBridge],
     ['Codex video audio', NEW_FEATURE_NOTICES.codexVideoReadAudio],
     ['company teams and white label subsites', NEW_FEATURE_NOTICES.companyCollaboration],
@@ -52,6 +54,8 @@ describe('NewFeatureBadge', () => {
     ['admin key full access', NEW_FEATURE_NOTICES.adminKeyFullAccess],
     ['cross-platform gateway accounts', NEW_FEATURE_NOTICES.crossPlatformGatewayAccounts],
     ['model plaza currency', NEW_FEATURE_NOTICES.modelPlazaCurrency],
+    ['model plaza version selector', NEW_FEATURE_NOTICES.modelPlazaMode],
+    ['model plaza group performance', NEW_FEATURE_NOTICES.modelPlazaPerformance],
     ['image usage billing', NEW_FEATURE_NOTICES.imageUsageBilling],
     ['channel UltraFast pricing', NEW_FEATURE_NOTICES.channelUltrafastPricing],
     ['user live load', NEW_FEATURE_NOTICES.userLiveLoad],
@@ -109,6 +113,7 @@ describe('NewFeatureBadge', () => {
     ['team access requests', NEW_FEATURE_NOTICES.teamRequests],
     ['team activity', NEW_FEATURE_NOTICES.teamActivity],
     ['team reporting', NEW_FEATURE_NOTICES.teamReports],
+    ['team deposit review', NEW_FEATURE_NOTICES.teamDepositReview],
   ])('keeps %s dismissal shared and persistent across feature announcements', async (_feature, noticeId) => {
     const pinia = createPinia()
     setActivePinia(pinia)

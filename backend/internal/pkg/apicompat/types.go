@@ -41,7 +41,8 @@ type AnthropicRequest struct {
 
 // AnthropicOutputConfig controls output generation parameters.
 type AnthropicOutputConfig struct {
-	Effort string          `json:"effort,omitempty"` // "low" | "medium" | "high" | "max"
+	Effort string `json:"effort,omitempty"` // "low" | "medium" | "high" | "max"
+	// Format requests structured output: {"type":"json_schema","schema":{...}}.
 	Format json.RawMessage `json:"format,omitempty"`
 }
 
