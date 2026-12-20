@@ -73,3 +73,40 @@ func (h *SettingHandler) AcknowledgeMyKeyRisk(c *gin.Context) {
 	middleware.SetAuditAction(c, "user.key_risk.acknowledge")
 	response.Success(c, gin.H{"acknowledged": true})
 }
+
+func (h *SettingHandler) AddMyKeyRiskIPRule(c *gin.Context) {
+	user, ok := h.keyRiskOwner(c)
+	if !ok {
+		return
+	}
+	eventID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	keyID, keyErr := strconv.ParseInt(c.Param("key_id"), 10, 64)
+	var req struct {
+		Generation int64  `json:"generation"`
+		IP         string `json:"ip"`
+		Action     string `json:"action"`
+		Confirm    bool   `json:"confirm"`
+	}
+	if err != nil || keyErr != nil || eventID <= 0 || keyID <= 0 || c.ShouldBindJSON(&req) != nil || req.Generation <= 0 || req.IP == "" || !req.Confirm || (req.Action != "whitelist" && req.Action != "blacklist") {
+		response.BadRequest(c, "Explicit confirmation, current generation, IP, and valid action required")
+		return
+	}
+	if h.keyRiskKeys == nil {
+		response.Error(c, 503, "API key service unavailable")
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
+	defer cancel()
+	key, err := h.keyRisk.AddObservedIPRule(ctx, user, eventID, req.Generation, keyID, req.IP, req.Action)
+	if errors.Is(err, sql.ErrNoRows) {
+		response.Error(c, 404, "Risk notice or observed IP unavailable; refresh records")
+		return
+	}
+	if err != nil {
+		response.Error(c, 503, "Unable to update API key IP rules")
+		return
+	}
+	h.keyRiskKeys.InvalidateAuthCacheByKey(ctx, key)
+	middleware.SetAuditAction(c, "user.key_risk.ip_"+req.Action)
+	response.Success(c, gin.H{"updated": true})
+}

@@ -50,6 +50,7 @@ func RegisterUserRoutes(
 			if h.Admin != nil && h.Admin.Setting != nil {
 				user.GET("/key-risks", h.Admin.Setting.GetMyKeyRisks)
 				user.POST("/key-risks/:id/acknowledge", h.Admin.Setting.AcknowledgeMyKeyRisk)
+				user.POST("/key-risks/:id/keys/:key_id/ip", h.Admin.Setting.AddMyKeyRiskIPRule)
 			}
 			if h.Admin != nil && h.Admin.PromptAudit != nil {
 				user.GET("/security/summary", h.Admin.PromptAudit.MyPenaltySummary)
