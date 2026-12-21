@@ -218,6 +218,11 @@ func reserveInflightBalanceCtx(
 	if estimate <= 0 {
 		return ctx, inflightNoop, nil
 	}
+	if teamRequest := service.TeamRequestFromContext(ctx); teamRequest != nil {
+		if err := teamRequest.EstimatePersonalCharge(ctx, apiKey.UserID, estimate); err != nil {
+			return ctx, inflightNoop, err
+		}
+	}
 	res, err := billing.ReserveInflightWithWait(ctx, apiKey, subscription, estimate, service.QuotaPlatform(ctx, apiKey))
 	if err != nil {
 		return ctx, inflightNoop, err

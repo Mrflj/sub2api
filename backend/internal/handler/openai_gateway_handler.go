@@ -1679,13 +1679,18 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					if failoverErr.ShouldReportAccountScheduleFailure() {
 						h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, nil), false, nil, err)
 					}
-					agentToolResult := service.OpenAIAgentToolResultContinuation(c.Request.Context())
 					agentPinnedRetry := failoverErr.IsOpenAIAgentPinnedRetry()
 					ownedToolRetry := service.OpenAIAgentOwnedToolResultContinuation(c.Request.Context()) &&
 						account.Type == service.AccountTypeAPIKey && account.IsPoolMode() &&
 						failoverErr.RetryableOnSameAccount && !failoverErr.RetryAfterOutput &&
 						account.IsPoolModeRetryableStatus(failoverErr.StatusCode)
-					if service.OpenAIAgentRecoveryNoReplay(c.Request.Context()) && !failoverErr.QuotaRejectedBeforeExecution && !agentPinnedRetry && !ownedToolRetry {
+					if service.OpenAIAgentRecoveryNoReplay(c.Request.Context()) && !failoverErr.QuotaRejectedBeforeExecution &&
+						!agentPinnedRetry && !ownedToolRetry && failoverErr.Reason != service.OpenAIToolResultPoolRejected {
+						reqLog.Warn("openai.failover_replay_blocked",
+							zap.Int64("account_id", account.ID),
+							zap.Int("upstream_status", failoverErr.StatusCode),
+							zap.Bool("tool_result", service.OpenAIAgentToolResultContinuation(c.Request.Context())),
+							zap.String("reason", string(failoverErr.Reason)))
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
 					}
@@ -5497,6 +5502,26 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
 		h.handleStreamingAwareError(c, http.StatusBadRequest, "invalid_request_error", message, streamStarted)
 		return
 	}
+	// Keep pool details and identifiers out of client-visible errors and
+	// passthrough rules. Ops retains the original rejection and status.
+	if failoverErr.Reason == service.OpenAIToolResultPoolRejected {
+		service.SetOpsUpstreamError(c, failoverErr.StatusCode, string(failoverErr.Reason), "")
+		h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "Service temporarily unavailable", streamStarted)
+		return
+	}
+	if failoverErr.Reason == service.OpenAIToolResultDeliveryUnknown || failoverErr.Reason == service.OpenAIToolResultRouteBound {
+		service.SetOpsUpstreamError(c, failoverErr.StatusCode, string(failoverErr.Reason), "")
+		message := "Tool result delivery could not be confirmed. Check the task state before continuing."
+		if failoverErr.Reason == service.OpenAIToolResultRouteBound {
+			message = "This tool result needs its original session. Keep the current history and try again later."
+		}
+		if !streamStarted && !c.Writer.Written() {
+			c.Header("X-Should-Retry", "false")
+		}
+		h.handleStreamingAwareErrorWithCode(c, http.StatusConflict, "conflict_error", string(failoverErr.Reason), message, streamStarted, true)
+		return
+	}
+
 	if failoverErr.Reason == service.OpenAIWalletExhaustedReason {
 		// A relay's wallet belongs to the operator, not the downstream user.
 		h.handleStreamingAwareError(c, http.StatusBadGateway, "upstream_error", "Upstream request failed", streamStarted)
