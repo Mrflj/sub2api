@@ -63,7 +63,7 @@ func (s *Service) UserNotices(ctx context.Context, user, before int64) ([]UserNo
 	for rows.Next() {
 		var n UserNotice
 		var names []string
-		if err = rows.Scan(&n.EventID, &n.Generation, &n.Rule, &n.State, pq.Array(&n.KeyIDs), pq.Array(&names), &n.IPs, &n.First, &n.Last, &n.AcknowledgedAt, &n.Attempts); err != nil {
+		if err = rows.Scan(&n.EventID, &n.Generation, &n.Rule, &n.State, pq.Array(&n.KeyIDs), pq.Array(&names), pq.Array(&n.IPs), &n.First, &n.Last, &n.AcknowledgedAt, &n.Attempts); err != nil {
 			return nil, err
 		}
 		n.Keys = []NamedIdentity{}
