@@ -168,6 +168,14 @@ func openAILossyTextHistoryItem(item gjson.Result) bool {
 		return false
 	}
 	kind := kindValue.String()
+	// Compaction checkpoints are opaque provider state, not a text-bearing
+	// history item. Converting one to a readable message would silently discard
+	// encrypted_content and can make a continued Responses turn see only the
+	// latest prompt. Keep the original wire intact so the normal continuation
+	// path can preserve or explicitly reject the checkpoint.
+	if (kind == "compaction" || kind == "compaction_summary") && strings.TrimSpace(item.Get("encrypted_content").String()) != "" {
+		return false
+	}
 	switch kind {
 	case "", "message", "reasoning", "agent_message", "compaction", "compaction_summary":
 	default:
