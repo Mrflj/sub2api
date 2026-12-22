@@ -1679,6 +1679,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					if failoverErr.ShouldReportAccountScheduleFailure() {
 						h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, nil), false, nil, err)
 					}
+					agentToolResult := service.OpenAIAgentToolResultContinuation(c.Request.Context())
 					agentPinnedRetry := failoverErr.IsOpenAIAgentPinnedRetry()
 					ownedToolRetry := service.OpenAIAgentOwnedToolResultContinuation(c.Request.Context()) &&
 						account.Type == service.AccountTypeAPIKey && account.IsPoolMode() &&
