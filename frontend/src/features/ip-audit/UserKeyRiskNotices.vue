@@ -38,6 +38,9 @@
             <p class="text-xs text-gray-500">{{ t('ipAudit.keyRisk.observedIPs') }}</p>
             <div v-for="ip in item.ips" :key="ip" class="flex flex-wrap items-center gap-2">
               <code>{{ ip }}</code>
+              <span v-if="item.ip_last_used_at?.[ip]" class="text-xs text-gray-500">
+                {{ t('ipAudit.keyRisk.latestUse') }}: {{ new Date(item.ip_last_used_at?.[ip] || '').toLocaleString() }}
+              </span>
               <template v-if="item.state === 'pending' && item.key_ids.length === 1">
                 <button class="btn btn-secondary btn-sm" :disabled="busy" @click="addIPRule(item, ip, 'blacklist')">{{ t('ipAudit.keyRisk.ipBlacklist') }}</button>
                 <button class="btn btn-secondary btn-sm" :disabled="busy" @click="addIPRule(item, ip, 'whitelist')">{{ t('ipAudit.keyRisk.ipWhitelist') }}</button>

@@ -10,6 +10,7 @@ export default {
     "keys": "Keys",
     "unnamed": "Unnamed or deleted",
     "observedIPs": "Observed source IPs for this key",
+    "latestUse": "Latest use",
     "ipBlacklist": "Block for this key",
     "ipWhitelist": "Allow for this key",
     "ipBlacklistConfirm": "Add {ip} to this key's blacklist? This affects only future requests using this key.",
