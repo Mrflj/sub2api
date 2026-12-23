@@ -5,6 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import IQTestModal from '../IQTestModal.vue'
 import TestModelSelect from '../TestModelSelect.vue'
+import { useAuthStore } from '@/stores/auth'
+import { useNewFeatureNoticeStore } from '@/stores/newFeatureNotices'
+import { NEW_FEATURE_NOTICES } from '@/constants/newFeatureNotices'
 import { apiClient } from '@/api/client'
 
 const { probeOpenAICodexState, getAvailableModels, getModelReasoning } = vi.hoisted(() => ({
@@ -88,6 +91,17 @@ describe('IQTestModal', () => {
     vi.restoreAllMocks()
   })
 
+  it('selects Ciallo in the question bank without generating a sample on selection', async () => {
+    const wrapper = mountModal()
+    const vm = wrapper.vm as any
+    expect(vm.questionOptions.some((option: { value: string }) => option.value === 'ciallo')).toBe(true)
+    vm.selectQuestion('ciallo')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="ciallo-panel"]').exists()).toBe(true)
+    expect(vi.mocked(global.fetch).mock.calls.filter(([url]) => String(url).includes('/pelican-test'))).toHaveLength(0)
+    wrapper.unmount()
+  })
+
   it('freezes one random question across samples and stores its version with the actual prompt', async () => {
     const question = { id: 'pelican-bicycle', version: 'svg-motion-v1', round_id: 'manual:00000000000000000000000000000000', source: 'builtin:svg-motion', prompt: 'Draw fixture', criteria: ['Fixture rubric'] }
     vi.spyOn(apiClient, 'get').mockResolvedValue({ data: { prompt: question.prompt, actual_prompt: 'Draw fixture\n\nHTML only', pelican_question: question } })
@@ -149,6 +163,29 @@ describe('IQTestModal', () => {
     await (wrapper.vm as any).startTest()
     expect(JSON.parse((global.fetch as any).mock.calls[0][1].body).model_id).toBe('gpt-6.1-sol')
     expect(getModelReasoning).toHaveBeenLastCalledWith(42, 'gpt-6.1-sol')
+    wrapper.unmount()
+  })
+
+  it('shows all Astra 6.3 levels and submits the selected effort, ignoring an old failure', async () => {
+    const levels = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']
+    let rejectOld!: (error: Error) => void
+    getModelReasoning.mockReturnValueOnce(new Promise((_, reject) => { rejectOld = reject }))
+      .mockResolvedValue({ supported_reasoning_levels: levels, default_reasoning_level: 'medium' })
+    getAvailableModels.mockResolvedValue([{ id: 'gpt-6.3-astra' }])
+    const wrapper = mountModal()
+    await flushPromises()
+    const vm = wrapper.vm as any
+    expect(getModelReasoning).toHaveBeenLastCalledWith(42, 'gpt-6.3-astra')
+    expect(vm.reasoningOptions.map((option: { value: string }) => option.value)).toEqual(levels)
+    expect(vm.reasoningEffort).toBe('medium')
+    vm.reasoningEffort = 'ultra'
+    rejectOld(new Error('stale response'))
+    await flushPromises()
+    expect(vm.reasoningLevels).toEqual(levels)
+    await vm.startTest()
+    expect(JSON.parse((global.fetch as any).mock.calls[0][1].body)).toMatchObject({
+      model_id: 'gpt-6.3-astra', reasoning_effort: 'ultra'
+    })
     wrapper.unmount()
   })
 
@@ -383,6 +420,45 @@ describe('IQTestModal state probe mode', () => {
     expect((wrapper.vm as any).testMode).toBe('question')
     expect(wrapper.find('[data-testid="probe-panel"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="probe-start"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('runs Persistent only on demand against the selected account, and keeps the notice dismissal independent', async () => {
+    const uid = 41
+    useAuthStore().user = { id: uid } as any
+    useNewFeatureNoticeStore().dismiss(uid, NEW_FEATURE_NOTICES.ciallo)
+    const post = vi.spyOn(apiClient, 'post').mockResolvedValue({ data: { verdict: 'rejected', http_status: 400, model: 'gpt-6.2-sol' } })
+    const wrapper = mountModal()
+    const tab = wrapper.get('[data-testid="mode-persistent"]')
+    const badge = wrapper.get('[data-testid="mode-persistent"] + [data-testid="new-feature-badge"]')
+    await badge.trigger('click')
+    expect(wrapper.find('[data-testid="persistent-panel"]').exists()).toBe(false)
+    await tab.trigger('click')
+    await wrapper.get('[data-testid="model-input-toggle"]').trigger('click')
+    await wrapper.get('[data-testid="manual-model-input"]').setValue('test-alias')
+    expect(post).not.toHaveBeenCalled()
+    await wrapper.get('[data-testid="persistent-start"]').trigger('click')
+    await flushPromises()
+    expect(post).toHaveBeenCalledWith('/admin/accounts/42/persistent-probe', { model_id: 'test-alias' }, expect.objectContaining({ signal: expect.any(AbortSignal) }))
+    expect(wrapper.get('[data-testid="persistent-verdict"]').text()).toContain('persistent.rejected')
+    expect(wrapper.get('[data-testid="persistent-panel"]').text()).toContain('gpt-6.2-sol')
+    await wrapper.get('[data-testid="manual-model-input"]').setValue('different-model')
+    expect(wrapper.find('[data-testid="persistent-verdict"]').exists()).toBe(false)
+    wrapper.unmount()
+    setActivePinia(createPinia())
+    expect(useNewFeatureNoticeStore().isDismissed(uid, NEW_FEATURE_NOTICES.ciallo)).toBe(true)
+    expect(useNewFeatureNoticeStore().isDismissed(uid, NEW_FEATURE_NOTICES.persistentProbe)).toBe(true)
+    expect(useNewFeatureNoticeStore().isDismissed(uid, 'future-iq-channel')).toBe(false)
+  })
+
+  it('never submits a Persistent probe for API-key accounts', async () => {
+    const post = vi.spyOn(apiClient, 'post')
+    const wrapper = mountModal({ type: 'apikey' })
+    await wrapper.get('[data-testid="mode-persistent"]').trigger('click')
+    const start = wrapper.get<HTMLButtonElement>('[data-testid="persistent-start"]')
+    expect(start.element.disabled).toBe(true)
+    await start.trigger('click')
+    expect(post).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 

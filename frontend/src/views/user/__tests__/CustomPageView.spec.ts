@@ -90,8 +90,7 @@ describe('custom page open button', () => {
     const { wrapper, button } = mountEmbed()
     expect(button.href).toBe(wrapper.get('iframe').attributes('src'))
     expect(button.href).toContain('user_id=7')
-    expect(new URL(button.href).searchParams.has('token')).toBe(false)
-    expect(button.href).not.toContain('test-token')
+    expect(new URL(button.href).searchParams.get('token')).toBe('test-token')
     expect(wrapper.get('iframe').attributes('referrerpolicy')).toBe('no-referrer')
     expect(button.target).toBe('_blank')
     expect(button.rel).toBe('noopener noreferrer')
@@ -120,12 +119,13 @@ describe('custom page open button', () => {
     expect(click(button, 0).defaultPrevented).toBe(false)
   })
 
-  it('keeps stale bearer credentials out of both iframe and new-window URLs', () => {
+  it('replaces stale credentials with the current token for the existing embedded-page integration', () => {
     appStore.cachedPublicSettings.custom_menu_items[0].url = 'https://example.com/docs?%74oken=stale-jwt&token=duplicate-jwt&section=help'
     const { wrapper, button } = mountEmbed()
     const frameUrl = wrapper.get('iframe').attributes('src')
     expect(button.href).toBe(frameUrl)
-    expect(frameUrl).not.toMatch(/stale-jwt|duplicate-jwt|test-token/)
+    expect(frameUrl).not.toMatch(/stale-jwt|duplicate-jwt/)
+    expect(new URL(frameUrl).searchParams.getAll('token')).toEqual(['test-token'])
     expect(new URL(frameUrl).searchParams.get('section')).toBe('help')
   })
 

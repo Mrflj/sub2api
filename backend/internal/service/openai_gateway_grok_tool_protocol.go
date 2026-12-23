@@ -126,9 +126,13 @@ func newResponsesClientToolStreamBody(
 	maxLineSize int,
 	timingContext ...context.Context,
 ) io.ReadCloser {
+	return newResponsesToolStream(source, mapping, nil, maxLineSize, timingContext...)
+}
+
+func newResponsesToolStream(source io.ReadCloser, mapping apicompat.ResponsesClientToolMapping, exec codexExecScopes, maxLineSize int, timingContext ...context.Context) io.ReadCloser {
 	reader, writer := io.Pipe()
 	body := &responsesClientToolStreamBody{PipeReader: reader, source: source}
-	go transformResponsesClientToolStream(source, writer, mapping, maxLineSize, timingContext...)
+	go transformResponsesClientToolStream(source, writer, mapping, exec, maxLineSize, timingContext...)
 	return body
 }
 
@@ -144,6 +148,7 @@ func transformResponsesClientToolStream(
 	source io.ReadCloser,
 	destination *io.PipeWriter,
 	mapping apicompat.ResponsesClientToolMapping,
+	exec codexExecScopes,
 	maxLineSize int,
 	timingContext ...context.Context,
 ) {
@@ -163,6 +168,8 @@ func transformResponsesClientToolStream(
 		documents.ctx = timingCtx
 	}
 	restorer := apicompat.NewResponsesClientToolStreamRestorer(mapping)
+	mapped := hasOpenAIResponsesClientToolMapping(mapping)
+	execStream := codexExecStream{scopes: exec, pending: make(map[int64]*codexExecCall)}
 	buffered := bufio.NewWriterSize(destination, 4*1024)
 	pendingFields := make([]string, 0, 2)
 	frameHadEventField := false
@@ -174,9 +181,9 @@ func transformResponsesClientToolStream(
 		}
 		return buffered.WriteByte('\n')
 	}
-	writePendingFields := func(payload []byte, includeNonEvent bool) error {
+	writePendingFields := func(payload []byte, fields []string) error {
 		eventType := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
-		for _, field := range pendingFields {
+		for _, field := range fields {
 			if _, isEvent := extractOpenAISSEEventLine(field); isEvent {
 				if eventType != "" {
 					if err := writeLine("event: " + eventType); err != nil {
@@ -187,15 +194,13 @@ func transformResponsesClientToolStream(
 				}
 				continue
 			}
-			if includeNonEvent {
-				if err := writeLine(field); err != nil {
-					return err
-				}
+			if err := writeLine(field); err != nil {
+				return err
 			}
 		}
 		return nil
 	}
-	writePayloads := func(payloads [][]byte) error {
+	writeNow := func(payloads [][]byte, fields []string) error {
 		for index, payload := range payloads {
 			if timingCtx != nil {
 				requesttiming.Stage(timingCtx, "tool_converted_first")
@@ -204,7 +209,7 @@ func transformResponsesClientToolStream(
 				}
 			}
 			if index == 0 {
-				if err := writePendingFields(payload, true); err != nil {
+				if err := writePendingFields(payload, fields); err != nil {
 					return err
 				}
 			} else if frameHadEventField {
@@ -225,13 +230,44 @@ func transformResponsesClientToolStream(
 		return buffered.Flush()
 	}
 
+	writeFrames := func(frames []codexExecFrame) error {
+		for _, frame := range frames {
+			if err := writeNow([][]byte{frame.payload}, frame.fields); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	writePayloads := func(payloads [][]byte) error {
+		if len(exec) == 0 {
+			return writeNow(payloads, pendingFields)
+		}
+		for i, payload := range payloads {
+			fields := pendingFields
+			if i > 0 {
+				fields = nil
+				if frameHadEventField {
+					fields = []string{"event: " + gjson.GetBytes(payload, "type").String()}
+				}
+			}
+			frames, err := execStream.restore(payload, fields)
+			if err != nil {
+				return err
+			}
+			if err := writeFrames(frames); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
 	for documents.Scan() {
 		line := documents.Text()
 		data, isData := extractOpenAISSEDataLine(line)
 		if isData {
 			payload := []byte(data)
 			payloads := [][]byte{payload}
-			if json.Valid(payload) {
+			if mapped && json.Valid(payload) {
 				var err error
 				payloads, _, err = restorer.RestoreEvent(payload)
 				if err != nil {
@@ -279,6 +315,11 @@ func transformResponsesClientToolStream(
 			frameHadEventField = true
 		}
 		pendingFields = append(pendingFields, line)
+	}
+
+	if err := writeFrames(execStream.drain()); err != nil {
+		_ = destination.CloseWithError(err)
+		return
 	}
 
 	for _, field := range pendingFields {

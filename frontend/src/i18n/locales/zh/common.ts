@@ -1,5 +1,7 @@
 export default {
   common: {
+    retry: '重试',
+    nativeCNPlatformsHint: 'MiMo、Doubao、Hunyuan 支持 API Key 和自定义 Chat Completions 地址。旧账号可在编辑中切换平台，保留模型映射；请核对目标分组。',
     qwenPlatformHint: 'Qwen 使用 OpenAI 兼容接口，按独立平台统计。已有 OpenAI 账号和分组不会自动迁移。',
     qwenCache: {
       title: 'Qwen 缓存与会话',
@@ -74,6 +76,7 @@ export default {
     more: '更多',
     close: '关闭',
     toggleMenu: '切换菜单',
+    yesterdaySiteRank: '昨日消费：全站第 {rank} 名',
     userMenu: '用户菜单',
     userId: '用户 ID',
     copyUserId: '复制用户 ID：{id}',
@@ -188,6 +191,20 @@ export default {
 
   // Navigation
   nav: {
+    customerWorkspace: '工作台',
+    customerSummary: {
+      balance: '余额',
+      today: '今日已用',
+      outstanding: '（待付款：{amount}）',
+      topUp: '充值',
+      usageButton: '用量',
+    },
+    customerTools: '接入与工具',
+    customerAccount: '充值与账单',
+    customerSupport: '账户与支持',
+    customerConnect: '接入中心',
+    customerBilling: '账单与兑换',
+
     dashboard: '仪表盘',
     announcements: '公告',
     apiKeys: 'API 密钥',
@@ -196,6 +213,7 @@ export default {
     redeem: '兑换',
     affiliate: '邀请返利',
     affiliateManagement: '邀请返利',
+    agentReseller: '代理商分润',
     affiliateInviteRecords: '邀请记录',
     affiliateRebateRecords: '返利记录',
     affiliateTransferRecords: '提取记录',
@@ -207,7 +225,6 @@ export default {
     modelPlaza: '模型广场',
     subscriptions: '订阅管理',
     accounts: '账号管理',
-    harvestFlow: '打票流程',
     plugins: '插件管理',
     proxies: 'IP管理',
     redeemCodes: '兑换码',
@@ -346,6 +363,13 @@ export default {
       completing: '正在完成注册...',
       completeRegistrationFailed: '注册失败，请检查邀请码后重试。'
     },
+    qq: {
+      signIn: '使用 QQ 登录',
+      callbackTitle: '正在完成 QQ 登录',
+      callbackProcessing: '正在验证 QQ 登录信息，请稍候…',
+      callbackHint: '如果页面未自动跳转，请返回登录页重试。',
+      callbackMissingToken: '登录凭证缺失，请重新使用 QQ 登录。',
+    },
     dingtalk: {
       signIn: '钉钉登录',
       callbackTitle: '正在完成钉钉登录',
@@ -421,6 +445,7 @@ export default {
       wechatNotConfigured: '微信登录尚未配置。'
     },
     linuxdoCallbackPageTitle: 'LinuxDo 登录回调',
+    qqCallbackPageTitle: 'QQ 登录回调',
     dingtalkCallbackPageTitle: '钉钉登录回调',
     dingtalkProviderName: '钉钉',
     oidcCallbackPageTitle: 'OIDC 登录回调',
@@ -462,6 +487,7 @@ export default {
     newPasswordPlaceholder: '输入新密码',
     confirmPassword: '确认密码',
     confirmPasswordPlaceholder: '再次输入新密码',
+    confirmRegisterPasswordPlaceholder: '再次输入密码',
     confirmPasswordRequired: '请确认您的密码',
     passwordsDoNotMatch: '两次输入的密码不一致',
     resetPassword: '重置密码',

@@ -64,6 +64,10 @@ describe('AppSidebar header styles', () => {
 })
 
 describe('AppSidebar subscription feature flag', () => {
+  it('shows card top-ups only when public settings explicitly enable Catfk', () => {
+    expect(componentSource).toMatch(/path: '\/catfk'[^\n]*featureFlag: \(\) => appStore\.cachedPublicSettings\?\.catfk_enabled === true/)
+  })
+
   it('gates the My Subscriptions entry behind the subscription public-settings flag', () => {
     expect(componentSource).toContain('const flagSubscription = makeSidebarFlag(FeatureFlags.subscription)')
     expect(componentSource).toMatch(/path: '\/subscriptions'[^\n]*featureFlag: flagSubscription/)
@@ -85,13 +89,14 @@ describe('AppSidebar smart operations group', () => {
   const smartOpsBlock = componentSource.match(/path: '\/admin\/smart-ops'[\s\S]*?\n {4}\] \},/)?.[0] ?? ''
   const pathsIn = (source: string) => [...source.matchAll(/path: '([^']+)'/g)].map(match => match[1])
 
-  it('nests request capture and the ticket harvest flow under 智能运维', () => {
+  it('keeps request capture and excludes retired operations pages', () => {
     expect(smartOpsBlock).not.toBe('')
     expect(smartOpsBlock).toMatch(/path: '\/admin\/request-captures'[^\n]*featureFlag: \(\) => adminSettingsStore\.requestCaptureEnabled/)
-    expect(smartOpsBlock).toContain("path: '/admin/harvest-flow'")
+    expect(smartOpsBlock).not.toContain("path: '/admin/harvest-flow'")
+    expect(smartOpsBlock).not.toContain("path: '/admin/token-guard'")
     // Each entry is declared once, so neither is still a top-level item.
     expect(componentSource.match(/path: '\/admin\/request-captures'/g)).toHaveLength(1)
-    expect(componentSource.match(/path: '\/admin\/harvest-flow'/g)).toHaveLength(1)
+    expect(componentSource.match(/path: '\/admin\/harvest-flow'/g)).toBeNull()
   })
 
   it('keeps the group in the same order as the 智能运维 tab bar', () => {
@@ -121,5 +126,15 @@ describe('AppSidebar new feature notices', () => {
     expect(componentSource).toContain("NEW_FEATURE_NOTICES.protocolFeatureSwitches")
     expect(componentSource).toContain("item.path === '/admin/settings'")
     expect(componentSource).toContain('<NewFeatureBadge')
+  })
+})
+
+describe('AppSidebar MCP entry', () => {
+  it('uses the MCP logo and shows the entry only when the deployment enables MCP', () => {
+    expect(componentSource).toContain("render: () => h(Icon, { name: 'mcp' })")
+    expect(componentSource).toContain('const flagMCP = makeSidebarFlag(FeatureFlags.mcp)')
+    expect(componentSource).toMatch(/path: '\/settings\/mcp'[^\n]*icon: MCPIcon, featureFlag: flagMCP/)
+    expect(componentSource).toMatch(/if \(flagMCP\(\)\) filtered\.push\(\{ path: '\/settings\/mcp'[^\n]*icon: MCPIcon/)
+    expect(componentSource).not.toMatch(/path: '\/settings\/mcp'[^\n]*PluginIcon/)
   })
 })

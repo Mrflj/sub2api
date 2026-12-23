@@ -1,4 +1,5 @@
 <template>
+  <div :aria-busy="loading || activeQueryLoading">
   <div ref="rootRef" v-if="showUsageWindows" :aria-busy="loading || activeQueryLoading">
     <ExcelBPSCredentialStatus :state="account.excel_bps_credential_state" />
     <!-- Anthropic OAuth and Setup Token accounts: fetch real usage data -->
@@ -41,6 +42,7 @@
         <div v-if="usageInfo.error" class="text-xs text-amber-600 dark:text-amber-400 truncate max-w-[200px]" :title="usageInfo.error">
           {{ usageInfo.error }}
         </div>
+        <NewFeatureBadge v-if="noticeUserId != null && (estimateWindowTotalCost(usageInfo.five_hour) != null || estimateWindowTotalCost(usageInfo.seven_day) != null)" :notice-id="NEW_FEATURE_NOTICES.claudeWindowCost" :user-id="noticeUserId" />
         <!-- 5h Window -->
         <UsageProgressBar
           v-if="usageInfo.five_hour"
@@ -48,15 +50,18 @@
           :utilization="usageInfo.five_hour.utilization"
           :resets-at="usageInfo.five_hour.resets_at"
           :window-stats="usageInfo.five_hour.window_stats"
+          :estimated-total-cost="estimateWindowTotalCost(usageInfo.five_hour)"
           color="indigo"
         />
 
-        <!-- 7d Window (OAuth only) -->
+        <!-- 7d Window (OAuth or Setup Token with passive samples) -->
         <UsageProgressBar
           v-if="usageInfo.seven_day"
           label="7d"
           :utilization="usageInfo.seven_day.utilization"
           :resets-at="usageInfo.seven_day.resets_at"
+          :window-stats="usageInfo.seven_day.window_stats"
+          :estimated-total-cost="estimateWindowTotalCost(usageInfo.seven_day)"
           color="emerald"
         />
 
@@ -228,6 +233,11 @@
 
     <!-- Antigravity OAuth accounts: fetch usage from API -->
     <template v-else-if="account.platform === 'antigravity' && account.type === 'oauth'">
+      <div v-if="todayStats" class="mb-1 text-[10px] text-gray-500 dark:text-gray-400">
+        {{ formatKeyRequests }} req · {{ formatKeyTokens }} ·
+        <span :title="t('usage.accountBilled')">A ${{ formatKeyCost }}</span>
+        <span v-if="todayStats.user_cost != null" :title="t('usage.userBilled')"> · U ${{ formatKeyUserCost }}</span>
+      </div>
       <!-- 账户类型徽章 -->
       <div v-if="antigravityTierLabel" class="mb-1 flex items-center gap-1">
         <span
@@ -288,14 +298,14 @@
         </div>
       </div>
 
-      <!-- Needs reauth (401) -->
+      <!-- Confirmed reauthorization requirement -->
       <div v-else-if="needsReauth" class="space-y-1">
         <span class="inline-block rounded px-1.5 py-0.5 text-[10px] font-medium bg-orange-100 text-orange-700 dark:bg-orange-900/40 dark:text-orange-300">
           {{ t('admin.accounts.needsReauth') }}
         </span>
       </div>
 
-      <!-- Degraded error (non-403, non-401) -->
+      <!-- Quota fetch status -->
       <div v-else-if="usageInfo?.error" class="space-y-1">
         <span class="inline-block rounded px-1.5 py-0.5 text-[10px] font-medium bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300">
           {{ usageErrorLabel }}
@@ -340,6 +350,7 @@
           v-if="antigravity3ProUsageFromAPI !== null"
           :label="t('admin.accounts.usageWindow.gemini3Pro')"
           :utilization="antigravity3ProUsageFromAPI.utilization"
+          precise-percent
           :resets-at="antigravity3ProUsageFromAPI.resetTime"
           color="indigo"
         />
@@ -349,6 +360,7 @@
           v-if="antigravity3FlashUsageFromAPI !== null"
           :label="t('admin.accounts.usageWindow.gemini3Flash')"
           :utilization="antigravity3FlashUsageFromAPI.utilization"
+          precise-percent
           :resets-at="antigravity3FlashUsageFromAPI.resetTime"
           color="emerald"
         />
@@ -358,6 +370,7 @@
           v-if="antigravity3ImageUsageFromAPI !== null"
           :label="t('admin.accounts.usageWindow.gemini3Image')"
           :utilization="antigravity3ImageUsageFromAPI.utilization"
+          precise-percent
           :resets-at="antigravity3ImageUsageFromAPI.resetTime"
           color="purple"
         />
@@ -367,6 +380,7 @@
           v-if="antigravityClaudeUsageFromAPI !== null"
           :label="t('admin.accounts.usageWindow.claude')"
           :utilization="antigravityClaudeUsageFromAPI.utilization"
+          precise-percent
           :resets-at="antigravityClaudeUsageFromAPI.resetTime"
           color="amber"
         />
@@ -692,8 +706,11 @@
     <AccountQuotaInfo v-if="account.platform === 'gemini' && !isGeminiThirdPartyApiKey" :account="account" />
     <!-- Key/Bedrock accounts: show today stats + optional quota bars -->
     <div v-else class="space-y-1">
+      <!-- 按 state 存在与否挂载（不再要求 eligible）：ollama_cloud 本体平台
+           不合格时后端也下发 state（带 eligible_reason），cell 负责展示可解释
+           提示；legacy 宿主平台仍是仅 eligible 下发，行为不变。 -->
       <OllamaCloudUsageCell
-        v-if="account.ollama_cloud_usage?.eligible"
+        v-if="account.ollama_cloud_usage"
         :account="account"
         @updated="handleOllamaCloudUsageUpdated"
       />
@@ -703,6 +720,11 @@
         v-else-if="account.opencode_go_usage?.eligible"
         :account="account"
         @updated="handleOpenCodeGoUsageUpdated"
+      />
+      <!-- Keep PR1070's local usage row; restore a single supported balance cell. -->
+      <CNProviderBalanceCell
+        v-if="account.platform === 'deepseek' && cnBalanceCellVisible && !account.ollama_cloud_usage?.eligible && !account.opencode_go_usage?.eligible"
+        :account="account"
       />
       <!-- Today stats row (requests, tokens, cost, user_cost) -->
       <div
@@ -762,14 +784,17 @@
 
       <!-- No data at all -->
       <div
-        v-if="!todayStats && !todayStatsLoading && !hasApiKeyQuota && !account.ollama_cloud_usage?.eligible && !account.opencode_go_usage?.eligible"
+        v-if="!todayStats && !todayStatsLoading && !hasApiKeyQuota && !(account.platform === 'deepseek' && cnBalanceCellVisible) && !account.ollama_cloud_usage && !account.opencode_go_usage?.eligible"
         class="text-xs text-gray-400"
       >-</div>
     </div>
   </div>
+  <AccountStatsReadStatus :stats="todayStats" :error="todayStatsError" :loading="todayStatsLoading" @retry="emit('retry-stats')" />
+  </div>
 </template>
 
 <script setup lang="ts">
+import AccountStatsReadStatus from './AccountStatsReadStatus.vue'
 import ExcelBPSCredentialStatus from './ExcelBPSCredentialStatus.vue'
 import { ref, computed, onMounted, onBeforeUnmount, onUnmounted, watch } from 'vue'
 import HelpTooltip from '@/components/common/HelpTooltip.vue'
@@ -778,7 +803,7 @@ import { NEW_FEATURE_NOTICES } from '@/constants/newFeatureNotices'
 import { useI18n } from 'vue-i18n'
 import { adminAPI } from '@/api/admin'
 import type { Account, AccountUsageInfo, GeminiCredentials, WindowStats } from '@/types'
-import { buildOpenAIUsageRefreshKey } from '@/utils/accountUsageRefresh'
+import { buildAccountUsageRefreshKey } from '@/utils/accountUsageRefresh'
 import { enqueueUsageRequest } from '@/utils/usageLoadQueue'
 import { formatCompactNumber, formatDateTime } from '@/utils/format'
 import { isOfficialGeminiBaseUrl } from '@/utils/geminiExplicitCache'
@@ -798,7 +823,7 @@ import {
 import OpenCodeGoUsageCell from './OpenCodeGoUsageCell.vue'
 
 // Module-level cache shared across all AccountUsageCell instances
-const _usageCache = new Map<number, { data: AccountUsageInfo; ts: number }>()
+const _usageCache = new Map<number, { data: AccountUsageInfo; ts: number; refreshKey: string }>()
 const USAGE_CACHE_TTL = 5 * 60 * 1000 // 5 minutes
 
 const props = withDefaults(
@@ -806,6 +831,7 @@ const props = withDefaults(
     account: Account
     noticeUserId?: number | null
     todayStats?: WindowStats | null
+    todayStatsError?: string | null
     todayStatsLoading?: boolean
     manualRefreshToken?: number
     batchedUsage?: AccountUsageInfo | null
@@ -826,6 +852,7 @@ const props = withDefaults(
 )
 
 const emit = defineEmits<{
+  'retry-stats': []
   'account-updated': [account: Account]
   'usage-loaded': [usage: AccountUsageInfo]
 }>()
@@ -871,7 +898,10 @@ const showUsageWindows = computed(() => {
   // Gemini: we can always compute local usage windows from DB logs (simulated quotas).
   // 第三方上游 API Key 没有模拟配额，按普通 Key 账号展示今日统计与额度进度条。
   if (props.account.platform === 'gemini') return !isGeminiThirdPartyApiKey.value
+  // DeepSeek keys use the same local usage row as OpenAI keys.
+  if (props.account.platform === 'deepseek' && props.account.type === 'apikey') return false
   // 多协议 API Key 供应商：apikey 账号也有滚动用量窗口（coding plan / 订阅）或余额，
+  if (props.account.platform === 'ollama_cloud' && props.account.type === 'apikey') return false
   // 由 CNProviderQuotaCell / CNProviderBalanceCell 自行探测与展示。
   if (isMultiProtocolApiKeyPlatform(props.account.platform)) {
     return true
@@ -895,6 +925,9 @@ const shouldFetchUsage = computed(() => {
   if (props.account.platform === 'openai') {
     return props.account.type === 'oauth'
   }
+  // ollama_cloud 与 CN 平台同构：/usage API 对 apikey 账号一律拒绝（后端只
+  // 支持 oauth/setup-token 查询）；Ollama Cloud 用量数据随账号 payload 下发、
+  // 由 OllamaCloudUsageCell 专用刷新端点更新——不拉取通用 /usage。
   return false
 })
 
@@ -957,12 +990,11 @@ const hasOpenAIQuotaObservation = computed(() => {
   return windows.some(window => window && !window.utilization_unknown)
 })
 
-const openAISevenDayEstimatedTotalCost = computed(() => {
-  const sevenDay = usageInfo.value?.seven_day
-  const utilization = sevenDay?.utilization
-  const currentCost = sevenDay?.window_stats?.cost
+function estimateWindowTotalCost(window?: AccountUsageInfo['seven_day']) {
+  const utilization = window?.utilization
+  const currentCost = window?.window_stats?.cost
   if (
-    sevenDay?.utilization_unknown ||
+    window?.utilization_unknown ||
     typeof utilization !== 'number' ||
     typeof currentCost !== 'number' ||
     !Number.isFinite(utilization) ||
@@ -975,9 +1007,13 @@ const openAISevenDayEstimatedTotalCost = computed(() => {
 
   const estimate = (currentCost * 100) / utilization
   return Number.isFinite(estimate) && estimate > 0 ? estimate : null
-})
+}
 
-const openAIUsageRefreshKey = computed(() => buildOpenAIUsageRefreshKey(props.account))
+const openAISevenDayEstimatedTotalCost = computed(() =>
+  estimateWindowTotalCost(usageInfo.value?.seven_day)
+)
+
+const usageRefreshKey = computed(() => buildAccountUsageRefreshKey(props.account))
 
 const shouldAutoLoadUsageOnMount = computed(() => {
   return shouldFetchUsage.value
@@ -1536,12 +1572,14 @@ const isForbidden = computed(() => !!usageInfo.value?.is_forbidden)
 const forbiddenType = computed(() => usageInfo.value?.forbidden_type || 'forbidden')
 const validationURL = computed(() => usageInfo.value?.validation_url || '')
 
-// 需要重新授权（401）
+// 已确认需要重新授权
 const needsReauth = computed(() => !!usageInfo.value?.needs_reauth)
 
-// 降级错误标签（rate_limited / network_error）
+// 配额查询错误标签
 const usageErrorLabel = computed(() => {
   const code = usageInfo.value?.error_code
+  if (code === 'access_token_expired') return t('admin.accounts.accessTokenExpired')
+  if (code === 'unauthenticated') return t('admin.accounts.usageAuthenticationFailed')
   if (code === 'rate_limited') return t('admin.accounts.rateLimited')
   return t('admin.accounts.usageError')
 })
@@ -1602,7 +1640,7 @@ const loadUsage = async (options?: { source?: 'passive' | 'active'; bypassCache?
   // Check cache
   if (!options?.bypassCache) {
     const cached = _usageCache.get(props.account.id)
-    if (cached && Date.now() - cached.ts < USAGE_CACHE_TTL) {
+    if (cached && cached.refreshKey === usageRefreshKey.value && Date.now() - cached.ts < USAGE_CACHE_TTL) {
       usageInfo.value = cached.data
       loading.value = false
       return
@@ -1611,6 +1649,7 @@ const loadUsage = async (options?: { source?: 'passive' | 'active'; bypassCache?
 
   loading.value = true
   error.value = null
+  const refreshKey = usageRefreshKey.value
 
   try {
 		const fetchFn = () => options?.source
@@ -1619,7 +1658,7 @@ const loadUsage = async (options?: { source?: 'passive' | 'active'; bypassCache?
     const result = await enqueueUsageRequest(props.account, fetchFn)
     if (!unmounted.value) {
       usageInfo.value = result
-      _usageCache.set(props.account.id, { data: result, ts: Date.now() })
+      _usageCache.set(props.account.id, { data: result, ts: Date.now(), refreshKey })
     }
   } catch (e: any) {
     if (!unmounted.value) {
@@ -1683,13 +1722,14 @@ const attachVisibilityObserver = () => {
 
 const loadActiveUsage = async () => {
   const accountID = props.account.id
+  const refreshKey = usageRefreshKey.value
   activeQueryLoading.value = true
   error.value = null
   try {
     const result = await adminAPI.accounts.getUsage(accountID, 'active', true)
     if (!unmounted.value && props.account.id === accountID) {
       usageInfo.value = result
-      _usageCache.set(accountID, { data: result, ts: Date.now() })
+      _usageCache.set(accountID, { data: result, ts: Date.now(), refreshKey })
     }
   } catch (e: any) {
     if (!unmounted.value && props.account.id === accountID) {
@@ -1863,17 +1903,17 @@ watch(
   { flush: 'post' }
 )
 
-watch(openAIUsageRefreshKey, (nextKey, prevKey) => {
+watch(usageRefreshKey, (nextKey, prevKey) => {
   if (!prevKey || nextKey === prevKey) return
-  if (props.account.platform !== 'openai' || props.account.type !== 'oauth') return
+  if (!shouldFetchUsage.value) return
 
   if (isBatchManaged.value) {
-    requestParentBatchUsage({ force: true })
+    requestParentBatchUsage(props.account.platform === 'openai' ? { force: true } : undefined)
     return
   }
 
   _usageCache.delete(props.account.id)
-  requestAutoLoad()
+  requestAutoLoad(isAnthropicOAuthOrSetupToken.value ? 'passive' : undefined)
 })
 
 watch(

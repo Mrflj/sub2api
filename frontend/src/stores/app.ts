@@ -373,7 +373,10 @@ export const useAppStore = defineStore('app', () => {
         available_channels_enabled: false,
         subscription_enabled: true,
         payment_balance_disabled: false,
+        public_transit_enabled: false,
+        public_transit_page_enabled: false,
         model_plaza_enabled: false,
+        model_plaza_mode: 'v1',
         model_plaza_require_auth: false,
         plugin_management_enabled: false,
         support_ticket_enabled: false,
@@ -381,11 +384,13 @@ export const useAppStore = defineStore('app', () => {
         risk_control_enabled: false,
         service_quota_enabled: false,
         affiliate_enabled: false,
+        agent_reseller_enabled: false,
         allow_user_view_error_requests: false,
         usage_show_long_context_badge: true,
         usage_show_cache_rate: true,
         usage_show_cache_rate_to_users: false,
         usage_show_upstream_response_model_to_users: false,
+        mcp_enabled: false,
       })
     }
 

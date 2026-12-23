@@ -24,6 +24,7 @@ const (
 // PaymentOrderExpiryService periodically expires timed-out payment orders.
 type PaymentOrderExpiryService struct {
 	paymentSvc *PaymentService
+	catfk      *CatfkService
 	interval   time.Duration
 	stopCh     chan struct{}
 	stopOnce   sync.Once
@@ -117,14 +118,32 @@ func (s *PaymentOrderExpiryService) runOnce() {
 		slog.Info("[PaymentOrderExpiry] recovered EasyPay orders", "count", recovered)
 	}
 
+	binanceCtx, binanceCancel := context.WithTimeout(context.Background(), expiryCheckTimeout)
+	_, binanceErr := s.paymentSvc.ReconcileBinancePaymentOrders(binanceCtx)
+	binanceCancel()
+	if binanceErr != nil {
+		slog.Warn("[PaymentOrderExpiry] failed to reconcile Binance UID orders", "error", binanceErr)
+	}
+	okxCtx, okxCancel := context.WithTimeout(context.Background(), expiryCheckTimeout)
+	_, okxErr := s.paymentSvc.ReconcileOKXPaymentOrders(okxCtx)
+	okxCancel()
+	if okxErr != nil {
+		slog.Warn("[PaymentOrderExpiry] failed to reconcile OKX UID orders", "error", okxErr)
+	}
+
 	expireCtx, cancel := context.WithTimeout(context.Background(), expiryCheckTimeout)
 	defer cancel()
 	expired, err := s.paymentSvc.ExpireTimedOutOrders(expireCtx)
 	if err != nil {
 		slog.Error("[PaymentOrderExpiry] failed to expire orders", "error", err)
-		return
-	}
-	if expired > 0 {
+	} else if expired > 0 {
 		slog.Info("[PaymentOrderExpiry] expired timed-out orders", "count", expired)
+	}
+	if s.catfk != nil {
+		ctx, stop := context.WithTimeout(context.Background(), 20*time.Second)
+		defer stop()
+		if err := s.catfk.reconcile(ctx); err != nil {
+			slog.Warn("[PaymentOrderExpiry] failed to reconcile Catfk orders", "error", err)
+		}
 	}
 }

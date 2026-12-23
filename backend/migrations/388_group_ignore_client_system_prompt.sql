@@ -1,0 +1,2 @@
+ALTER TABLE groups
+    ADD COLUMN IF NOT EXISTS ignore_client_system_prompt BOOLEAN NOT NULL DEFAULT FALSE;

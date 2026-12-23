@@ -27,7 +27,7 @@
           <div class="grid gap-3 sm:grid-cols-3">
             <label v-for="field in moneyFields" :key="field" class="block text-sm">
               <span class="mb-1 block">{{ t(`autoCredit.${field}`) }}</span>
-              <input v-model="form[field]" :name="field" type="text" inputmode="decimal" maxlength="16" autocomplete="off" class="input w-full" :disabled="busy || loading" :required="form.enabled" />
+              <input v-model="form[field]" :name="field" type="text" inputmode="decimal" maxlength="16" autocomplete="off" class="input w-full" :disabled="busy || loading" :required="form.enabled" @input="editedMoneyFields.add(field)" />
             </label>
           </div>
           <p class="text-xs text-gray-500 dark:text-gray-400">{{ t('autoCredit.precision') }}</p>
@@ -46,9 +46,9 @@
               <p class="font-semibold">#{{ entry.id }} · ${{ Number(entry.amount).toFixed(2) }}</p>
               <span :class="entry.status === 'pending' ? 'text-amber-700 dark:text-amber-300' : 'text-emerald-700 dark:text-emerald-300'">{{ t(`autoCredit.${entry.status}`) }}</span>
             </div>
-            <p class="mt-1 text-xs text-gray-500">{{ entry.created_at }} · {{ t('autoCredit.beforeAfter', { before: Number(entry.balance_before).toFixed(2), after: Number(entry.balance_after).toFixed(2) }) }}</p>
+            <p class="mt-1 text-xs text-gray-500">{{ formatDateTime(entry.created_at) }} · {{ t('autoCredit.beforeAfter', { before: Number(entry.balance_before).toFixed(2), after: Number(entry.balance_after).toFixed(2) }) }}</p>
             <p class="mt-2 break-words text-sm">{{ entry.note }}</p>
-            <p v-if="entry.settled_by" class="mt-1 text-xs text-gray-500">{{ t('autoCredit.collectedBy', { id: entry.settled_by }) }} · {{ entry.settled_at }}</p>
+            <p v-if="entry.settled_by" class="mt-1 text-xs text-gray-500">{{ t('autoCredit.collectedBy', { id: entry.settled_by }) }} · {{ formatDateTime(entry.settled_at) }}</p>
             <button v-if="entry.status === 'pending'" type="button" :data-testid="`settle-${entry.id}`" class="btn btn-secondary mt-3" :disabled="busy || loading" @click="requestSettlement(entry)">{{ t('autoCredit.settle') }}</button>
             <div v-if="confirming?.id === entry.id" ref="confirmationPanels" tabindex="-1" role="alertdialog" :aria-label="t('autoCredit.settle')" class="mt-3 rounded-xl border-2 border-amber-500 bg-amber-50 p-4 dark:bg-amber-950/40">
               <p>{{ t('autoCredit.confirmation', { id: entry.id, amount: Number(entry.amount).toFixed(2) }) }}</p>
@@ -74,6 +74,7 @@ import BaseDialog from '@/components/common/BaseDialog.vue'
 import NewFeatureBadge from '@/components/common/NewFeatureBadge.vue'
 import { NEW_FEATURE_NOTICES } from '@/constants/newFeatureNotices'
 import { useAuthStore } from '@/stores/auth'
+import { formatDateTime } from '@/utils/format'
 import { getAutoCredit, saveAutoCredit, settleAutoCredit, type AutoCreditEntry, type AutoCreditState, type CreditStatus } from '@/api/admin/autoCredit'
 import type { AdminUser } from '@/types'
 const props = defineProps<{ show: boolean; user: AdminUser | null }>()
@@ -84,6 +85,7 @@ const state = ref<AutoCreditState | null>(null)
 const status = ref<CreditStatus>('all')
 const statuses: CreditStatus[] = ['all', 'pending', 'settled']
 const moneyFields = ['threshold', 'amount', 'cap'] as const
+const editedMoneyFields = new Set<(typeof moneyFields)[number]>()
 const form = reactive({ enabled: false, notify_email: false, threshold: '', amount: '', cap: '' })
 const error = ref('')
 const loading = ref(false)
@@ -116,7 +118,13 @@ function apply(s: AutoCreditState) {
   state.value = s
   form.enabled = s.config.enabled
   form.notify_email = s.config.notify_email ?? false
-  for (const field of moneyFields) form[field] = s.config[field] ?? ''
+  for (const field of moneyFields) form[field] = s.config[field] == null ? '' : Number(s.config[field]).toFixed(2)
+  editedMoneyFields.clear()
+}
+function moneyValue(field: (typeof moneyFields)[number]) {
+  // Display rounding must not change saved amounts when only toggling settings.
+  if (!editedMoneyFields.has(field) && state.value) return state.value.config[field]
+  return form[field].trim() || null
 }
 async function load(older = false) {
   if (!props.show || !props.user || !auth.isAdmin) return
@@ -136,7 +144,7 @@ async function save() {
   busy.value = true; error.value = ''
   try {
     const s = await saveAutoCredit(props.user.id, { version: state.value.config.version, enabled: form.enabled, notify_email: form.notify_email,
-      threshold: form.threshold.trim() || null, amount: form.amount.trim() || null, cap: form.cap.trim() || null })
+      threshold: moneyValue('threshold'), amount: moneyValue('amount'), cap: moneyValue('cap') })
     if (current !== generation) return
     status.value = 'all'; confirming.value = null; apply(s); emit('success')
   } catch (e) { if (current === generation) error.value = message(e) }

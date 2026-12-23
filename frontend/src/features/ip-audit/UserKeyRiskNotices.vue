@@ -34,6 +34,19 @@
         <li v-for="item in items" :key="`${item.event_id}-${item.generation}`" class="rounded-lg border border-gray-200 bg-white p-3 dark:border-dark-600 dark:bg-dark-800">
           <p class="font-medium">{{ t(`ipAudit.keyRisk.${item.rule}`) }} · #{{ item.event_id }}</p>
           <div class="my-1 space-y-1 text-sm"><p class="text-xs text-gray-500">{{ t('ipAudit.keyRisk.keys') }}</p><div v-for="id in item.key_ids" :key="id"><RiskIdentity :id="id" :name="item.keys?.find(key => key.id === id)?.name" /></div><p v-if="!item.key_ids.length">—</p></div>
+          <div v-if="item.ips?.length" class="mt-2 space-y-2 text-sm" data-test="observed-ips">
+            <p class="text-xs text-gray-500">{{ t('ipAudit.keyRisk.observedIPs') }}</p>
+            <div v-for="ip in item.ips" :key="ip" class="flex flex-wrap items-center gap-2">
+              <code>{{ ip }}</code>
+              <span v-if="item.ip_last_used_at?.[ip]" class="text-xs text-gray-500">
+                {{ t('ipAudit.keyRisk.latestUse') }}: {{ new Date(item.ip_last_used_at?.[ip] || '').toLocaleString() }}
+              </span>
+              <template v-if="item.state === 'pending' && item.key_ids.length === 1">
+                <button class="btn btn-secondary btn-sm" :disabled="busy" @click="addIPRule(item, ip, 'blacklist')">{{ t('ipAudit.keyRisk.ipBlacklist') }}</button>
+                <button class="btn btn-secondary btn-sm" :disabled="busy" @click="addIPRule(item, ip, 'whitelist')">{{ t('ipAudit.keyRisk.ipWhitelist') }}</button>
+              </template>
+            </div>
+          </div>
           <p class="text-sm text-gray-500">{{ new Date(item.last_seen).toLocaleString() }} · {{ t('ipAudit.keyRisk.attempts', { count: item.attempts, max: item.max_reminders }) }}</p>
           <p v-if="item.acknowledged_at" class="mt-2 text-sm" role="status">{{ t('ipAudit.keyRisk.acknowledged') }} · {{ new Date(item.acknowledged_at).toLocaleString() }}</p>
           <p v-else-if="item.state !== 'pending'" class="mt-2 text-sm">{{ t(`ipAudit.keyRisk.${item.state}`) }}</p>
@@ -75,6 +88,18 @@ async function load(cursor: number) {
   busy.value = true; error.value = false; message.value = ''; confirming.value = null
   try { items.value = (await userKeyRiskApi.list(cursor)).items; before.value = cursor }
   catch { error.value = true }
+  finally { busy.value = false }
+}
+async function addIPRule(item: UserKeyRiskNotice, ip: string, action: 'whitelist' | 'blacklist') {
+  const prompt = action === 'whitelist' ? t('ipAudit.keyRisk.ipWhitelistConfirm') : t('ipAudit.keyRisk.ipBlacklistConfirm')
+  if (!window.confirm(prompt.replace('{ip}', ip))) return
+  if (busy.value || item.key_ids.length !== 1 || !item.ips.includes(ip)) return
+  busy.value = true; error.value = false; message.value = ''
+  try {
+    await userKeyRiskApi.addIPRule(item, item.key_ids[0]!, ip, action)
+    message.value = t('ipAudit.keyRisk.ipRuleSaved')
+    items.value = (await userKeyRiskApi.list(before.value)).items
+  } catch { error.value = true }
   finally { busy.value = false }
 }
 async function acknowledge(item: UserKeyRiskNotice) {

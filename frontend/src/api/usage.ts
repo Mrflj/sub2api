@@ -30,7 +30,16 @@ export interface PlatformDashboardStats {
   today_actual_cost: number
 }
 
+export interface PrivateUsageRank {
+  chart?: { top_percent: number; own_bin: number; bars: number[]; points: number[] }
+  group_id?: number
+  day: string
+  rank: number
+}
+
 export interface UserDashboardStats {
+  usage_discount_ranks?: PrivateUsageRank[]
+  yesterday_site_rank?: { day: string; rank: number }
   total_api_keys: number
   active_api_keys: number
   total_requests: number
@@ -257,8 +266,8 @@ export async function getById(id: number): Promise<UsageLog> {
  * Get user dashboard statistics
  * @returns Dashboard statistics for current user
  */
-export async function getDashboardStats(): Promise<UserDashboardStats> {
-  const { data } = await apiClient.get<UserDashboardStats>('/usage/dashboard/stats')
+export async function getDashboardStats(config: { signal?: AbortSignal } = {}): Promise<UserDashboardStats> {
+  const { data } = await apiClient.get<UserDashboardStats>('/usage/dashboard/stats', config)
   return data
 }
 
@@ -267,8 +276,8 @@ export async function getDashboardStats(): Promise<UserDashboardStats> {
  * @param params - Query parameters for filtering
  * @returns Usage trend data for current user
  */
-export async function getDashboardTrend(params?: TrendParams): Promise<TrendResponse> {
-  const { data } = await apiClient.get<TrendResponse>('/usage/dashboard/trend', { params })
+export async function getDashboardTrend(params?: TrendParams, config: { signal?: AbortSignal } = {}): Promise<TrendResponse> {
+  const { data } = await apiClient.get<TrendResponse>('/usage/dashboard/trend', { ...config, params })
   return data
 }
 
@@ -290,8 +299,8 @@ export async function getDashboardModels(params?: {
   billing_type?: number | null
   billing_mode?: string | null
   timezone?: string
-}): Promise<ModelStatsResponse> {
-  const { data } = await apiClient.get<ModelStatsResponse>('/usage/dashboard/models', { params })
+}, config: { signal?: AbortSignal } = {}): Promise<ModelStatsResponse> {
+  const { data } = await apiClient.get<ModelStatsResponse>('/usage/dashboard/models', { ...config, params })
   return data
 }
 
@@ -363,9 +372,11 @@ export async function getDashboardApiKeysUsage(
 }
 
 export async function listMyErrorRequests(
-  params: UserErrorListParams
+  params: UserErrorListParams,
+  config: { signal?: AbortSignal } = {}
 ): Promise<PaginatedResponse<UserErrorRequest>> {
   const { data } = await apiClient.get<PaginatedResponse<UserErrorRequest>>('/usage/errors', {
+    ...config,
     params
   })
   return data

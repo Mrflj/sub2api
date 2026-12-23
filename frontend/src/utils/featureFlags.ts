@@ -117,6 +117,11 @@ export const FeatureFlags = {
     mode: 'opt-out',
     label: 'Subscription',
   }),
+  publicTransit: defineFlag({
+    key: 'public_transit_page_enabled',
+    mode: 'opt-in',
+    label: 'Public Transit Page',
+  }),
   modelPlaza: defineFlag({
     key: 'model_plaza_enabled',
     mode: 'opt-in',
@@ -142,10 +147,21 @@ export const FeatureFlags = {
     mode: 'opt-in',
     label: 'Affiliate',
   }),
+  agentReseller: defineFlag({
+    key: 'agent_reseller_enabled',
+    mode: 'opt-in',
+    label: 'Agent Reseller',
+  }),
   supportTickets: defineFlag({
     key: 'support_ticket_enabled',
     mode: 'opt-in',
     label: 'Support Tickets',
+  }),
+  // Read-only: enabled by the deployment's MCP_PUBLIC_URL, not an admin toggle.
+  mcp: defineFlag({
+    key: 'mcp_enabled',
+    mode: 'opt-in',
+    label: 'MCP',
   }),
 } as const
 

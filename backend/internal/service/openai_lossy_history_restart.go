@@ -22,6 +22,9 @@ func initialModel(r *openAIAgentRecoveryRequest, body []byte) string {
 // consumes a foreign response, grants tool provenance, or retries sent work.
 // Disabled by default; operators must explicitly accept loss of task context.
 func (s *OpenAIGatewayService) PrepareOpenAILossyHistoryRestart(ctx context.Context, c *gin.Context, body []byte, session, model string) (context.Context, []byte, bool) {
+	if s.openAILegacyCompatibility() {
+		return ctx, body, false
+	}
 	if s == nil {
 		return ctx, body, false
 	}
@@ -49,6 +52,7 @@ func (s *OpenAIGatewayService) PrepareOpenAILossyHistoryRestart(ctx context.Cont
 	r := openAIAgentRecoveryFromContext(next)
 	r.omittedHistory, r.omittedSource = true, nil
 	r.inputDigest, r.replayControlsDigest = openAIAgentRecoveryInputDigest(clean), openAI409ControlsDigest(clean)
+	r.controlFingerprints = openAI409FingerprintControls(clean)
 	return next, clean, true
 }
 
@@ -164,6 +168,14 @@ func openAILossyTextHistoryItem(item gjson.Result) bool {
 		return false
 	}
 	kind := kindValue.String()
+	// Compaction checkpoints are opaque provider state, not a text-bearing
+	// history item. Converting one to a readable message would silently discard
+	// encrypted_content and can make a continued Responses turn see only the
+	// latest prompt. Keep the original wire intact so the normal continuation
+	// path can preserve or explicitly reject the checkpoint.
+	if (kind == "compaction" || kind == "compaction_summary") && strings.TrimSpace(item.Get("encrypted_content").String()) != "" {
+		return false
+	}
 	switch kind {
 	case "", "message", "reasoning", "agent_message", "compaction", "compaction_summary":
 	default:
@@ -237,6 +249,44 @@ func openAILossyHasOpaqueField(value gjson.Result, depth int) bool {
 	return opaque
 }
 
+// Additional declarations are persistent protocol state, not messages or
+// execution evidence. Preserve only self-contained function schemas already
+// accepted by the portable-tools policy. Unknown extensions stay unsupported.
+func openAIWSPortableAdditionalTools(item gjson.Result) bool {
+	if !item.IsObject() || item.Get("type").String() != "additional_tools" ||
+		item.Get("role").Type != gjson.String || item.Get("role").String() != "developer" ||
+		!item.Get("tools").IsArray() || openAILossyHasOpaqueField(item, 0) ||
+		!openAIWSReplayToolsPortable(item.Get("tools")) {
+		return false
+	}
+	valid := true
+	item.ForEach(func(key, value gjson.Result) bool {
+		switch key.String() {
+		case "type", "role", "tools":
+		case "id":
+			valid = value.Type == gjson.String || value.Type == gjson.Null
+		default:
+			valid = false
+		}
+		return valid
+	})
+	for _, tool := range item.Get("tools").Array() {
+		if tool.Get("name").Type != gjson.String {
+			return false
+		}
+		if value := tool.Get("description"); value.Exists() && value.Type != gjson.String && value.Type != gjson.Null {
+			return false
+		}
+		for _, field := range []string{"strict", "defer_loading"} {
+			value := tool.Get(field)
+			if value.Exists() && value.Type != gjson.True && value.Type != gjson.False && value.Type != gjson.Null {
+				return false
+			}
+		}
+	}
+	return valid
+}
+
 func projectOpenAIWSToolHistory(body []byte, label string) ([]byte, error) {
 	if !openAIWSCompletedToolInputs(body) {
 		return nil, openAIAgentRecoveryError("owner_conflict")
@@ -274,6 +324,11 @@ func projectOpenAIWSToolHistory(body []byte, label string) ([]byte, error) {
 			// retaining it grants no function/custom-call execution provenance.
 			input = append(input, json.RawMessage(item.Raw))
 		case "", "message":
+			input = append(input, json.RawMessage(item.Raw))
+		case "additional_tools":
+			if !openAIWSPortableAdditionalTools(item) {
+				return nil, openAIAgentRecoveryError("readable_history_unsupported")
+			}
 			input = append(input, json.RawMessage(item.Raw))
 		default:
 			return nil, openAIAgentRecoveryError("readable_history_unsupported")

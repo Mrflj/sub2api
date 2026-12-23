@@ -351,7 +351,7 @@ func TestNewConfiguredCodexModelDescriptorUsesProviderMetadataAndSafeFallback(t 
 	require.Equal(t, []string{"low", "medium", "high", "xhigh", "max", "ultra"}, effortsFromConfiguredCodexLevels(gpt56.SupportedReasoningLevels))
 	require.True(t, gpt56.SupportsParallelToolCalls)
 	require.True(t, gpt56.SupportVerbosity)
-	require.Equal(t, []string{"text"}, gpt56.InputModalities)
+	require.Equal(t, []string{"text", "image"}, gpt56.InputModalities)
 	require.Equal(t, int64(872_000), gpt56.MaxContextWindow)
 	require.Equal(t, configuredCodexTruncationPolicy{Mode: "tokens", Limit: 10_000}, gpt56.TruncationPolicy)
 	require.NotNil(t, gpt56.DefaultVerbosity)
@@ -652,7 +652,8 @@ func TestBuildCodexModelsManifestForGroupAdvertisesOfficialOpenAIResponsesImageI
 	models := decodeCodexManifestModels(t, body)
 	require.Len(t, models, 3)
 	for _, model := range models {
-		require.Equal(t, []any{"text", "image"}, model["input_modalities"], "%v", model["slug"])
+		require.Contains(t, model["input_modalities"], "text", "%v", model["slug"])
+		require.Contains(t, model["input_modalities"], "image", "%v", model["slug"])
 	}
 }
 
@@ -818,6 +819,9 @@ func TestBuildCodexModelsManifestForGroupUsesDeepSeekVisionCapabilities(t *testi
 		return account
 	}
 
+	customResponses := newAccount(1, PlatformCommandCode, "deepseek-v4.1-flash", nil)
+	customResponses.Credentials["api_base_urls"] = map[string]any{APIProtocolResponses: "https://example.test/v1"}
+
 	tests := []struct {
 		name       string
 		platform   string
@@ -837,6 +841,36 @@ func TestBuildCodexModelsManifestForGroupUsesDeepSeekVisionCapabilities(t *testi
 		{
 			name: "Composite DeepSeek alias", platform: PlatformComposite,
 			accounts:   []Account{newAccount(1, PlatformDeepseek, visionModel, nil)},
+			modalities: []any{"text", "image"},
+		},
+		{
+			name: "Command Code bare ID", platform: PlatformCommandCode,
+			accounts:   []Account{newAccount(1, PlatformCommandCode, "deepseek-v4.1-flash", nil)},
+			modalities: []any{"text", "image"},
+		},
+		{
+			name: "Composite Command Code mapping", platform: PlatformComposite,
+			accounts:   []Account{newAccount(1, PlatformCommandCode, "deepseek/deepseek-v4.1-flash", nil)},
+			modalities: []any{"text", "image"},
+		},
+		{
+			name: "Command Code with a custom Responses endpoint", platform: PlatformCommandCode,
+			accounts:   []Account{customResponses},
+			modalities: []any{"text"},
+		},
+		{
+			name: "Command Code text-only override", platform: PlatformCommandCode,
+			accounts:   []Account{newAccount(1, PlatformCommandCode, "deepseek/deepseek-v4.1-flash", []string{"text"})},
+			modalities: []any{"text"},
+		},
+		{
+			name: "Command Code unknown model", platform: PlatformCommandCode,
+			accounts:   []Account{newAccount(1, PlatformCommandCode, "unknown-model", nil)},
+			modalities: []any{"text"},
+		},
+		{
+			name: "Command Code explicit vision metadata", platform: PlatformCommandCode,
+			accounts:   []Account{newAccount(1, PlatformCommandCode, "other-model", []string{"text", "image"})},
 			modalities: []any{"text", "image"},
 		},
 		{
@@ -876,7 +910,233 @@ func TestBuildCodexModelsManifestForGroupUsesDeepSeekVisionCapabilities(t *testi
 	}
 }
 
-func TestBuildCodexModelsManifestForGroupPrefersSyncedOpenAIImageCapabilities(t *testing.T) {
+func TestBuildCodexModelsManifestForGroupUsesDeclaredImageInputModels(t *testing.T) {
+	t.Parallel()
+
+	const model = "deepseek-v4.1-flash"
+	newAccount := func(id int64, declared []any, syncedModalities []string) Account {
+		account := Account{
+			ID: id, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+			Credentials: map[string]any{
+				"base_url":      "http://vllm.internal:8000",
+				"model_mapping": map[string]any{model: model},
+			},
+		}
+		if declared != nil {
+			account.Extra = map[string]any{ImageInputModelsExtraKey: declared}
+		}
+		if syncedModalities != nil {
+			account.SetUpstreamModelMetadataSnapshot(UpstreamModelMetadataSnapshot{Models: map[string]UpstreamModelMetadata{
+				model: {ID: model, InputModalities: syncedModalities},
+			}})
+		}
+		return account
+	}
+
+	tests := []struct {
+		name       string
+		accounts   []Account
+		modalities []any
+	}{
+		{
+			name:       "undeclared self-hosted model",
+			accounts:   []Account{newAccount(1, nil, nil)},
+			modalities: []any{"text"},
+		},
+		{
+			name:       "declared self-hosted model",
+			accounts:   []Account{newAccount(1, []any{model}, nil)},
+			modalities: []any{"text", "image"},
+		},
+		{
+			name:       "declaration ignores case",
+			accounts:   []Account{newAccount(1, []any{"DeepSeek-V4.1-Flash"}, nil)},
+			modalities: []any{"text", "image"},
+		},
+		{
+			name:       "declaration overrides synced text-only metadata",
+			accounts:   []Account{newAccount(1, []any{model}, []string{"text"})},
+			modalities: []any{"text", "image"},
+		},
+		{
+			name:       "another model declared",
+			accounts:   []Account{newAccount(1, []any{"qwen3-vl"}, nil)},
+			modalities: []any{"text"},
+		},
+		{
+			name:       "an undeclared account in the pool keeps text only",
+			accounts:   []Account{newAccount(1, []any{model}, nil), newAccount(2, nil, nil)},
+			modalities: []any{"text"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			const groupID int64 = 791
+			svc := &GatewayService{accountRepo: codexModelsVisibilityAccountRepo{byGroup: map[int64][]Account{
+				groupID: tt.accounts,
+			}}}
+			body, err := svc.BuildCodexModelsManifestForGroup(context.Background(),
+				&Group{ID: groupID, Platform: PlatformOpenAI}, "", []string{model})
+			require.NoError(t, err)
+			models := decodeCodexManifestModels(t, body)
+			require.Len(t, models, 1)
+			require.Equal(t, tt.modalities, models[0]["input_modalities"])
+		})
+	}
+}
+
+// Scenario: Anthropic platform accounts advertise image input for Claude models
+// in a Codex catalog, while third-party models behind Anthropic-compatible hosts
+// stay text-only unless the account declares them or upstream metadata says so.
+func TestBuildCodexModelsManifestForGroupUsesAnthropicClaudeImageCapabilities(t *testing.T) {
+	t.Parallel()
+
+	newAccount := func(id int64, model string, mapping map[string]any, declared []any, modalities []string) Account {
+		account := Account{
+			ID: id, Platform: PlatformAnthropic, Type: AccountTypeAPIKey,
+			Credentials: map[string]any{},
+		}
+		if len(mapping) > 0 {
+			account.Credentials["model_mapping"] = mapping
+		}
+		if declared != nil {
+			account.Extra = map[string]any{ImageInputModelsExtraKey: declared}
+		}
+		if modalities != nil {
+			account.SetUpstreamModelMetadataSnapshot(UpstreamModelMetadataSnapshot{Models: map[string]UpstreamModelMetadata{
+				model: {ID: model, InputModalities: modalities},
+			}})
+		}
+		return account
+	}
+
+	tests := []struct {
+		name       string
+		platform   string
+		model      string
+		accounts   []Account
+		modalities []any
+	}{
+		{
+			name: "native Anthropic Claude model", platform: PlatformAnthropic,
+			model:      "claude-sonnet-5-5",
+			accounts:   []Account{newAccount(1, "claude-sonnet-5-5", nil, nil, nil)},
+			modalities: []any{"text", "image"},
+		},
+		{
+			name: "composite Claude alias mapped to Anthropic", platform: PlatformComposite,
+			model:      "reasoning-alias",
+			accounts:   []Account{newAccount(2, "claude-opus-4-8", map[string]any{"reasoning-alias": "claude-opus-4-8"}, nil, nil)},
+			modalities: []any{"text", "image"},
+		},
+		{
+			name: "third-party Anthropic-compatible model", platform: PlatformAnthropic,
+			model:      "company-coding-model",
+			accounts:   []Account{newAccount(3, "company-coding-model", nil, nil, nil)},
+			modalities: []any{"text"},
+		},
+		{
+			name: "declared third-party multimodal model", platform: PlatformAnthropic,
+			model:      "company-vision-model",
+			accounts:   []Account{newAccount(4, "company-vision-model", nil, []any{"company-vision-model"}, nil)},
+			modalities: []any{"text", "image"},
+		},
+		{
+			name: "synced text-only metadata overrides the Claude fallback", platform: PlatformAnthropic,
+			model:      "claude-sonnet-5-5",
+			accounts:   []Account{newAccount(5, "claude-sonnet-5-5", nil, nil, []string{"text"})},
+			modalities: []any{"text"},
+		},
+		{
+			name: "synced multimodal metadata for a third-party model", platform: PlatformAnthropic,
+			model:      "company-vision-model",
+			accounts:   []Account{newAccount(6, "company-vision-model", nil, nil, []string{"text", "image"})},
+			modalities: []any{"text", "image"},
+		},
+		{
+			name: "declaration overrides synced text-only metadata", platform: PlatformAnthropic,
+			model:      "company-vision-model",
+			accounts:   []Account{newAccount(9, "company-vision-model", nil, []any{"company-vision-model"}, []string{"text"})},
+			modalities: []any{"text", "image"},
+		},
+		{
+			name: "audio modality from synced metadata is removed", platform: PlatformAnthropic,
+			model:      "claude-sonnet-5-5",
+			accounts:   []Account{newAccount(10, "claude-sonnet-5-5", nil, nil, []string{"text", "image", "audio"})},
+			modalities: []any{"text", "image"},
+		},
+		{
+			name: "Bedrock US profile mapped from public Claude name", platform: PlatformAnthropic,
+			model:      "claude-sonnet-4-6",
+			accounts:   []Account{newAccount(11, "us.anthropic.claude-sonnet-4-6", map[string]any{"claude-sonnet-4-6": "us.anthropic.claude-sonnet-4-6"}, nil, nil)},
+			modalities: []any{"text", "image"},
+		},
+		{
+			name: "Bedrock global profile mapped from public Claude name", platform: PlatformAnthropic,
+			model:      "claude-sonnet-5-5",
+			accounts:   []Account{newAccount(12, "global.anthropic.claude-sonnet-5-5", map[string]any{"claude-sonnet-5-5": "global.anthropic.claude-sonnet-5-5"}, nil, nil)},
+			modalities: []any{"text", "image"},
+		},
+		{
+			name: "Bedrock profile with non-Claude model stays text only", platform: PlatformAnthropic,
+			model:      "claude-sonnet-4-6",
+			accounts:   []Account{newAccount(13, "us.amazon.nova-pro-v1:0", map[string]any{"claude-sonnet-4-6": "us.amazon.nova-pro-v1:0"}, nil, nil)},
+			modalities: []any{"text"},
+		},
+		{
+			name: "provider-qualified non-Claude mapping stays text only", platform: PlatformAnthropic,
+			model:      "company-coding-model",
+			accounts:   []Account{newAccount(14, "anthropic/company-coding-model", map[string]any{"company-coding-model": "anthropic/company-coding-model"}, nil, nil)},
+			modalities: []any{"text"},
+		},
+		{
+			name: "claude alias for non-Claude mapping stays text only", platform: PlatformAnthropic,
+			model:      "company-coding-model",
+			accounts:   []Account{newAccount(15, "claude/company-coding-model", map[string]any{"company-coding-model": "claude/company-coding-model"}, nil, nil)},
+			modalities: []any{"text"},
+		},
+		{
+			name: "provider-qualified Claude mapping advertises image input", platform: PlatformAnthropic,
+			model:      "claude-sonnet-4-6",
+			accounts:   []Account{newAccount(16, "anthropic/claude-sonnet-4-6", map[string]any{"claude-sonnet-4-6": "anthropic/claude-sonnet-4-6"}, nil, nil)},
+			modalities: []any{"text", "image"},
+		},
+		{
+			name: "mixed pool keeps text only", platform: PlatformAnthropic,
+			model: "claude-sonnet-5-5",
+			accounts: []Account{
+				newAccount(7, "claude-sonnet-5-5", nil, nil, nil),
+				newAccount(8, "claude-sonnet-5-5", nil, nil, []string{"text"}),
+			},
+			modalities: []any{"text"},
+		},
+	}
+
+	for i, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			groupID := int64(770 + i)
+			svc := &GatewayService{accountRepo: codexModelsVisibilityAccountRepo{byGroup: map[int64][]Account{
+				groupID: tt.accounts,
+			}}}
+			body, err := svc.BuildCodexModelsManifestForGroup(
+				context.Background(),
+				&Group{ID: groupID, Platform: tt.platform},
+				"",
+				[]string{tt.model},
+			)
+			require.NoError(t, err)
+			models := decodeCodexManifestModels(t, body)
+			require.Len(t, models, 1)
+			require.Equal(t, tt.modalities, models[0]["input_modalities"])
+		})
+	}
+}
+
+func TestBuildCodexModelsManifestForGroupPrefersLocalOpenAIImageCapabilities(t *testing.T) {
 	t.Parallel()
 
 	newAccount := func(id int64, modalities []string) Account {
@@ -899,12 +1159,12 @@ func TestBuildCodexModelsManifestForGroupPrefersSyncedOpenAIImageCapabilities(t 
 		modalities []any
 	}{
 		{
-			name: "explicit text-only snapshot narrows local fallback",
+			name: "explicit text-only snapshot cannot disable local image input",
 			accounts: []Account{
 				newAccount(30, nil),
 				newAccount(31, []string{"text"}),
 			},
-			modalities: []any{"text"},
+			modalities: []any{"text", "image"},
 		},
 		{
 			name: "explicit multimodal snapshot preserves local fallback",
@@ -1133,7 +1393,9 @@ func TestBuildCodexModelsManifestForGroupLoadsAccountsOnce(t *testing.T) {
 	require.Contains(t, repo.platforms, PlatformGrok)
 	require.Contains(t, repo.platforms, PlatformDeepseek)
 	require.Contains(t, repo.platforms, PlatformMiniMax)
+	require.Contains(t, repo.platforms, PlatformOllamaCloud)
 	require.Contains(t, repo.platforms, PlatformOpenCodeGo)
+	require.Contains(t, repo.platforms, PlatformCommandCode)
 	require.NotContains(t, repo.platforms, PlatformComposite)
 }
 
@@ -1204,7 +1466,7 @@ func TestBuildCodexModelsManifestForGroupFallsBackWhenCapabilityLookupFails(t *t
 
 	models := decodeCodexManifestModels(t, body)
 	require.Len(t, models, 2)
-	require.Equal(t, []any{"text"}, models[0]["input_modalities"])
+	require.Equal(t, []any{"text", "image"}, models[0]["input_modalities"])
 	require.Equal(t, []any{"text"}, models[1]["input_modalities"])
 }
 
@@ -1314,10 +1576,13 @@ func TestBuildGroupConfiguredCodexModelsManifestUsesAdministratorConfiguration(t
 	require.EqualValues(t, 1_000_000, models[0]["context_window"])
 	require.Equal(t, codexModelsManifestBodyETag(manifest.Body), manifest.ETag)
 
+	// Generated manifests carry a weak ETag; the strong form of the same tag
+	// must still revalidate.
+	require.True(t, strings.HasPrefix(manifest.ETag, "W/"))
 	notModified, configured, err := svc.BuildGroupConfiguredCodexModelsManifest(
 		context.Background(),
 		group,
-		"W/"+manifest.ETag,
+		strings.TrimPrefix(manifest.ETag, "W/"),
 	)
 	require.NoError(t, err)
 	require.True(t, configured)
@@ -2052,7 +2317,7 @@ func TestFetchCodexModelsManifestAPIKeyCustomUpstream(t *testing.T) {
 	if gotRequest.Method != http.MethodGet {
 		t.Errorf("method: got %q", gotRequest.Method)
 	}
-	if gotRequest.URL.String() != "https://upstream.example/v1/models?client_version=0.144.0" {
+	if gotRequest.URL.String() != "https://upstream.example/v1/models?client_version=0.144.0&format=codex" {
 		t.Errorf("request URL: got %q", gotRequest.URL.String())
 	}
 	if gotRequest.Header.Get("Authorization") != "Bearer sk-upstream" {
@@ -2198,7 +2463,7 @@ func TestCompleteAPIKeyCodexModelsManifestForClientPreservesProviderMetadata(t *
 	require.Equal(t, map[string]any{"source": "upstream"}, envelope["metadata"])
 }
 
-func TestCompleteAPIKeyCodexModelsManifestForClientUsesKnownGPTImageFallback(t *testing.T) {
+func TestCompleteAPIKeyCodexModelsManifestForClientEnforcesKnownGPTImageInput(t *testing.T) {
 	t.Parallel()
 
 	svc := &OpenAIGatewayService{}
@@ -2221,7 +2486,7 @@ func TestCompleteAPIKeyCodexModelsManifestForClientUsesKnownGPTImageFallback(t *
 	}
 	require.Equal(t, []any{"text", "image"}, bySlug["gpt-5.6-sol"]["input_modalities"])
 	require.Equal(t, []any{"text"}, bySlug["company-coding-model"]["input_modalities"])
-	require.Equal(t, []any{"text"}, bySlug["gpt-4o"]["input_modalities"])
+	require.Equal(t, []any{"text", "image"}, bySlug["gpt-4o"]["input_modalities"])
 }
 
 // Scenario: 标准 /models 型号列表优先使用已同步账号能力，再使用本地 descriptor 兜底。
@@ -3253,7 +3518,7 @@ func TestFetchCodexModelsManifestAPIKeyPreservesBaseURLQuery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchCodexModelsManifest returned error: %v", err)
 	}
-	if gotURL != "https://upstream.example/v1/models?client_version=0.144.0&tenant=acme" {
+	if gotURL != "https://upstream.example/v1/models?client_version=0.144.0&format=codex&tenant=acme" {
 		t.Errorf("request URL: got %q", gotURL)
 	}
 }
@@ -3926,5 +4191,29 @@ func TestGPT61SolAPIKeyCatalogContextWindow(t *testing.T) {
 			require.Len(t, models, 1)
 			require.EqualValues(t, tc.want, models[0]["context_window"])
 		})
+	}
+}
+
+func TestBuildCodexModelsManifestKimiK31Reasoning(t *testing.T) {
+	models := []string{"k3.1-pro", "k3.1-pro-highspeed", "kimi/K3.1-PRO", "k3", "k3.1", "k3.1-pro-preview", "custom-alias"}
+	body, err := BuildCodexModelsManifest(models)
+	require.NoError(t, err)
+	var manifest struct {
+		Models []configuredCodexModelDescriptor `json:"models"`
+	}
+	require.NoError(t, json.Unmarshal(body, &manifest))
+	require.Len(t, manifest.Models, len(models))
+	for i, model := range manifest.Models {
+		require.Equal(t, models[i], model.Slug)
+		require.NotNil(t, model.DefaultReasoningLevel)
+		if i < 3 {
+			require.Equal(t, "high", *model.DefaultReasoningLevel)
+			require.Equal(t, []string{"low", "high", "max"}, effortsFromConfiguredCodexLevels(model.SupportedReasoningLevels))
+		} else {
+			require.Equal(t, "none", *model.DefaultReasoningLevel)
+			require.Equal(t, []string{"none"}, effortsFromConfiguredCodexLevels(model.SupportedReasoningLevels))
+		}
+		require.Equal(t, int64(configuredCodexFallbackContext), model.ContextWindow)
+		require.Equal(t, []string{"text"}, model.InputModalities)
 	}
 }

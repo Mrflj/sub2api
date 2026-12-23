@@ -3,6 +3,7 @@ package keyrisk
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"time"
 
 	"github.com/lib/pq"
@@ -21,17 +22,19 @@ type Recipient struct {
 	AcknowledgedAt *time.Time `json:"acknowledged_at"`
 }
 type UserNotice struct {
-	Keys           []NamedIdentity `json:"keys"`
-	EventID        int64           `json:"event_id"`
-	Generation     int64           `json:"generation"`
-	Rule           string          `json:"rule"`
-	State          string          `json:"state"`
-	KeyIDs         []int64         `json:"key_ids"`
-	First          time.Time       `json:"first_seen"`
-	Last           time.Time       `json:"last_seen"`
-	Attempts       int             `json:"attempts"`
-	MaxReminders   int             `json:"max_reminders"`
-	AcknowledgedAt *time.Time      `json:"acknowledged_at"`
+	Keys           []NamedIdentity       `json:"keys"`
+	EventID        int64                 `json:"event_id"`
+	Generation     int64                 `json:"generation"`
+	Rule           string                `json:"rule"`
+	State          string                `json:"state"`
+	KeyIDs         []int64               `json:"key_ids"`
+	IPs            []string              `json:"ips"`
+	IPLastUsedAt   map[string]*time.Time `json:"ip_last_used_at"`
+	First          time.Time             `json:"first_seen"`
+	Last           time.Time             `json:"last_seen"`
+	Attempts       int                   `json:"attempts"`
+	MaxReminders   int                   `json:"max_reminders"`
+	AcknowledgedAt *time.Time            `json:"acknowledged_at"`
 }
 
 func ensureRecipients(ctx context.Context, tx *sql.Tx, event, generation int64, ev Evidence) error {
@@ -49,6 +52,16 @@ func (s *Service) UserNotices(ctx context.Context, user, before int64) ([]UserNo
 	rows, err := s.DB.QueryContext(ctx, `SELECT e.id,r.generation,e.rule,e.state,
  ARRAY(SELECT k.id FROM api_keys k WHERE k.user_id=$1 AND k.id=ANY(r.key_ids) ORDER BY k.id),
  ARRAY(SELECT k.name FROM api_keys k WHERE k.user_id=$1 AND k.id=ANY(r.key_ids) ORDER BY k.id),
+ ARRAY(SELECT jsonb_array_elements_text(COALESCE(e.evidence->'ips','[]'::jsonb))),
+ COALESCE((
+   SELECT jsonb_object_agg(ip.ip,ip.last_used_at)
+   FROM (
+     SELECT ip.ip,max(u.created_at) AS last_used_at
+     FROM jsonb_array_elements_text(COALESCE(e.evidence->'ips','[]'::jsonb)) AS ip(ip)
+     LEFT JOIN usage_logs u ON u.api_key_id=ANY(r.key_ids) AND u.ip_address=ip.ip
+     GROUP BY ip.ip
+   ) ip
+ ),'{}'::jsonb),
  e.first_seen,e.last_seen,r.acknowledged_at,
  (SELECT count(*) FROM key_risk_deliveries d WHERE d.event_id=r.event_id AND d.generation=r.generation AND d.user_id=r.user_id)
  FROM key_risk_recipients r JOIN key_risk_events e ON e.id=r.event_id AND e.generation=r.generation
@@ -61,12 +74,28 @@ func (s *Service) UserNotices(ctx context.Context, user, before int64) ([]UserNo
 	for rows.Next() {
 		var n UserNotice
 		var names []string
-		if err = rows.Scan(&n.EventID, &n.Generation, &n.Rule, &n.State, pq.Array(&n.KeyIDs), pq.Array(&names), &n.First, &n.Last, &n.AcknowledgedAt, &n.Attempts); err != nil {
+		var ipLastUsedRaw []byte
+		if err = rows.Scan(&n.EventID, &n.Generation, &n.Rule, &n.State, pq.Array(&n.KeyIDs), pq.Array(&names), pq.Array(&n.IPs), &ipLastUsedRaw, &n.First, &n.Last, &n.AcknowledgedAt, &n.Attempts); err != nil {
 			return nil, err
+		}
+		if len(ipLastUsedRaw) > 0 {
+			if err = json.Unmarshal(ipLastUsedRaw, &n.IPLastUsedAt); err != nil {
+				return nil, err
+			}
+		}
+		if n.IPLastUsedAt == nil {
+			n.IPLastUsedAt = map[string]*time.Time{}
 		}
 		n.Keys = []NamedIdentity{}
 		for i, id := range n.KeyIDs {
 			n.Keys = append(n.Keys, NamedIdentity{ID: id, Name: names[i]})
+		}
+		// key_ip_spread findings are keyed by one credential. Fail closed if
+		// stored or legacy evidence ever contains multiple keys.
+		if len(n.KeyIDs) != 1 {
+			n.IPs = []string{}
+		} else {
+			n.IPs = ObservedIPs(n.IPs)
 		}
 		n.MaxReminders = cfg.MaxReminders
 		out = append(out, n)

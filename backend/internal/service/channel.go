@@ -88,6 +88,8 @@ type AccountStatsPricingRule struct {
 
 // ChannelModelPricing 渠道模型定价条目
 type ChannelModelPricing struct {
+	// Group-only final charge floor; persisted in groups.model_pricing JSON.
+	ImageMinimumCharge         *float64            `json:"image_minimum_charge,omitempty"`
 	ID                         int64               `json:"id,omitempty"`
 	ChannelID                  int64               `json:"channel_id,omitempty"`
 	Platform                   string              `json:"platform"` // 所属平台（anthropic/openai/gemini/...）
@@ -312,6 +314,20 @@ func (c *Channel) IsBedrockCCCompatEnabled(platform string) bool {
 	return ok && enabled
 }
 
+// featureKeyExposeResponseModel is the Channel.FeaturesConfig key that lets
+// regular users see the final upstream response model in their usage records.
+const featureKeyExposeResponseModel = "expose_response_model"
+
+// IsResponseModelExposed 返回该渠道是否允许普通用户在使用记录中看到实际响应模型。
+// 默认关闭；仅暴露请求模型与最终响应模型，不暴露中间映射链。
+func (c *Channel) IsResponseModelExposed() bool {
+	if c == nil || c.FeaturesConfig == nil {
+		return false
+	}
+	enabled, ok := c.FeaturesConfig[featureKeyExposeResponseModel].(bool)
+	return ok && enabled
+}
+
 // deepCopyFeaturesConfig creates a deep copy of FeaturesConfig to prevent cache pollution.
 func deepCopyFeaturesConfig(src map[string]any) map[string]any {
 	dst := make(map[string]any, len(src))
@@ -456,13 +472,25 @@ type ChannelUsageFields struct {
 
 // SupportedModel 渠道的一个支持模型条目（无通配符、可直接展示给用户）
 type SupportedModel struct {
-	Name     string               // 用户侧模型名
-	Platform string               // 所属平台
-	Pricing  *ChannelModelPricing // 定价详情（nil 表示未配置定价）
+	Name          string               // 用户侧模型名
+	Platform      string               // 所属平台
+	Pricing       *ChannelModelPricing // 定价详情（nil 表示未配置定价）
+	PricingSource string               // custom / standard / unknown
+	CatalogSource string               // channel / group_models_list / monitoring
 }
 
 // wildcardSuffix 是模型模式中的通配符后缀标记（仅支持尾部匹配）。
 const wildcardSuffix = "*"
+
+const (
+	ModelPriceSourceCustom   = "custom"
+	ModelPriceSourceStandard = "standard"
+	ModelPriceSourceUnknown  = "unknown"
+
+	ModelCatalogSourceChannel         = "channel"
+	ModelCatalogSourceGroupModelsList = "group_models_list"
+	ModelCatalogSourceMonitoring      = "monitoring"
+)
 
 // splitWildcardSuffix 将模型模式拆分为 (prefix, isWildcard)。
 //
@@ -601,9 +629,10 @@ func (c *Channel) SupportedModels() []SupportedModel {
 		}
 		seen[key] = struct{}{}
 		result = append(result, SupportedModel{
-			Name:     displayName,
-			Platform: platform,
-			Pricing:  pricing,
+			Name:          displayName,
+			Platform:      platform,
+			Pricing:       pricing,
+			CatalogSource: ModelCatalogSourceChannel,
 		})
 	}
 

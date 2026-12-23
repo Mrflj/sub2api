@@ -56,7 +56,7 @@ describe("groupsReasoningEffort", () => {
         reasoningEffortSourceOptionsForPlatform(platform).map(
           (option) => option.value,
         ),
-      ).toEqual(["none", ...expected]);
+      ).toEqual(["none", "disabled", ...expected]);
       expect(
         reasoningEffortTargetOptionsForPlatform(platform).map(
           (option) => option.value,
@@ -118,6 +118,30 @@ describe("groupsReasoningEffort", () => {
       [invalidTarget.pairs[0].id]: { to: "unsupportedTo" },
     });
     expect(normalizeReasoningEffortForPlatform("openai", "none")).toBe("");
+  });
+
+  it("round-trips disabled independently of none as a source only", () => {
+    for (const platform of ["openai", "composite"] as const) {
+      const rows = reasoningEffortMappingsToRows(
+        [{ from: " DISABLED ", to: "low" }, { from: "none", to: "deny" }],
+        platform,
+      );
+      expect(validateReasoningEffortMappings(rows, platform)).toEqual({});
+      expect(reasoningEffortMappingsToAPI(rows)).toEqual([
+        { from: "disabled", to: "low" },
+        { from: "none", to: "deny" },
+      ]);
+      expect(normalizeReasoningEffortForPlatform(platform, "disabled")).toBe("");
+      expect(normalizeReasoningEffortTargetForPlatform(platform, "disabled")).toBe("");
+    }
+    for (const platform of ["anthropic", "gemini", "grok"] as const) {
+      expect(normalizeReasoningEffortSourceForPlatform(platform, "disabled")).toBe("");
+      expect(reasoningEffortSourceOptionsForPlatform(platform)).not.toContainEqual(
+        expect.objectContaining({ value: "disabled" }),
+      );
+    }
+    const rules = [{ from: "disabled", to: "low" }, { from: "high", to: "medium" }];
+    expect(reasoningEffortMappingsToAPI(reasoningEffortMappingsToRows(rules, "anthropic"))).toEqual([rules[1]]);
   });
 
   it("hydrates and validates deny only as a mapping target", () => {

@@ -4,7 +4,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
@@ -13,6 +15,9 @@ import (
 )
 
 var codexModelMap = map[string]string{
+	"gpt-6.3-astra":        "gpt-6.3-astra",
+	"gpt-6.2-sol":          "gpt-6.2-sol",
+	"gpt-6.2-astra":        "gpt-6.2-astra",
 	"gpt-6.1-terra":        "gpt-6.1-terra",
 	"gpt-6.1-sol":          "gpt-6.1-sol",
 	"gpt-6-sol":            "gpt-6-sol",
@@ -67,6 +72,9 @@ var codexVersionModelPrefixes = []struct {
 	target string
 }{
 	{prefix: "gpt-6.1-terra", target: "gpt-6.1-terra"},
+	{prefix: "gpt-6.3-astra", target: "gpt-6.3-astra"},
+	{prefix: "gpt-6.2-sol", target: "gpt-6.2-sol"},
+	{prefix: "gpt-6.2-astra", target: "gpt-6.2-astra"},
 	{prefix: "gpt-6.1-sol", target: "gpt-6.1-sol"},
 	{prefix: "gpt-6-sol", target: "gpt-6-sol"},
 	{prefix: "gpt-6-luna", target: "gpt-6-luna"},
@@ -91,6 +99,23 @@ type codexTransformResult struct {
 	Error           error
 }
 
+// Per-attempt expectations for a protected HTTP continuation.
+type codexHTTPHistory struct {
+	nativeInputDigest  [32]byte
+	nativeCompatInputs [][32]byte // finite projections of the immutable input
+	nativeInstructions string
+}
+
+var errCodexHistoryInputChanged = errors.New("protected input changed before Codex conversion")
+
+func openAIAgentRecoveryInputValueDigest(value any) [32]byte {
+	canonical, err := json.Marshal(value)
+	if err != nil {
+		return [32]byte{}
+	}
+	return sha256.Sum256(canonical)
+}
+
 type codexOAuthTransformOptions struct {
 	IsCodexCLI                          bool
 	IsCompact                           bool
@@ -98,6 +123,7 @@ type codexOAuthTransformOptions struct {
 	PreserveToolCallIDs                 bool
 	OmitPromotedSystemMessagesFromInput bool
 	PreserveReadableReplay              bool // explicitly prepared and digest-protected HTTP replay
+	protectedHistory                    *codexHTTPHistory
 	// ResponsesLite selects where an injected hosted tool is declared.
 	ResponsesLite bool
 }
@@ -238,41 +264,22 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
 		result.Modified = true
 	}
 
-	// 兼容遗留的 functions 和 function_call，转换为 tools 和 tool_choice
-	if functionsRaw, ok := reqBody["functions"]; ok {
-		if functions, k := functionsRaw.([]any); k {
-			tools := make([]any, 0, len(functions))
-			for _, f := range functions {
-				tools = append(tools, map[string]any{
-					"type":     "function",
-					"function": f,
-				})
-			}
-			reqBody["tools"] = tools
-		}
-		delete(reqBody, "functions")
-		result.Modified = true
-	}
-
-	if fcRaw, ok := reqBody["function_call"]; ok {
-		if fcStr, ok := fcRaw.(string); ok {
-			// e.g. "auto", "none"
-			reqBody["tool_choice"] = fcStr
-		} else if fcObj, ok := fcRaw.(map[string]any); ok {
-			// e.g. {"name": "my_func"}
-			if name, ok := fcObj["name"].(string); ok && strings.TrimSpace(name) != "" {
-				reqBody["tool_choice"] = map[string]any{
-					"type": "function",
-					"name": name,
-				}
-			}
-		}
-		delete(reqBody, "function_call")
+	if convertCodexLegacyFunctionControls(reqBody) {
 		result.Modified = true
 	}
 
 	if normalizeCodexTools(reqBody) {
 		result.Modified = true
+	}
+	// Earlier builders may only use the frozen input or a finite protocol
+	// projection computed from it before dispatch, including namespace flattening.
+	history := opts.protectedHistory
+	if history != nil {
+		digest := openAIAgentRecoveryInputValueDigest(reqBody["input"])
+		if digest != history.nativeInputDigest && !slices.Contains(history.nativeCompatInputs, digest) {
+			result.Error = errCodexHistoryInputChanged
+			return result
+		}
 	}
 	// Collect aliases only after prompt/functions/function_call compatibility
 	// has produced the final Responses protocol nodes. Otherwise references
@@ -286,6 +293,21 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
 	if toolNamesChanged {
 		result.Modified = true
 	}
+	// ChatGPT requires system guidance in instructions. Protected history
+	// also keeps the entire message, including non-text fields, as developer.
+	useCacheableDeveloperPrefix := usesCacheableCodexDeveloperPrefix(normalizedModel)
+	var promoted bool
+	if useCacheableDeveloperPrefix {
+		promoted = rewriteSystemMessagesToDeveloper(reqBody)
+	} else {
+		promoted = extractSystemMessagesFromInput(reqBody, opts.OmitPromotedSystemMessagesFromInput && history == nil)
+	}
+	if promoted {
+		result.Modified = true
+	}
+	if history != nil && (promoted || toolNamesChanged) {
+		history.nativeInputDigest = openAIAgentRecoveryInputValueDigest(reqBody["input"])
+	}
 	if normalizeCodexToolChoice(reqBody) {
 		result.Modified = true
 	}
@@ -298,21 +320,21 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
 		}
 	}
 
-	// ChatGPT internal Codex endpoint does not accept role:"system".
-	// Mirror its text into instructions because Codex OAuth requires it. Some
-	// callers must also keep the guidance in input as developer (notably
-	// Responses JSON object mode), while Chat Completions compatibility can
-	// omit text-only messages after promoting them losslessly.
-	if extractSystemMessagesFromInput(reqBody, opts.OmitPromotedSystemMessagesFromInput) {
-		result.Modified = true
-	}
-
-	// instructions 处理逻辑：根据是否是 Codex CLI 分别调用不同方法
-	if !opts.SkipDefaultInstructions && applyInstructions(reqBody, opts.IsCodexCLI) {
-		result.Modified = true
+	// instructions 处理逻辑：仅在 instructions 为空时填充默认值。
+	if !opts.SkipDefaultInstructions && isInstructionsEmpty(reqBody) {
+		if useCacheableDeveloperPrefix && !opts.IsCompact && history == nil {
+			if applyCacheableCodexDefault(reqBody, normalizedModel) {
+				result.Modified = true
+			}
+		} else if applyInstructions(reqBody, opts.IsCodexCLI) {
+			result.Modified = true
+		}
 	}
 	if isCodexSparkModel(normalizedModel) && applyCodexSparkImageUnsupportedInstructions(reqBody) {
 		result.Modified = true
+	}
+	if history != nil && promoted {
+		history.nativeInstructions, _ = reqBody["instructions"].(string)
 	}
 	// gpt-5.3-codex-spark rejects the image_generation tool upstream (HTTP 400,
 	// param=tools); Codex CLI advertises it by default, so strip it for spark.
@@ -478,6 +500,16 @@ func codexToolsContainFunctionName(rawTools any, name string) bool {
 	return false
 }
 
+// Responses also accepts messages with an omitted type. Roles only belong to
+// messages; another item carrying role metadata must never supply instructions.
+func codexInputMessageRole(item map[string]any) string {
+	if kind, present := item["type"]; present && kind != "message" {
+		return ""
+	}
+	role, _ := item["role"].(string)
+	return role
+}
+
 func normalizeCodexToolRoleMessages(input []any) ([]any, bool) {
 	if len(input) == 0 {
 		return input, false
@@ -491,8 +523,7 @@ func normalizeCodexToolRoleMessages(input []any) ([]any, bool) {
 			normalized = append(normalized, item)
 			continue
 		}
-		role, _ := m["role"].(string)
-		if strings.TrimSpace(role) != "tool" {
+		if strings.TrimSpace(codexInputMessageRole(m)) != "tool" {
 			normalized = append(normalized, item)
 			continue
 		}
@@ -1247,6 +1278,9 @@ func normalizeOpenAIResponsesImageOnlyModel(reqBody map[string]any) bool {
 
 func normalizeOpenAIModelForUpstream(account *Account, model string) string {
 	if account == nil || account.UsesOpenAICodexProtocol() {
+		if openai.GPT63ModelID(model) != "" {
+			return NormalizeOpenAICompatRequestedModel(model)
+		}
 		return normalizeCodexModel(model)
 	}
 	model = strings.TrimSpace(model)
@@ -1320,6 +1354,33 @@ func extractTextFromContent(content any) string {
 	}
 }
 
+// usesCacheableCodexDeveloperPrefix reports models where top-level Responses
+// instructions are appended after input and billed uncached, so reusable
+// system/default guidance belongs in input developer messages.
+func usesCacheableCodexDeveloperPrefix(model string) bool {
+	return openai.GPT62ModelID(model) != "" || openai.GPT63ModelID(model) != ""
+}
+
+// rewriteSystemMessagesToDeveloper rewrites input items with role=="system" to
+// role=="developer" in place without copying their text into top-level
+// instructions.
+func rewriteSystemMessagesToDeveloper(reqBody map[string]any) bool {
+	input, ok := reqBody["input"].([]any)
+	if !ok || len(input) == 0 {
+		return false
+	}
+	modified := false
+	for _, item := range input {
+		m, ok := item.(map[string]any)
+		if !ok || m["role"] != "system" {
+			continue
+		}
+		m["role"] = "developer"
+		modified = true
+	}
+	return modified
+}
+
 // extractSystemMessagesFromInput scans input for role=="system" and mirrors
 // their text into reqBody["instructions"]. By default it maps those items to
 // developer so Responses JSON mode can still see JSON instructions in input.
@@ -1336,7 +1397,7 @@ func extractSystemMessagesFromInput(reqBody map[string]any, omitPromoted bool) b
 	modified := false
 	for _, item := range input {
 		m, ok := item.(map[string]any)
-		if !ok || m["role"] != "system" {
+		if !ok || codexInputMessageRole(m) != "system" {
 			filteredInput = append(filteredInput, item)
 			continue
 		}
@@ -1396,6 +1457,13 @@ func extractLosslessTextFromContent(content any) (string, bool) {
 			if !ok {
 				return "", false
 			}
+			// Cache breakpoints and other block metadata cannot be represented
+			// by an instructions string. Keep the original developer block.
+			for key := range m {
+				if key != "type" && key != "text" {
+					return "", false
+				}
+			}
 			_, _ = b.WriteString(text)
 		}
 		return b.String(), true
@@ -1415,8 +1483,7 @@ func extractPromptLikeInstructionsFromInput(reqBody map[string]any) string {
 		if !ok {
 			continue
 		}
-		role, _ := m["role"].(string)
-		switch role {
+		switch codexInputMessageRole(m) {
 		case "developer", "system":
 			if text := strings.TrimSpace(extractTextFromContent(m["content"])); text != "" {
 				texts = append(texts, text)
@@ -1424,6 +1491,52 @@ func extractPromptLikeInstructionsFromInput(reqBody map[string]any) string {
 		}
 	}
 	return strings.Join(texts, "\n\n")
+}
+
+// applyCacheableCodexDefault handles missing instructions on full Responses
+// requests. Keep the OAuth compatibility field empty. A continuation already
+// has its prefix upstream.
+func applyCacheableCodexDefault(body map[string]any, model string) bool {
+	modified := false
+	if existing, ok := body["instructions"].(string); !ok || existing != "" {
+		body["instructions"] = ""
+		modified = true
+	}
+	if strings.TrimSpace(firstNonEmptyString(body["previous_response_id"])) != "" {
+		return modified
+	}
+	var input []any
+	switch v := body["input"].(type) {
+	case string:
+		if strings.TrimSpace(v) == "" {
+			return modified
+		}
+		input = []any{map[string]any{"type": "message", "role": "user", "content": v}}
+	case []any:
+		input = v
+	default:
+		return modified
+	}
+	// Keep leading tool declarations and configuration updates in place.
+	// Client developer or system prefixes take precedence over the synthesized
+	// default; role:"system" items are rewritten in place to role:"developer".
+	pos := 0
+	for ; pos < len(input); pos++ {
+		item, _ := input[pos].(map[string]any)
+		if item["type"] != "additional_tools" && item["type"] != responsesConfigurationUpdate {
+			break
+		}
+	}
+	if pos == len(input) {
+		return modified
+	}
+	first, _ := input[pos].(map[string]any)
+	if first["role"] != "user" {
+		return modified
+	}
+	prefix := map[string]any{"type": "message", "role": "developer", "content": []any{map[string]any{"type": "input_text", "text": defaultCodexSynthInstructions(model)}}}
+	body["input"] = slices.Insert(input, pos, any(prefix))
+	return true
 }
 
 // defaultCodexSynthInstructions returns the compatibility default for an empty
@@ -1556,6 +1669,10 @@ func filterCodexInput(input []any, preserveReferences bool) []any {
 }
 
 func normalizeCodexFilterCallID(itemType, id string, preserve bool) string {
+	// Video calls and their references use the opaque ID returned by the model.
+	if isCodexVideoCallItemType(itemType) {
+		return id
+	}
 	if preserve && len(id) <= codexCallIDMaxLength {
 		return id
 	}
@@ -1709,6 +1826,12 @@ func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []an
 		}
 		typ, _ := m["type"].(string)
 
+		// An external input's id is not a tool call_id. Preserve it and its namespace.
+		if IsStandaloneResponseInputMap(m) {
+			filtered = append(filtered, item)
+			continue
+		}
+
 		// chatgpt.com codex (OAuth path) runs with store=false (forced by
 		// applyCodexOAuthTransform). Replaying a reasoning item with its rs_*
 		// id but no encrypted_content 404s upstream ("Item with id 'rs_...'
@@ -1730,6 +1853,10 @@ func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []an
 		// neither reasoning nor tool calls, they flow through the generic path
 		// below (id stripped when !PreserveReferences, encrypted_content
 		// preserved either way), which is safe and needs no special-casing.
+		if isStandaloneResponseInputMap(m) {
+			filtered = append(filtered, item)
+			continue
+		}
 		if typ == "reasoning" {
 			newItem := make(map[string]any, len(m))
 			for key, value := range m {
@@ -1798,25 +1925,27 @@ func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []an
 		}
 
 		if isCodexToolCallItemType(typ) {
-			callID, ok := m["call_id"].(string)
-			if !ok || strings.TrimSpace(callID) == "" {
-				if id, ok := m["id"].(string); ok && strings.TrimSpace(id) != "" {
-					callID = id
-					ensureCopy()
-					newItem["call_id"] = callID
+			// A video item's id and call_id identify different objects. Never
+			// synthesize one from the other or apply function-call prefixes.
+			if !isCodexVideoCallItemType(typ) && !isCodexExternalMessageOutputMap(m, typ) {
+				callID, ok := m["call_id"].(string)
+				if !ok || strings.TrimSpace(callID) == "" {
+					if id, ok := m["id"].(string); ok && strings.TrimSpace(id) != "" {
+						callID = id
+						ensureCopy()
+						newItem["call_id"] = callID
+					}
+				}
+
+				if callID != "" {
+					fixedCallID := fixCallIDPrefix(callID)
+					if fixedCallID != callID {
+						ensureCopy()
+						newItem["call_id"] = fixedCallID
+					}
 				}
 			}
-
-			if callID != "" {
-				fixedCallID := fixCallIDPrefix(callID)
-				if fixedCallID != callID {
-					ensureCopy()
-					newItem["call_id"] = fixedCallID
-				}
-			}
-		}
-
-		if !isCodexToolCallItemType(typ) {
+		} else {
 			ensureCopy()
 			delete(newItem, "call_id")
 		}
@@ -1860,22 +1989,22 @@ func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []an
 	return filtered
 }
 
-func isCodexToolCallItemType(typ string) bool {
-	switch typ {
-	case "function_call",
-		"tool_call",
-		"local_shell_call",
-		"tool_search_call",
-		"custom_tool_call",
-		"mcp_tool_call",
-		"function_call_output",
-		"mcp_tool_call_output",
-		"custom_tool_call_output",
-		"tool_search_output":
-		return true
-	default:
+// isCodexExternalMessageOutputMap 识别 Codex ExternalMessage 形态的 standalone
+// function_call_output（无 call_id 或空白 call_id，且带有非空字符串 name）。
+// 这类项不是工具调用回执，不能把其 id 提升为 call_id，否则 OAuth 路径的孤儿清理会把它静默丢弃，
+// WSv2 路径也会因伪造出无对应 function_call 的 call_id 触发上游 400。
+func isCodexExternalMessageOutputMap(item map[string]any, typ string) bool {
+	if !strings.EqualFold(strings.TrimSpace(typ), "function_call_output") {
 		return false
 	}
+	if callIDVal, exists := item["call_id"]; exists {
+		callID, ok := callIDVal.(string)
+		if !ok || strings.TrimSpace(callID) != "" {
+			return false
+		}
+	}
+	name, ok := item["name"].(string)
+	return ok && strings.TrimSpace(name) != ""
 }
 
 // isCodexToolCallInputType 仅匹配 call-input 类型（不含 output），这些类型的

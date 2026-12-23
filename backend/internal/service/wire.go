@@ -38,12 +38,17 @@ type BuildInfo struct {
 }
 
 // ProvidePricingService creates and initializes PricingService
-func ProvidePricingService(cfg *config.Config, remoteClient PricingRemoteClient) (*PricingService, error) {
+func ProvidePricingService(cfg *config.Config, remoteClient PricingRemoteClient, db *sql.DB) (*PricingService, error) {
 	svc := NewPricingService(cfg, remoteClient)
+	svc.catalog.db = db
+	if err := svc.refreshPriceCatalog(context.Background()); err != nil {
+		return nil, err
+	}
 	if err := svc.Initialize(); err != nil {
 		// Pricing service initialization failure should not block startup, use fallback prices
 		println("[Service] Warning: Pricing service initialization failed:", err.Error())
 	}
+	svc.startPriceCatalogWorker()
 	return svc, nil
 }
 
@@ -82,6 +87,7 @@ func ProvideAuthService(
 	affiliateService *AffiliateService,
 	userPlatformQuotaRepo UserPlatformQuotaRepository,
 	lottery *LotteryService,
+	mcpOAuthService *MCPOAuthService,
 ) *AuthService {
 	svc := NewAuthService(
 		entClient,
@@ -101,6 +107,9 @@ func ProvideAuthService(
 	svc.SetTencentCaptchaService(tencentCaptchaService)
 	svc.SetAliyunCaptchaService(aliyunCaptchaService)
 	svc.lottery = lottery
+	if mcpOAuthService != nil {
+		svc.SetMCPGrantRevoker(mcpOAuthService)
+	}
 	return svc
 }
 
@@ -284,6 +293,7 @@ func ProvideAccountUsageService(
 	identityCache IdentityCache,
 	tlsFPProfileService *TLSFingerprintProfileService,
 	openAIGatewayService *OpenAIGatewayService,
+	opsService *OpsService,
 ) *AccountUsageService {
 	service := NewAccountUsageService(
 		accountRepo,
@@ -299,11 +309,15 @@ func ProvideAccountUsageService(
 		tlsFPProfileService,
 	)
 	service.agentIdentityWS = openAIGatewayService
+	if opsService != nil {
+		service.opsMonitoring = opsService
+	}
 	return service
 }
 
 func ProvideAccountTestService(
 	accountRepo AccountRepository,
+	pelicanBank PelicanQuestionBankRepository,
 	geminiTokenProvider *GeminiTokenProvider,
 	claudeTokenProvider *ClaudeTokenProvider,
 	grokTokenProvider *GrokTokenProvider,
@@ -325,33 +339,12 @@ func ProvideAccountTestService(
 		cfg,
 		tlsFPProfileService,
 	)
+	service.pelicanBank = pelicanBank
 	service.agentIdentityWS = openAIGatewayService
 	service.SetOpenAIGatewayService(openAIGatewayService)
 	service.SetSettingService(settingService)
 	service.SetPluginManager(pluginManager)
-	if p, ok := httpUpstream.(AstraGatewayRuntimeProvider); ok {
-		p.SetAstraGatewayPreparer(service.prepareAstraGatewaySource)
-	}
-	settingService.SetAstraRoutingOnSaved(service.StartAstraAutomaticSetup)
-	if recorder, ok := httpUpstream.(AstraGatewayHistoryRecorder); ok {
-		if history, ok := settingService.settingRepo.(AstraGatewayHistoryRepository); ok {
-			recorder.SetAstraGatewayHistoryRecorder(func(row AstraGatewayHistoryRecord, passed bool) {
-				if row.Gateway == "" {
-					return
-				}
-				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				defer cancel()
-				if err := history.RecordAstraGateway(ctx, row, passed); err != nil {
-					logger.L().Warn("astra gateway history persistence failed")
-				}
-			})
-		}
-	}
-	stopScheduling := service.startAstraAccountScheduling()
-	openAIGatewayService.stopAstraSetup = func() {
-		stopScheduling()
-		service.StopAstraAutomaticSetup()
-	}
+	openAIGatewayService.stopAstraSetup = service.startAstraAccountScheduling()
 	return service
 }
 
@@ -802,11 +795,16 @@ func ProvideScheduledTestRunnerService(
 	rdb *redis.Client,
 	groupTests *PelicanGroupTestService,
 	monitor *ChannelMonitorV2Service,
+	concurrency *ConcurrencyService,
 ) *ScheduledTestRunnerService {
 	svc := NewScheduledTestRunnerService(planRepo, scheduledSvc, accountTestSvc, rateLimitSvc, cfg)
 	if rdb != nil {
 		svc.qualityTrigger = &quality5xxTrigger{queue: qualityqueue.NewRedis(rdb)}
 	}
+	if accountTestSvc != nil {
+		svc.oauth429Repo, _ = accountTestSvc.accountRepo.(OAuth429Repository)
+	}
+	svc.oauth429Slots = concurrency
 	svc.judgeQuality = judge.Judge
 	svc.groupTests = groupTests
 	svc.candyMonitor = monitor.candy
@@ -1037,17 +1035,23 @@ func ProvideAPIKeyServiceWithGroupProtection(
 	userSubRepo UserSubscriptionRepository, userGroupRateRepo UserGroupRateRepository,
 	cache APIKeyCache, cfg *config.Config, billingCacheService *BillingCacheService,
 	concurrencyService *ConcurrencyService, authority RegionalAuthAuthority,
-	autoCredit AutoCreditRepository, protection *GroupAntiDistillationService,
+	autoCredit AutoCreditRepository, protection *GroupAntiDistillationService, settings SettingRepository,
+	teams *TeamService, sites *SubsiteService, db *sql.DB,
 ) (*APIKeyService, error) {
 	svc, err := ProvideAPIKeyService(apiKeyRepo, userRepo, groupRepo, userSubRepo, userGroupRateRepo, cache, cfg, billingCacheService, concurrencyService, authority, autoCredit)
 	if err == nil {
+		svc.SetCollaboration(teams, sites)
+		svc.AppOAuth = NewAppOAuthService(db, svc)
 		svc.groupAntiDistillation = protection
+		svc.SetGroupPolicy(NewSettingService(settings, nil))
 	}
 	return svc, err
 }
 
 // ProviderSet is the Wire provider set for all services
 var ProviderSet = wire.NewSet(
+	ProvideTeamService,
+	NewSubsiteService,
 	ProvideQQBotService,
 	ProvideAutoCreditEmailWorker,
 	ProvideAccountPerformanceService,
@@ -1059,6 +1063,7 @@ var ProviderSet = wire.NewSet(
 	ProvideAPIKeyServiceWithGroupProtection,
 	NewGroupAntiDistillationService,
 	NewSecurityPenaltyService,
+	NewMCPOAuthService,
 	ProvideAPIKeyAuthCacheInvalidator,
 	ProvideAuthCacheInvalidationWorker,
 	NewGroupService,
@@ -1067,8 +1072,9 @@ var ProviderSet = wire.NewSet(
 	NewProxyService,
 	NewLotteryService,
 	ProvideRedeemService,
+	NewCatfkService,
 	NewPromoService,
-	NewUsageService,
+	ProvideUsageService,
 	NewDashboardService,
 	ProvidePricingService,
 	NewBillingService,
@@ -1101,7 +1107,7 @@ var ProviderSet = wire.NewSet(
 	NewAntigravityOAuthService,
 	ProvideOAuthRefreshAPI,
 	ProvideGeminiTokenProvider,
-	NewGeminiMessagesCompatService,
+	ProvideGeminiMessagesCompatService,
 	ProvideAntigravityTokenProvider,
 	ProvideGrokTokenProvider,
 	ProvideOpenAITokenProvider,
@@ -1132,9 +1138,9 @@ var ProviderSet = wire.NewSet(
 	ProvideOpsCleanupService,
 	ProvideOpsScheduledReportService,
 	ProvideAccountOpsService,
-	ProvideAccountTokenGuardService,
+	NewOpenAIReloginService,
 	ProvideAccountTokenGuardV2Service,
-	NewEmailService,
+	ProvideEmailService,
 	NewNotificationEmailService,
 	ProvideEmailQueueService,
 	NewTurnstileService,
@@ -1182,7 +1188,9 @@ var ProviderSet = wire.NewSet(
 	NewGroupCapacityService,
 	NewChannelService,
 	wire.Bind(new(ChannelCacheInvalidator), new(*ChannelService)),
+	ProvidePublicTransitService,
 	NewModelPricingResolver,
+	NewModelPlazaPerformanceService,
 	NewModelPlazaService,
 	ProvideContentModerationService,
 	NewAffiliateService,
@@ -1207,16 +1215,34 @@ var ProviderSet = wire.NewSet(
 // ProvideUsageBillingRepository 以按用户合并结算的通道作为各服务使用的计费仓储。
 func ProvideUsageBillingRepository(lanes *UsageBillingLaneCombiner) UsageBillingRepository {
 	if durable, ok := lanes.repo.(DurableUsageBillingRepository); ok {
-		return &durableUsageBillingLanes{UsageBillingLaneCombiner: lanes, DurableUsageBillingRepository: durable}
+		wrapped := &durableUsageBillingLanes{UsageBillingLaneCombiner: lanes, DurableUsageBillingRepository: durable}
+		if settlement, ok := lanes.repo.(UsageSettlementRepository); ok {
+			return &upstreamUsageBillingLanes{wrapped, settlement}
+		}
+		return wrapped
 	}
 	return lanes
 }
 
+type upstreamUsageBillingLanes struct {
+	*durableUsageBillingLanes
+	UsageSettlementRepository
+}
+
 // Staged delivery keeps its transactional journal and cache acknowledgement.
-// Direct Apply users still use lanes; journal application is not batched.
+// Direct Apply users use service lanes; staged delivery uses repository lanes.
 type durableUsageBillingLanes struct {
 	*UsageBillingLaneCombiner
 	DurableUsageBillingRepository
+}
+
+func (r *durableUsageBillingLanes) RecoverStagedUsageBilling(ctx context.Context, key UsageBillingEventKey) (*UsageBillingRecovery, error) {
+	if worker, ok := r.DurableUsageBillingRepository.(interface {
+		RecoverStagedUsageBilling(context.Context, UsageBillingEventKey) (*UsageBillingRecovery, error)
+	}); ok {
+		return worker.RecoverStagedUsageBilling(ctx, key)
+	}
+	return r.ApplyStagedUsageBilling(ctx, key)
 }
 
 // Preserve retry rotation so a failed cache invalidation cannot starve later receipts.
@@ -1227,6 +1253,26 @@ func (r *durableUsageBillingLanes) DeferUsageBillingCache(ctx context.Context, k
 		return retry.DeferUsageBillingCache(ctx, key)
 	}
 	return nil
+}
+
+// ProvidePublicTransitService wires the optional passive-monitor repository
+// without changing NewPublicTransitService's constructor contract.
+func ProvidePublicTransitService(
+	channelService *ChannelService,
+	monitorService *ChannelMonitorService,
+	settingService *SettingService,
+	paymentConfig *PaymentConfigService,
+	groupRepo GroupRepository,
+	usageRepo UsageLogRepository,
+	opsRepo OpsRepository,
+	monitorV2 *ChannelMonitorV2Service,
+) *PublicTransitService {
+	svc := NewPublicTransitService(channelService, monitorService, settingService, paymentConfig, groupRepo, usageRepo)
+	svc.SetChannelMonitorV2Service(monitorV2)
+	if passiveRepo, ok := any(opsRepo).(PublicTransitPassiveMonitorRepository); ok {
+		svc.SetPassiveMonitorRepository(passiveRepo)
+	}
+	return svc
 }
 
 // ProvideUserPlatformQuotaUsageFlusher 创建并启动 UserPlatformQuotaUsageFlusher。
@@ -1258,8 +1304,9 @@ func ProvidePaymentService(entClient *dbent.Client, registry *payment.Registry, 
 }
 
 // ProvidePaymentOrderExpiryService creates and starts PaymentOrderExpiryService.
-func ProvidePaymentOrderExpiryService(paymentSvc *PaymentService, lockCache LeaderLockCache, db *sql.DB, cfg *config.Config) *PaymentOrderExpiryService {
+func ProvidePaymentOrderExpiryService(paymentSvc *PaymentService, catfk *CatfkService, lockCache LeaderLockCache, db *sql.DB, cfg *config.Config) *PaymentOrderExpiryService {
 	svc := NewPaymentOrderExpiryService(paymentSvc, 60*time.Second)
+	svc.catfk = catfk
 	svc.SetLeaderLock(lockCache, db)
 	startBackgroundService(cfg, svc)
 	return svc
@@ -1345,17 +1392,12 @@ func ProvideAccountOpsService(settings SettingRepository, repo AccountOpsReposit
 	svc.SetNotificationQuotaReaders(usageLogs, geminiQuota)
 	svc.autoAccounts, _ = accounts.(AccountConcurrencyRepository)
 	svc.autoGroups = groups
+	if routing, ok := accounts.(OAuth429RoutingConfigurator); ok {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		svc.oauth429Routing, svc.oauth429RoutingErr = routing.ConfigureOAuth429Routing(ctx, oauth429ConfiguredCompactModel(cfg))
+		cancel()
+	}
 	svc.start(cfg.RunsBackgroundJobs())
-	return svc
-}
-
-// ProvideAccountTokenGuardService 创建并启动「凭证守护」后台巡检（智能运维子页面）。
-func ProvideAccountTokenGuardService(settings SettingRepository, repo AccountTokenGuardRepository,
-	accounts AccountRepository, admin AdminService, invalidator TokenCacheInvalidator,
-	cfg *config.Config,
-) *AccountTokenGuardService {
-	svc := NewAccountTokenGuardService(settings, repo, accounts, admin, invalidator)
-	startBackgroundService(cfg, svc)
 	return svc
 }
 
@@ -1392,6 +1434,37 @@ func ProvideAccountPerformanceService(repo AccountPerformanceRepository, cfg *co
 	// excludes subscriber gateways; the control plane must keep evaluating.
 	if cfg.RunsBackgroundJobs() {
 		s.Start()
+	}
+	return s
+}
+
+func ProvideGeminiMessagesCompatService(accountRepo AccountRepository, groupRepo GroupRepository, cache GatewayCache,
+	snapshot *SchedulerSnapshotService, tokens *GeminiTokenProvider, limits *RateLimitService,
+	upstream HTTPUpstream, antigravity *AntigravityGatewayService, cfg *config.Config, openAI *OpenAIGatewayService) *GeminiMessagesCompatService {
+	s := NewGeminiMessagesCompatService(accountRepo, groupRepo, cache, snapshot, tokens, limits, upstream, antigravity, cfg)
+	s.upstreamBridge = openAI
+	return s
+}
+
+// ProvideUsageService uses the existing timing wheel so daily publication also
+// runs after a restart. Publication is serialized by the database across nodes.
+func ProvideUsageService(repo UsageLogRepository, users UserRepository, client *dbent.Client, invalidator APIKeyAuthCacheInvalidator, cfg *config.Config, wheel *TimingWheelService) *UsageService {
+	s := NewUsageService(repo, users, client, invalidator)
+	s.discountDisabled = cfg != nil && cfg.RunMode == config.RunModeSimple
+	if pub, ok := repo.(discountPublisher); ok && !s.discountDisabled && wheel != nil {
+		refresh := func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+			defer cancel()
+			status, err := pub.DiscountStatus(ctx)
+			if err == nil && status.Enabled && (status.EndsAt == nil || !status.EndsAt.After(time.Now())) {
+				_, err = pub.PublishDiscount(ctx, nil)
+			}
+			if err != nil {
+				logger.LegacyPrintf("service.usage_discount", "daily publication check failed: %T", err)
+			}
+		}
+		wheel.Schedule("usage-discount-initial", time.Second, refresh)
+		wheel.ScheduleRecurring("usage-discount-daily", time.Minute, refresh)
 	}
 	return s
 }

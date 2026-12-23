@@ -11,8 +11,9 @@ export const keyRiskApi = {
   async action(id: number, action: string, restriction?: { generation: number; confirm: boolean; allowed_networks: string[] }) { return (await apiClient.post<{ queued: boolean; recipients: number }>(`${base}/${id}`, { action, ...restriction })).data }
 }
 
-export interface UserKeyRiskNotice { keys?: RiskIdentity[]; event_id: number; generation: number; rule: string; state: string; key_ids: number[]; first_seen: string; last_seen: string; attempts: number; max_reminders: number; acknowledged_at: string | null }
+export interface UserKeyRiskNotice { keys?: RiskIdentity[]; event_id: number; generation: number; rule: string; state: string; key_ids: number[]; first_seen: string; last_seen: string; attempts: number; max_reminders: number; acknowledged_at: string | null; ips: string[]; ip_last_used_at?: Record<string, string | null> }
 export const userKeyRiskApi = {
  async list(before = 0) { return (await apiClient.get<{ items: UserKeyRiskNotice[] }>('/user/key-risks', { params: { before } })).data },
- async acknowledge(event: UserKeyRiskNotice) { await apiClient.post(`/user/key-risks/${event.event_id}/acknowledge`, { generation: event.generation, confirm: true }) }
+ async acknowledge(event: UserKeyRiskNotice) { await apiClient.post(`/user/key-risks/${event.event_id}/acknowledge`, { generation: event.generation, confirm: true }) },
+ async addIPRule(event: UserKeyRiskNotice, keyId: number, ip: string, action: "whitelist" | "blacklist") { await apiClient.post(`/user/key-risks/${event.event_id}/keys/${keyId}/ip`, { generation: event.generation, ip, action, confirm: true }) }
 }

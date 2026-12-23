@@ -1,5 +1,7 @@
 # 加密代理任务续接与恢复边界
 
+管理员也可显式启用独立的[旧版兼容模式](openai-legacy-compatibility.md)，停用新增的 agent 冻结与恢复机制；默认关闭，优先级高于本文策略。
+
 本页说明 #727 已合入源码的归属保护，关联 [Issue #715](https://github.com/ranxi2001/sub2api/issues/715)。源码合并、Release 和实例部署分别核实；不能只凭版本号认为当前实例已启用这些路径，也不能把离线回归当作真实供应商的格式兼容证明。
 
 当前 `gateway.disable_encrypted_agent_owner_binding` 默认 `true`，完整已交付历史可尝试其他合格账号。下文的严格归属检查适用于显式设为 `false` 的部署；配置方法、交付安全、统一节点切换与回 strict 的混合 owner 限制见[加密 agent 历史账号策略](encrypted-agent-owner-policy.md)。开关不保证上游密文兼容，也不允许重放不确定交付的任务。
@@ -41,6 +43,16 @@
 | `owner_conflict` | 检查同一任务是否对应冲突的路由证据；保留上下文，由管理员定位，不随机挑一个账号，不重放已有工具结果。 |
 | `route_changed` | 核对原兼容路由与当前有效授权配置；不恢复已失效凭据，不降低权限门。原路由不可恢复时，本保护不能保证无损续接。 |
 | `wire_changed` | 核对实际端点、adapter、模型及认证/组织/项目等出站协商信息；不要把 HTTP 的归属当作 WS 的证据，或仅改客户端别名认为已恢复。 |
+
+## HTTP 工具结果续传失败
+
+原生 OpenAI API Key 路径会先判断工具结果能否安全重发。以下规则针对受归属保护的工具续传。普通聊天、原生压缩和 WebSocket 不使用这项新切换规则。
+
+- 收到无法确认交付的 HTTP 502 时，网关保留历史并停止自动重发。未写回的响应返回 HTTP 409 和 `tool_result_delivery_unknown`。先核对任务状态，尤其是已经写入的文件或完成的外部操作。
+- 只有完整、无歧义的 HTTP 400、502 或 503 错误对象同时包含 `error.code=no_available_accounts`、`error.type=upstream_error` 和匹配的无可用账号文案，才符合新增的执行前拒绝条件。通用 502、回显的错误片段、流中断或缺少首字均不足以触发切换。
+- 管理员已允许[完整加密历史跨账号](encrypted-agent-owner-policy.md)时，首次拒绝后会检查工具调用与结果配对，排除依赖原账号的响应指针、条目引用和文件等资源，并在恢复本次临时回执后按原有预算重选。没有合格备用账号时返回通用 503。默认严格策略继续保留原账号绑定。
+- 明确拒绝但当前历史无法安全切换时，未写回的响应返回 HTTP 409 和 `tool_result_route_bound`。保留会话，等待原线路恢复。两类 409 均发送 `X-Should-Retry: false`，具体重试行为由客户端决定。
+- 管理员可查看 `upstream_errors` 中的原始状态和 `reason`，以及 `openai.failover_replay_blocked` 日志。`tool_result_pool_rejected` 仅表示符合重选条件，实际切换结果需结合后续尝试和用量记录确认。原有余额 403 和额度 429 仍按各自规则处理。
 
 ## 原账号额度耗尽后的等待
 

@@ -46,6 +46,9 @@ type SystemSettings struct {
 	SMTPFrom               string
 	SMTPFromName           string
 	SMTPUseTLS             bool
+	EmailProvider          string
+	ResendAPIKeyConfigured bool
+	ResendAPIKeyEncrypted  string
 
 	TurnstileEnabled                       bool
 	TurnstileSiteKey                       string
@@ -78,6 +81,12 @@ type SystemSettings struct {
 	LinuxDoConnectRedirectURL            string
 
 	// DingTalk Connect OAuth 登录
+	QQConnectEnabled                       bool
+	QQConnectAppID                         string
+	QQConnectAppKeyConfigured              bool
+	QQConnectRedirectURL                   string
+	QQConnectAppKey                        string
+	QQConnectFrontendRedirectURL           string
 	DingTalkConnectEnabled                 bool
 	DingTalkConnectClientID                string
 	DingTalkConnectClientSecret            string
@@ -170,6 +179,8 @@ type SystemSettings struct {
 	PurchaseSubscriptionURL     string
 	TableDefaultPageSize        int
 	TablePageSizeOptions        []int
+	CatfkEnabled                bool
+	CatfkShopURL                string
 	CustomMenuItems             string // JSON array of custom menu items
 	CustomEndpoints             string // JSON array of custom endpoints
 
@@ -180,6 +191,7 @@ type SystemSettings struct {
 	CyberSessionBlockTTLSeconds       int
 	CyberSessionIdentityStrictEnabled bool
 	AffiliateEnabled                  bool
+	AgentResellerEnabled              bool
 	AffiliateRebateRate               float64
 	AffiliateRebateFreezeHours        int
 	AffiliateRebateDurationDays       int
@@ -226,10 +238,13 @@ type SystemSettings struct {
 	GrokDefaultBaseURLMode               string `json:"grok_default_base_url_mode"`
 	GrokVideoSourceURLEnabled            bool   `json:"grok_video_source_url_enabled"`
 	OpenAI409OmitEncryptedHistoryEnabled bool   `json:"openai_409_omit_encrypted_history_enabled"`
+	OpenAISameUserContinuationEnabled    bool   `json:"openai_same_user_continuation_enabled"`
 	OpenAI400OmitEncryptedHistoryEnabled bool   `json:"openai_400_omit_encrypted_history_enabled"`
 
 	// Available Channels feature (user-facing aggregate view)
 	AvailableChannelsEnabled bool `json:"available_channels_enabled"`
+	PublicTransitEnabled     bool `json:"public_transit_enabled"`
+	PublicTransitPageEnabled bool `json:"public_transit_page_enabled"`
 
 	// Pelican showcase (user-facing gallery of scheduled Pelican HTML results)
 	PelicanShowcaseEnabled bool                  `json:"pelican_showcase_enabled"`
@@ -239,13 +254,19 @@ type SystemSettings struct {
 	// (sidebar entries, purchase-page subscription tab, header progress badge,
 	// usage billing-type filter, /subscriptions route). Pairs with PaymentBalanceDisabled
 	// to form the admin-facing "site billing mode" selector.
-	SubscriptionEnabled bool `json:"subscription_enabled"`
+	SubscriptionEnabled              bool `json:"subscription_enabled"`
+	APIKeyMultiGroupEnabled          bool `json:"api_key_multi_group_enabled"`
+	APIKeyGroupQualityRoutingEnabled bool `json:"api_key_group_quality_routing_enabled"`
 
 	// Model Plaza feature (public group/model pricing showcase)
-	ModelPlazaEnabled       bool   `json:"model_plaza_enabled"`
-	ModelPlazaRequireAuth   bool   `json:"model_plaza_require_auth"`
-	ModelPlazaDescription   string `json:"model_plaza_description"`
-	PluginManagementEnabled bool   `json:"plugin_management_enabled"`
+	ModelPlazaEnabled            bool                       `json:"model_plaza_enabled"`
+	ModelPlazaMode               string                     `json:"model_plaza_mode"`
+	ModelPlazaRequireAuth        bool                       `json:"model_plaza_require_auth"`
+	ModelPlazaPerformanceEnabled bool                       `json:"model_plaza_performance_enabled"`
+	ModelPlazaDescription        string                     `json:"model_plaza_description"`
+	ModelPlazaUSDToCNYRate       float64                    `json:"model_plaza_usd_to_cny_rate"`
+	ModelPlazaCurrency           ModelPlazaCurrencySettings `json:"model_plaza_currency"`
+	PluginManagementEnabled      bool                       `json:"plugin_management_enabled"`
 
 	// Support tickets ("网站工单") switch + form config
 	SupportTicketEnabled bool                `json:"support_ticket_enabled"`
@@ -254,6 +275,10 @@ type SystemSettings struct {
 	// Claude Code version check
 	MinClaudeCodeVersion string
 	MaxClaudeCodeVersion string
+
+	// 个人余额合并结算（DB 设置优先，缺失时回退 config.yaml）
+	BalanceMergeSettlementEnabled bool
+	BalanceMergeSettlementUserIDs []int64
 
 	// 分组隔离：允许未分组 Key 调度（默认 false → 403）
 	AllowUngroupedKeyScheduling bool
@@ -350,6 +375,7 @@ type SystemSettings struct {
 	AccountSchedulingThresholds map[string]int `json:"account_scheduling_thresholds"`
 
 	// 允许终端用户在用量页查看自己的失败请求
+	ErrorRequestsBalanceMode    string
 	AllowUserViewErrorRequests  bool
 	SmartOpsHiddenMenuItems     []string // Sidebar presentation only; does not disable jobs or routes.
 	RequestCaptureEnabled       bool
@@ -383,6 +409,9 @@ type DefaultSubscriptionSetting struct {
 }
 
 type PublicSettings struct {
+	TeamsEnabled                        bool
+	SubsitesEnabled                     bool
+	SubsiteID                           *int64
 	RegistrationEnabled                 bool
 	EmailVerifyEnabled                  bool
 	ForceEmailOnThirdPartySignup        bool
@@ -421,16 +450,19 @@ type PublicSettings struct {
 	PurchaseSubscriptionURL     string
 	TableDefaultPageSize        int
 	TablePageSizeOptions        []int
+	CatfkEnabled                bool
 	CustomMenuItems             string // JSON array of custom menu items
 	CustomEndpoints             string // JSON array of custom endpoints
 
 	LinuxDoOAuthEnabled      bool
+	QQOAuthEnabled           bool
 	DingTalkOAuthEnabled     bool
 	WeChatOAuthEnabled       bool
 	WeChatOAuthOpenEnabled   bool
 	WeChatOAuthMPEnabled     bool
 	WeChatOAuthMobileEnabled bool
 	BackendModeEnabled       bool
+	MCPEnabled               bool // 由部署配置 MCP_PUBLIC_URL 决定，不可在后台修改
 	PaymentEnabled           bool
 	PaymentBalanceDisabled   bool
 	OIDCOAuthEnabled         bool
@@ -463,24 +495,29 @@ type PublicSettings struct {
 
 	// Available Channels feature (user-facing aggregate view)
 	AvailableChannelsEnabled bool `json:"available_channels_enabled"`
+	PublicTransitEnabled     bool `json:"public_transit_enabled"`
+	PublicTransitPageEnabled bool `json:"public_transit_page_enabled"`
 
 	// Pelican showcase feature (user-facing gallery; limits stay admin-only)
 	PelicanShowcaseEnabled bool `json:"pelican_showcase_enabled"`
 
 	// Subscription feature switch (see SystemSettings.SubscriptionEnabled)
-	SubscriptionEnabled bool `json:"subscription_enabled"`
+	SubscriptionEnabled     bool `json:"subscription_enabled"`
+	APIKeyMultiGroupEnabled bool `json:"api_key_multi_group_enabled"`
 
 	// Model Plaza feature (public group/model pricing showcase)
-	ModelPlazaEnabled       bool `json:"model_plaza_enabled"`
-	ModelPlazaRequireAuth   bool `json:"model_plaza_require_auth"`
-	PluginManagementEnabled bool `json:"plugin_management_enabled"`
+	ModelPlazaEnabled       bool   `json:"model_plaza_enabled"`
+	ModelPlazaMode          string `json:"model_plaza_mode"`
+	ModelPlazaRequireAuth   bool   `json:"model_plaza_require_auth"`
+	PluginManagementEnabled bool   `json:"plugin_management_enabled"`
 
 	// Support tickets ("网站工单") feature switch
 	SupportTicketEnabled bool `json:"support_ticket_enabled"`
 	LotteryEnabled       bool `json:"lottery_enabled"`
 
 	// Affiliate (邀请返利) feature toggle
-	AffiliateEnabled bool `json:"affiliate_enabled"`
+	AffiliateEnabled     bool `json:"affiliate_enabled"`
+	AgentResellerEnabled bool `json:"agent_reseller_enabled"`
 
 	// 风控中心功能开关
 	RiskControlEnabled bool `json:"risk_control_enabled"`
@@ -497,6 +534,8 @@ type PublicSettings struct {
 
 	// 是否向终端用户展示上游响应里声明的实际模型。默认关闭。
 	UsageShowUpstreamResponseModelToUsers bool `json:"usage_show_upstream_response_model_to_users"`
+	// 站点主题（只读公开；写入见 UpdateSiteTheme）
+	SiteTheme SiteThemeSettings
 }
 
 type LoginAgreementDocument struct {
@@ -612,6 +651,7 @@ func DefaultRectifierSettings() *RectifierSettings {
 		Enabled:                  true,
 		ThinkingSignatureEnabled: true,
 		ThinkingBudgetEnabled:    true,
+		APIKeySignatureEnabled:   true,
 	}
 }
 

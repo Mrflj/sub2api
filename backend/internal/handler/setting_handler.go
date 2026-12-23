@@ -44,6 +44,7 @@ func (h *SettingHandler) GetPublicSettings(c *gin.Context) {
 	}
 
 	response.Success(c, dto.PublicSettings{
+		TeamsEnabled: settings.TeamsEnabled, SubsitesEnabled: settings.SubsitesEnabled, SubsiteID: settings.SubsiteID,
 		RegistrationEnabled:                 settings.RegistrationEnabled,
 		EmailVerifyEnabled:                  settings.EmailVerifyEnabled,
 		ForceEmailOnThirdPartySignup:        settings.ForceEmailOnThirdPartySignup,
@@ -81,8 +82,10 @@ func (h *SettingHandler) GetPublicSettings(c *gin.Context) {
 		PurchaseSubscriptionURL:             settings.PurchaseSubscriptionURL,
 		TableDefaultPageSize:                settings.TableDefaultPageSize,
 		TablePageSizeOptions:                settings.TablePageSizeOptions,
+		CatfkEnabled:                        settings.CatfkEnabled,
 		CustomMenuItems:                     dto.ParseUserVisibleMenuItems(settings.CustomMenuItems),
 		CustomEndpoints:                     dto.ParseCustomEndpoints(settings.CustomEndpoints),
+		QQOAuthEnabled:                      settings.QQOAuthEnabled,
 		DingTalkOAuthEnabled:                settings.DingTalkOAuthEnabled,
 		LinuxDoOAuthEnabled:                 settings.LinuxDoOAuthEnabled,
 		WeChatOAuthEnabled:                  settings.WeChatOAuthEnabled,
@@ -94,6 +97,7 @@ func (h *SettingHandler) GetPublicSettings(c *gin.Context) {
 		GitHubOAuthEnabled:                  settings.GitHubOAuthEnabled,
 		GoogleOAuthEnabled:                  settings.GoogleOAuthEnabled,
 		BackendModeEnabled:                  settings.BackendModeEnabled,
+		MCPEnabled:                          settings.MCPEnabled,
 		PaymentEnabled:                      settings.PaymentEnabled,
 		PaymentBalanceDisabled:              settings.PaymentBalanceDisabled,
 		Version:                             h.version,
@@ -117,15 +121,20 @@ func (h *SettingHandler) GetPublicSettings(c *gin.Context) {
 		AvailableChannelsEnabled: settings.AvailableChannelsEnabled,
 		PelicanShowcaseEnabled:   settings.PelicanShowcaseEnabled,
 		SubscriptionEnabled:      settings.SubscriptionEnabled,
+		APIKeyMultiGroupEnabled:  settings.APIKeyMultiGroupEnabled,
+		PublicTransitEnabled:     settings.PublicTransitEnabled,
+		PublicTransitPageEnabled: settings.PublicTransitPageEnabled,
 
 		ModelPlazaEnabled:       settings.ModelPlazaEnabled,
+		ModelPlazaMode:          settings.ModelPlazaMode,
 		ModelPlazaRequireAuth:   settings.ModelPlazaRequireAuth,
 		PluginManagementEnabled: settings.PluginManagementEnabled,
 
 		SupportTicketEnabled: settings.SupportTicketEnabled,
 		LotteryEnabled:       settings.LotteryEnabled,
 
-		AffiliateEnabled: settings.AffiliateEnabled,
+		AffiliateEnabled:     settings.AffiliateEnabled,
+		AgentResellerEnabled: settings.AgentResellerEnabled,
 
 		RiskControlEnabled: settings.RiskControlEnabled,
 
@@ -134,6 +143,11 @@ func (h *SettingHandler) GetPublicSettings(c *gin.Context) {
 		UsageShowCacheRate:                    settings.UsageShowCacheRate,
 		UsageShowCacheRateToUsers:             settings.UsageShowCacheRateToUsers,
 		UsageShowUpstreamResponseModelToUsers: settings.UsageShowUpstreamResponseModelToUsers,
+		ThemePrimary:                          settings.SiteTheme.Primary,
+		ThemeNeutral:                          settings.SiteTheme.Neutral,
+		ThemeRadius:                           settings.SiteTheme.Radius,
+		ThemeFont:                             settings.SiteTheme.Font,
+		ThemeDefaultMode:                      settings.SiteTheme.DefaultMode,
 	})
 }
 

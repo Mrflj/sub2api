@@ -1,6 +1,9 @@
 package adminaccess
 
-import "slices"
+import (
+	"slices"
+	"strings"
+)
 
 type Permission struct {
 	ID       string `json:"id"`
@@ -41,7 +44,7 @@ var definitions = []permissionDefinition{
 	{Permission{"users.balance.write", "增减任意用户余额", "财务", "global"}, []string{"POST /users/:id/balance"}},
 	{Permission{"users.quotas.read", "读取全站用户平台额度", "用户", "global"}, []string{"GET /users/:id/platform-quotas"}},
 	{Permission{"users.quotas.write", "修改与重置全站用户平台额度", "用户", "global"}, []string{"PUT /users/:id/platform-quotas", "POST /users/:id/platform-quotas/reset"}},
-	{Permission{"groups.read", "读取所有分组配置", "分组", "global"}, []string{"GET /groups", "GET /groups/all", "GET /groups/:id", "GET /groups/:id/rate-multipliers", "GET /groups/:id/composite-routes", "GET /groups/:id/model-allowlist-candidates", "GET /groups/:id/anti-distillation"}},
+	{Permission{"groups.read", "读取所有分组配置", "分组", "global"}, []string{"GET /groups", "GET /groups/all", "GET /groups/:id", "GET /groups/:id/rate-multipliers", "GET /groups/:id/composite-routes", "GET /groups/:id/model-allowlist-candidates", "GET /groups/:id/anti-distillation", "GET /groups/:id/prepend-prompt"}},
 	{Permission{"usage.read", "读取全站用量明细及用户用量", "报表", "global"}, []string{"GET /usage", "GET /usage/stats", "GET /usage/latency-report", "GET /users/:id/usage"}},
 	{Permission{"payment.read", "读取全站支付订单与报表", "财务", "global"}, []string{"GET /payment/dashboard", "GET /payment/orders", "GET /payment/orders/:id"}},
 	{Permission{"payment.cancel", "取消支付订单", "财务", "global"}, []string{"POST /payment/orders/:id/cancel"}},
@@ -79,6 +82,14 @@ func PermissionCatalog() []Permission {
 
 // RouteAllowed 只检查动作准入；账户资源及字段必须再由专用处理器检查。
 func RouteAllowed(policy Policy, method, path string) bool {
+	// Personal billing decisions require a human administrator even for a
+	// key that can otherwise administer the entire site.
+	if path == "/api/v1/admin/users/:id/team-deposit-review" {
+		return false
+	}
+	if policy.FullAccess {
+		return strings.HasPrefix(path, "/api/v1/admin/") && !strings.HasPrefix(path, "/api/v1/admin/settings/admin-api-key")
+	}
 	target := method + " " + path
 	for _, definition := range definitions {
 		matched := false

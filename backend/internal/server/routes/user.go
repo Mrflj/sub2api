@@ -46,19 +46,32 @@ func RegisterUserRoutes(
 		user := authenticated.Group("/user")
 		{
 			user.GET("/profile", h.User.GetProfile)
+			user.GET("/auto-credit", h.User.GetMyAutoCredit)
 			if h.Admin != nil && h.Admin.Setting != nil {
 				user.GET("/key-risks", h.Admin.Setting.GetMyKeyRisks)
 				user.POST("/key-risks/:id/acknowledge", h.Admin.Setting.AcknowledgeMyKeyRisk)
+				user.POST("/key-risks/:id/keys/:key_id/ip", h.Admin.Setting.AddMyKeyRiskIPRule)
 			}
 			if h.Admin != nil && h.Admin.PromptAudit != nil {
 				user.GET("/security/summary", h.Admin.PromptAudit.MyPenaltySummary)
 				user.GET("/security/events", h.Admin.PromptAudit.MyPenaltyEvents)
 				user.GET("/security/events/:id", h.Admin.PromptAudit.MyPenaltyEvent)
 			}
+			if h.MCPOAuth != nil {
+				user.GET("/mcp/config", h.MCPOAuth.ConnectionConfig)
+				user.GET("/mcp/grants", h.MCPOAuth.ListGrants)
+				user.DELETE("/mcp/grants/:id", h.MCPOAuth.RevokeGrant)
+				user.GET("/mcp/authorize", h.MCPOAuth.Preview)
+				user.POST("/mcp/authorize", h.MCPOAuth.Decide)
+			}
 			user.PUT("/password", h.User.ChangePassword)
 			user.PUT("", h.User.UpdateProfile)
 			user.GET("/aff", h.User.GetAffiliate)
 			user.POST("/aff/transfer", h.User.TransferAffiliateQuota)
+			user.GET("/aff/agent/groups", h.User.GetMyAgentGroupRates)
+			user.PUT("/aff/agent/groups/:group_id/rate", h.User.UpdateMyAgentSellMultiplier)
+			user.GET("/aff/agent/settlements", h.User.GetMyAgentSettlements)
+			user.GET("/aff/agent/totals", h.User.GetMyAgentTotals)
 			user.POST("/account-bindings/email/send-code", h.User.SendEmailBindingCode)
 			user.POST("/account-bindings/email", h.User.BindEmailIdentity)
 			user.DELETE("/account-bindings/:provider", h.User.UnbindIdentity)
@@ -129,18 +142,24 @@ func RegisterUserRoutes(
 			channels.GET("/available", h.AvailableChannel.List)
 		}
 
+		// Video history is session-owned metadata, with bounded reads and no
+		// generation or billing action exposed through the panel.
+		videos := authenticated.Group("/video-tasks")
+		videos.Use(panelRateLimiter.Heavy())
+		videos.GET("", h.VideoTask.List)
+		videos.GET("/keys", h.VideoTask.Keys)
+		videos.GET("/:id", h.VideoTask.Get)
+		videos.GET("/:id/outputs/:output/content", h.VideoTask.Content)
+
 		// 使用记录（聚合统计属重查询，叠加更严格的按用户限流）
 		usage := authenticated.Group("/usage")
 		usage.Use(panelRateLimiter.Heavy())
 		{
 			usage.GET("", h.Usage.List)
 			usage.POST("/settled-debits", h.Usage.SettledDebits)
-			usage.GET("/traffic", h.Usage.Traffic)
-			usage.GET("/traffic/keys", h.Usage.TrafficKeys)
 			usage.GET("/errors", h.Usage.ListErrors)
 			usage.GET("/errors/:id", h.Usage.GetErrorDetail)
 			usage.GET("/:id", h.Usage.GetByID)
-			usage.GET("/:id/timing", h.Usage.ObserverTiming)
 			usage.GET("/filter-options", h.Usage.ObserverFilterOptions)
 			usage.GET("/stats", h.Usage.Stats)
 			// User dashboard endpoints
@@ -168,6 +187,16 @@ func RegisterUserRoutes(
 			tickets.POST("/:id/messages", h.SupportTicket.Reply)
 			tickets.POST("/:id/close", h.SupportTicket.Close)
 			tickets.POST("/:id/reopen", h.SupportTicket.Reopen)
+		}
+
+		if shop := h.Catfk; shop != nil {
+			catfk := authenticated.Group("/catfk")
+			catfk.GET("/products", shop.Products)
+			catfk.POST("/quote", panelRateLimiter.Heavy(), shop.Quote)
+			catfk.POST("/order", panelRateLimiter.Heavy(), shop.Create)
+			catfk.POST("/checkout", panelRateLimiter.Heavy(), shop.Checkout)
+			catfk.POST("/query", shop.Check(false))
+			catfk.POST("/redeem", panelRateLimiter.Heavy(), shop.Check(true))
 		}
 
 		// 卡密兑换

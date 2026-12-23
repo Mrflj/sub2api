@@ -9,27 +9,116 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 )
 
-// ResponsesToAnthropicRequest converts a Responses API request into an
-// Anthropic Messages request. This is the reverse of AnthropicToResponses and
-// enables Anthropic platform groups to accept OpenAI Responses API requests
-// by converting them to the native /v1/messages format before forwarding upstream.
+// ResponsesToAnthropicOptions separates actual Anthropic targets from callers
+// that use Anthropic blocks only as an intermediate representation.
+type ResponsesToAnthropicOptions struct {
+	PreserveFileIDs bool
+	// LegacyMedia is only for intermediate providers that intentionally omit
+	// unsupported remote media. Default conversions retain local URL handling.
+	LegacyMedia bool
+	// StrictMedia validates MIME and encoding for an actual Anthropic target.
+	// Leave false when these blocks are only an intermediate representation.
+	StrictMedia bool
+	// NativeTarget marks a request that is sent to an Anthropic Messages
+	// endpoint as converted. Only then does the conversion use what Messages
+	// alone can honor: stop becomes stop_sequences, a strict json_schema
+	// text.format becomes output_config.format on Claude models, and models
+	// that reject a manual thinking budget get adaptive thinking. Intermediate
+	// callers translate these from their own request.
+	NativeTarget bool
+}
+
+// ResponsesToAnthropicRequest keeps the original schema round-trip and media
+// policy for existing converters. Explicit intermediate callers handle format
+// themselves; native Messages endpoints use Claude's strict schema rules.
 func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, error) {
+	out, err := ResponsesToAnthropicRequestWithOptions(req, ResponsesToAnthropicOptions{})
+	if err != nil || req.Text == nil || len(normalizedRawJSON(req.Text.Format)) == 0 {
+		return out, err
+	}
+	format, err := roundTripAnthropicOutputFormat(req.Text.Format)
+	if err != nil {
+		return nil, err
+	}
+	setAnthropicOutputFormat(out, format)
+	return out, nil
+}
+
+// ResponsesToAnthropicRequestWithOptions converts a request with an explicit target policy.
+func ResponsesToAnthropicRequestWithOptions(req *ResponsesRequest, opts ResponsesToAnthropicOptions) (*AnthropicRequest, error) {
+	out, err := responsesToAnthropicRequest(req, opts)
+	if err != nil {
+		return nil, err
+	}
+	if opts.NativeTarget {
+		applyResponsesOutputControls(out, req)
+	}
+	return out, nil
+}
+
+// applyResponsesOutputControls carries the output controls of a Responses
+// request that an Anthropic Messages endpoint honors under another name.
+func applyResponsesOutputControls(out *AnthropicRequest, req *ResponsesRequest) {
+	out.StopSeqs = responsesStopToAnthropicStopSequences(req.Stop)
+	// Structured output is a Claude feature; other providers behind the
+	// Messages protocol keep ignoring text.format.
+	if req.Text == nil || !strings.Contains(strings.ToLower(req.Model), "claude") {
+		return
+	}
+	setAnthropicOutputFormat(out, responsesTextFormatToAnthropicOutputFormat(req.Text.Format))
+}
+
+func setAnthropicOutputFormat(out *AnthropicRequest, format json.RawMessage) {
+	if len(format) > 0 {
+		if out.OutputConfig == nil {
+			out.OutputConfig = &AnthropicOutputConfig{}
+		}
+		out.OutputConfig.Format = format
+	}
+}
+
+// responsesStopToAnthropicStopSequences converts stop (a string or an array of
+// strings) to stop_sequences. Anthropic rejects a sequence without a
+// non-whitespace character, so those are left out.
+func responsesStopToAnthropicStopSequences(raw json.RawMessage) []string {
+	raw = normalizedRawJSON(raw)
+	if len(raw) == 0 {
+		return nil
+	}
+	var sequences []string
+	var single string
+	if err := json.Unmarshal(raw, &single); err == nil {
+		sequences = []string{single}
+	} else if err := json.Unmarshal(raw, &sequences); err != nil {
+		return nil
+	}
+	var out []string
+	for _, sequence := range sequences {
+		if strings.TrimSpace(sequence) != "" {
+			out = append(out, sequence)
+		}
+	}
+	return out
+}
+
+func responsesToAnthropicRequest(req *ResponsesRequest, opts ResponsesToAnthropicOptions) (*AnthropicRequest, error) {
 	isOpus55 := claude.IsOpus55(req.Model)
 	isSonnet55 := claude.IsSonnet55(req.Model)
 	isHaiku55 := claude.IsHaiku55(req.Model)
 	isFableOrMythos52 := claude.IsFable52(req.Model) || claude.IsMythos52(req.Model)
 	isAdaptiveModel := isOpus55 || isSonnet55 || isHaiku55 || isFableOrMythos52
-	system, messages, err := convertResponsesInputToAnthropic(req.Instructions, req.Input, isAdaptiveModel)
+	system, messages, err := convertResponsesInputToAnthropicWithOptions(req.Instructions, req.Input, isAdaptiveModel, opts)
 	if err != nil {
 		return nil, err
 	}
 
 	out := &AnthropicRequest{
-		Model:       req.Model,
-		Messages:    messages,
-		Temperature: req.Temperature,
-		TopP:        req.TopP,
-		Stream:      req.Stream,
+		DeepSeekRequestFields: req.objects(),
+		Model:                 req.Model,
+		Messages:              messages,
+		Temperature:           req.Temperature,
+		TopP:                  req.TopP,
+		Stream:                req.Stream,
 	}
 
 	if len(system) > 0 {
@@ -47,21 +136,12 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, erro
 	if req.TopLogprobs != nil {
 		return nil, unsupportedRequestConversion("top_logprobs has no equivalent in Messages")
 	}
-	if req.Text != nil && req.Text.Verbosity != "" && req.Text.Verbosity != "medium" {
+	if !opts.NativeTarget && req.Text != nil && req.Text.Verbosity != "" && req.Text.Verbosity != "medium" {
 		return nil, unsupportedRequestConversion("text.verbosity %q has no equivalent in Messages", req.Text.Verbosity)
 	}
 	for _, include := range req.Include {
 		if include == "message.output_text.logprobs" {
 			return nil, unsupportedRequestConversion("logprobs has no equivalent in Messages")
-		}
-	}
-	if req.Text != nil && len(normalizedRawJSON(req.Text.Format)) > 0 {
-		format, err := responsesTextFormatToAnthropicOutputFormat(req.Text.Format)
-		if err != nil {
-			return nil, err
-		}
-		if len(format) > 0 {
-			out.OutputConfig = &AnthropicOutputConfig{Format: format}
 		}
 	}
 
@@ -160,6 +240,8 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, erro
 
 	// reasoning.effort → output_config.effort + thinking
 	if req.Reasoning != nil && req.Reasoning.Effort != "" {
+		// Pricing uses the forwarded effort. Keep the existing xhigh -> max
+		// mapping on this path even for models that reject a manual budget.
 		effort := mapResponsesEffortToAnthropic(req.Reasoning.Effort)
 		if out.OutputConfig == nil {
 			out.OutputConfig = &AnthropicOutputConfig{}
@@ -167,14 +249,38 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, erro
 		out.OutputConfig.Effort = effort
 		// Enable thinking for non-low efforts
 		if effort != "low" {
-			out.Thinking = &AnthropicThinking{
-				Type:         "enabled",
-				BudgetTokens: defaultThinkingBudget(effort),
+			if opts.NativeTarget && claude.RejectsManualThinkingBudget(req.Model) {
+				out.Thinking = &AnthropicThinking{Type: "adaptive"}
+			} else {
+				out.Thinking = &AnthropicThinking{
+					Type:         "enabled",
+					BudgetTokens: defaultThinkingBudget(effort),
+				}
 			}
 		}
 	}
+	ensureMaxTokensAboveThinkingBudget(out)
 
 	return out, nil
+}
+
+// thinkingBudgetMaxTokensPadding is the room left above budget_tokens when
+// max_tokens has to be raised; same value as antigravity.MaxTokensBudgetPadding.
+const thinkingBudgetMaxTokensPadding = 1000
+
+// ensureMaxTokensAboveThinkingBudget keeps an enabled thinking budget valid.
+// Anthropic requires max_tokens > thinking.budget_tokens, but the effort-derived
+// budget (high 10240, max 32768) is larger than the 8192 default used when the
+// Responses request carries no max_output_tokens, and Codex never sends one,
+// so every effort above medium was rejected with a 400. Raise max_tokens the
+// same way the Antigravity transformer does (ensureMaxTokensGreaterThanBudget).
+func ensureMaxTokensAboveThinkingBudget(out *AnthropicRequest) {
+	if out == nil || out.Thinking == nil || out.Thinking.Type != "enabled" {
+		return
+	}
+	if budget := out.Thinking.BudgetTokens; budget > 0 && out.MaxTokens <= budget {
+		out.MaxTokens = budget + thinkingBudgetMaxTokensPadding
+	}
 }
 
 // defaultThinkingBudget returns a sensible thinking budget based on effort level.
@@ -211,9 +317,15 @@ func mapResponsesEffortToAnthropic(effort string) string {
 // a Responses API instructions + input array. Returns the system as raw JSON
 // (for Anthropic's polymorphic system field) and a list of Anthropic messages.
 func convertResponsesInputToAnthropic(instructions string, inputRaw json.RawMessage, preserveThinking bool) (json.RawMessage, []AnthropicMessage, error) {
+	return convertResponsesInputToAnthropicWithOptions(instructions, inputRaw, preserveThinking, ResponsesToAnthropicOptions{})
+}
+
+func convertResponsesInputToAnthropicWithOptions(instructions string, inputRaw json.RawMessage, preserveThinking bool, opts ResponsesToAnthropicOptions) (json.RawMessage, []AnthropicMessage, error) {
 	var systemParts []string
+	var systemBlocks []AnthropicContentBlock
 	if strings.TrimSpace(instructions) != "" {
 		systemParts = append(systemParts, strings.TrimSpace(instructions))
+		systemBlocks = append(systemBlocks, AnthropicContentBlock{Type: "text", Text: strings.TrimSpace(instructions)})
 	}
 
 	// Try as plain string input.
@@ -235,11 +347,22 @@ func convertResponsesInputToAnthropic(instructions string, inputRaw json.RawMess
 	var messages []AnthropicMessage
 
 	for _, item := range items {
+		if item.Type == "function_call_output" && strings.TrimSpace(item.CallID) == "" {
+			return nil, nil, fmt.Errorf("standalone function_call_output requires native Responses and cannot be represented by Anthropic Messages")
+		}
 		switch {
+		case opts.PreserveFileIDs && item.FileID != "" && (item.Type == "input_file" || item.Type == "input_image"):
+			block, err := responsesMediaPartToAnthropicBlock(ResponsesContentPart{Type: item.Type, FileID: item.FileID}, opts)
+			if err != nil {
+				return nil, nil, err
+			}
+			content, _ := json.Marshal([]*AnthropicContentBlock{block})
+			messages = append(messages, AnthropicMessage{Role: "user", Content: content})
 		case item.Role == "system" || item.Role == "developer":
 			text := extractTextFromContent(item.Content)
 			if text != "" {
 				systemParts = append(systemParts, text)
+				systemBlocks = append(systemBlocks, responsesSystemCacheBlocks(item.Content)...)
 			}
 
 		case item.Type == "function_call":
@@ -249,10 +372,11 @@ func convertResponsesInputToAnthropic(instructions string, inputRaw json.RawMess
 				input = json.RawMessage(item.Arguments)
 			}
 			block := AnthropicContentBlock{
-				Type:  "tool_use",
-				ID:    fromResponsesCallIDToAnthropic(item.CallID),
-				Name:  item.Name,
-				Input: input,
+				Type:         "tool_use",
+				ID:           fromResponsesCallIDToAnthropic(item.CallID),
+				Name:         item.Name,
+				Input:        input,
+				CacheControl: item.CacheControl,
 			}
 			blockJSON, _ := json.Marshal([]AnthropicContentBlock{block})
 			messages = append(messages, AnthropicMessage{
@@ -262,14 +386,15 @@ func convertResponsesInputToAnthropic(instructions string, inputRaw json.RawMess
 
 		case item.Type == "function_call_output":
 			// function_call_output → user message with tool_result block
-			contentJSON, err := responsesFunctionOutputToAnthropicContent(item)
+			contentJSON, err := responsesFunctionOutputToAnthropicContent(item, opts)
 			if err != nil {
 				return nil, nil, err
 			}
 			block := AnthropicContentBlock{
-				Type:      "tool_result",
-				ToolUseID: fromResponsesCallIDToAnthropic(item.CallID),
-				Content:   contentJSON,
+				Type:         "tool_result",
+				ToolUseID:    fromResponsesCallIDToAnthropic(item.CallID),
+				Content:      contentJSON,
+				CacheControl: item.CacheControl,
 			}
 			blockJSON, _ := json.Marshal([]AnthropicContentBlock{block})
 			messages = append(messages, AnthropicMessage{
@@ -300,7 +425,7 @@ func convertResponsesInputToAnthropic(instructions string, inputRaw json.RawMess
 			}
 
 		case item.Role == "user":
-			content, err := convertResponsesUserToAnthropicContent(item.Content)
+			content, err := convertResponsesUserToAnthropicContent(item.Content, opts)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -338,7 +463,7 @@ func convertResponsesInputToAnthropic(instructions string, inputRaw json.RawMess
 			if item.Content == nil {
 				continue
 			}
-			content, err := convertResponsesUserToAnthropicContent(item.Content)
+			content, err := convertResponsesUserToAnthropicContent(item.Content, opts)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -361,15 +486,12 @@ func convertResponsesInputToAnthropic(instructions string, inputRaw json.RawMess
 	messages = normalizeAnthropicToolPairing(messages)
 	messages = mergeConsecutiveMessages(messages)
 
-	var system json.RawMessage
-	if len(systemParts) > 0 {
-		system, _ = json.Marshal(strings.Join(systemParts, "\n\n"))
-	}
+	system := marshalAnthropicSystemCache(systemParts, systemBlocks)
 
 	return system, messages, nil
 }
 
-func responsesFunctionOutputToAnthropicContent(item ResponsesInputItem) (json.RawMessage, error) {
+func responsesFunctionOutputToAnthropicContent(item ResponsesInputItem, opts ResponsesToAnthropicOptions) (json.RawMessage, error) {
 	if len(item.outputRaw) == 0 {
 		output := item.Output
 		if output == "" {
@@ -386,14 +508,17 @@ func responsesFunctionOutputToAnthropicContent(item ResponsesInputItem) (json.Ra
 			switch part.Type {
 			case "input_text", "output_text", "text":
 				if part.Text != "" {
-					blocks = append(blocks, AnthropicContentBlock{Type: "text", Text: part.Text})
+					blocks = append(blocks, AnthropicContentBlock{Type: "text", Text: part.Text, CacheControl: part.CacheControl})
 				}
 			case "input_image", "input_file", "video_url", "input_video", "video", "input_audio", "audio":
-				block, err := responsesMediaToAnthropicBlock(part)
+				block, err := responsesMediaPartToAnthropicBlock(part, opts)
 				if err != nil {
 					return nil, err
 				}
-				blocks = append(blocks, block)
+				if block != nil {
+					block.CacheControl = part.CacheControl
+					blocks = append(blocks, *block)
+				}
 			}
 		}
 		if len(blocks) > 0 {
@@ -578,7 +703,7 @@ func anthropicContentIsOnlyBlankText(content json.RawMessage) bool {
 	return true
 }
 
-func convertResponsesUserToAnthropicContent(raw json.RawMessage) (json.RawMessage, error) {
+func convertResponsesUserToAnthropicContent(raw json.RawMessage, opts ResponsesToAnthropicOptions) (json.RawMessage, error) {
 	if len(raw) == 0 {
 		return json.Marshal("") // empty string content
 	}
@@ -602,16 +727,20 @@ func convertResponsesUserToAnthropicContent(raw json.RawMessage) (json.RawMessag
 		case "input_text", "text":
 			if p.Text != "" {
 				blocks = append(blocks, AnthropicContentBlock{
-					Type: "text",
-					Text: p.Text,
+					Type:         "text",
+					Text:         p.Text,
+					CacheControl: p.CacheControl,
 				})
 			}
 		case "input_image", "input_file", "video_url", "input_video", "video", "input_audio", "audio":
-			block, err := responsesMediaToAnthropicBlock(p)
+			block, err := responsesMediaPartToAnthropicBlock(p, opts)
 			if err != nil {
 				return nil, err
 			}
-			blocks = append(blocks, block)
+			if block != nil {
+				block.CacheControl = p.CacheControl
+				blocks = append(blocks, *block)
+			}
 		}
 	}
 
@@ -646,8 +775,9 @@ func convertResponsesAssistantToAnthropicContent(raw json.RawMessage) (json.RawM
 		case "output_text", "text":
 			if p.Text != "" {
 				blocks = append(blocks, AnthropicContentBlock{
-					Type: "text",
-					Text: p.Text,
+					Type:         "text",
+					Text:         p.Text,
+					CacheControl: p.CacheControl,
 				})
 			}
 		}
@@ -748,19 +878,25 @@ func parseContentBlocks(raw json.RawMessage) []AnthropicContentBlock {
 func convertResponsesToAnthropicTools(tools []ResponsesTool) []AnthropicTool {
 	var out []AnthropicTool
 	for _, t := range tools {
-		switch t.Type {
-		case "web_search", "google_search", "web_search_20250305":
+		switch {
+		case t.Type == "deepseek_web_search", t.Type == "deepseek_read_url":
+			name := t.Name
+			if name == "" {
+				name = t.Type // Messages requires a name for a server tool.
+			}
+			out = append(out, AnthropicTool{Type: t.Type, Name: name, deepSeekDeclaration: t.deepSeekDeclaration})
+		case strings.HasPrefix(t.Type, "web_search"), t.Type == "google_search":
 			out = append(out, AnthropicTool{
 				Type: "web_search_20250305",
 				Name: "web_search",
 			})
-		case "function":
+		case t.Type == "function":
 			out = append(out, AnthropicTool{
 				Name:        t.Name,
 				Description: t.Description,
 				InputSchema: normalizeAnthropicInputSchema(t.Parameters),
 			})
-		case "custom":
+		case t.Type == "custom":
 			out = append(out, AnthropicTool{
 				Name:        t.Name,
 				Description: t.Description,
@@ -775,6 +911,7 @@ func convertResponsesToAnthropicTools(tools []ResponsesTool) []AnthropicTool {
 				InputSchema: normalizeAnthropicInputSchema(t.Parameters),
 			})
 		}
+		out[len(out)-1].CacheControl = t.CacheControl
 	}
 	return out
 }

@@ -101,8 +101,9 @@ type channelCache struct {
 	groupPlatform           map[int64]string                                    // groupID → platform
 
 	// 冷路径（CRUD 操作）
-	byID     map[int64]*Channel
-	loadedAt time.Time
+	byID            map[int64]*Channel
+	loadedAt        time.Time
+	isErrorFallback bool
 }
 
 // ChannelMappingResult 渠道映射查找结果
@@ -283,6 +284,7 @@ func expandMappingToCache(cache *channelCache, ch *Channel, gid int64, platform 
 func (s *ChannelService) storeErrorCache() {
 	errorCache := newEmptyChannelCache()
 	errorCache.loadedAt = time.Now().Add(-(channelCacheTTL - channelErrorTTL))
+	errorCache.isErrorFallback = true
 	s.cache.Store(errorCache)
 }
 
@@ -508,6 +510,45 @@ func (s *ChannelService) GetChannelForGroup(ctx context.Context, groupID int64) 
 	return ch.Clone(), nil
 }
 
+// GetChannelForGroupStrict 与 GetChannelForGroup 类似，但在数据库加载失败后的短时
+// error-backoff 空缓存窗口期内仍返回错误，供安全/特性开关实现 fail-closed 策略。
+func (s *ChannelService) GetChannelForGroupStrict(ctx context.Context, groupID int64) (*Channel, error) {
+	cache, err := s.loadCache(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if cache.isErrorFallback {
+		return nil, fmt.Errorf("channel cache is in error backoff state")
+	}
+	ch, ok := cache.channelByGroupID[groupID]
+	if !ok || !ch.IsActive() {
+		return nil, nil
+	}
+	return ch.Clone(), nil
+}
+
+// ResponseModelExposedChannels 返回给定渠道 ID 中开启了"向用户显示实际响应模型"的集合。
+// 只读取内存缓存（与网关热路径共用），不会产生额外的数据库查询。
+func (s *ChannelService) ResponseModelExposedChannels(ctx context.Context, ids []int64) map[int64]bool {
+	if s == nil || len(ids) == 0 {
+		return nil
+	}
+	cache, err := s.loadCache(ctx)
+	if err != nil || cache == nil {
+		return nil
+	}
+	var out map[int64]bool
+	for _, id := range ids {
+		if ch, ok := cache.byID[id]; ok && ch.IsResponseModelExposed() {
+			if out == nil {
+				out = make(map[int64]bool, len(ids))
+			}
+			out[id] = true
+		}
+	}
+	return out
+}
+
 // GetGroupPlatform 获取分组的平台标识（从缓存）
 func (s *ChannelService) GetGroupPlatform(ctx context.Context, groupID int64) string {
 	cache, err := s.loadCache(ctx)
@@ -626,17 +667,27 @@ func resolveMapping(lk *channelLookup, groupID int64, model string) ChannelMappi
 }
 
 // checkRestricted 基于已查找的渠道信息检查模型是否被限制。
-// 只在本平台的定价列表中查找。
+// 只在本平台的定价列表中查找；匹配顺序与 lookupChannelPricingNormalized 对齐
+// （字面 → Codex 归一 → 剥 ":tag"），避免基础名渠道价能计费却被模型限制误拦截。
 func checkRestricted(lk *channelLookup, groupID int64, model string) bool {
-	if !lk.channel.RestrictModels {
-		return false
+	return lk.channel.RestrictModels && lookupChannelPriceRule(lk.cache, groupID, lk.platform, model) == nil
+}
+
+// lookupChannelPriceRule keeps the plaza and the dispatch allowlist on the
+// same exact, wildcard, Codex alias and tagged model matching rules.
+func lookupChannelPriceRule(cache *channelCache, groupID int64, platform, model string) *ChannelModelPricing {
+	if price := lookupPricingAcrossPlatforms(cache, groupID, platform, model); price != nil {
+		return price
 	}
-	modelLower := strings.ToLower(model)
-	// 使用与查找定价相同的跨平台逻辑
-	if lookupPricingAcrossPlatforms(lk.cache, groupID, lk.platform, modelLower) != nil {
-		return false
+	if normalized := normalizeKnownOpenAICodexModel(model); normalized != "" && !strings.EqualFold(normalized, strings.TrimSpace(model)) {
+		if price := lookupPricingAcrossPlatforms(cache, groupID, platform, normalized); price != nil {
+			return price
+		}
 	}
-	return true
+	if stripped, ok := normalizePricingModelNameForLookup(model); ok {
+		return lookupPricingAcrossPlatforms(cache, groupID, platform, stripped)
+	}
+	return nil
 }
 
 // ReplaceModelInBody 替换请求体 JSON 中的 model 字段。
@@ -684,6 +735,10 @@ func validatePricingEntries(pricing []ChannelModelPricing) error {
 	if err := validateNoConflictingModels(pricing); err != nil {
 		return err
 	}
+	return validatePricingEntryFields(pricing)
+}
+
+func validatePricingEntryFields(pricing []ChannelModelPricing) error {
 	if err := validatePricingIntervals(pricing); err != nil {
 		return err
 	}
@@ -1122,9 +1177,10 @@ func (s *ChannelService) List(ctx context.Context, params pagination.PaginationP
 
 // modelEntry 表示一个模型模式条目（用于冲突检测）
 type modelEntry struct {
-	pattern  string // 原始模式（如 "claude-*" 或 "claude-opus-4"）
-	prefix   string // lowercase 前缀（通配符去掉 *，精确名保持原样）
-	wildcard bool
+	pattern   string // 原始模式（如 "claude-*" 或 "claude-opus-4"）
+	prefix    string // lowercase 前缀（通配符去掉 *，精确名保持原样）
+	wildcard  bool
+	groupMode BillingMode // Set only for DeepSeek group pricing validation.
 }
 
 // conflictsBetween 检查两个模型模式是否冲突
@@ -1167,10 +1223,21 @@ func toPricingModelEntry(pattern string) modelEntry {
 // validateNoConflictingModels 检查定价列表中是否有冲突模型模式（同一平台下）。
 // 冲突包括：精确重复、通配符之间的前缀包含、通配符与精确名的前缀匹配。
 func validateNoConflictingModels(pricingList []ChannelModelPricing) error {
+	return validatePricingModelPatterns(pricingList, "")
+}
+
+func validatePricingModelPatterns(pricingList []ChannelModelPricing, groupPlatform string) error {
 	byPlatform := make(map[string][]modelEntry)
 	for _, p := range pricingList {
 		for _, model := range p.Models {
-			byPlatform[p.Platform] = append(byPlatform[p.Platform], toPricingModelEntry(model))
+			entry := toPricingModelEntry(model)
+			if groupPlatform == PlatformDeepseek && p.Platform == groupPlatform {
+				entry.groupMode = p.BillingMode
+				if entry.groupMode == "" {
+					entry.groupMode = BillingModeToken
+				}
+			}
+			byPlatform[p.Platform] = append(byPlatform[p.Platform], entry)
 		}
 	}
 	for platform, entries := range byPlatform {
@@ -1179,6 +1246,21 @@ func validateNoConflictingModels(pricingList []ChannelModelPricing) error {
 		}
 	}
 	return nil
+}
+
+// Only standalone tool models can have overlapping token and per-unit cards.
+func separateDeepseekToolUnits(a, b modelEntry) bool {
+	if a.groupMode == BillingModeToken {
+		a, b = b, a
+	}
+	if a.groupMode != BillingModePerRequest || b.groupMode != BillingModeToken {
+		return false
+	}
+	narrower := a
+	if len(b.prefix) > len(a.prefix) || (len(b.prefix) == len(a.prefix) && !b.wildcard) {
+		narrower = b
+	}
+	return (narrower.wildcard && strings.HasPrefix(narrower.prefix, "deepseek-tools-")) || isDeepseekToolPricingPattern(narrower.prefix)
 }
 
 // validateNoConflictingMappings 检查模型映射中是否有冲突的源模式
@@ -1212,7 +1294,7 @@ func validatePricingIntervals(pricingList []ChannelModelPricing) error {
 func detectConflicts(entries []modelEntry, platform, errCode, label string) error {
 	for i := 0; i < len(entries); i++ {
 		for j := i + 1; j < len(entries); j++ {
-			if conflictsBetween(entries[i], entries[j]) {
+			if conflictsBetween(entries[i], entries[j]) && !separateDeepseekToolUnits(entries[i], entries[j]) {
 				return infraerrors.BadRequest(errCode,
 					fmt.Sprintf("%s '%s' and '%s' conflict in platform '%s': overlapping match range "+
 						"(model names are matched case-insensitively, so an existing entry already covers all case variants)",

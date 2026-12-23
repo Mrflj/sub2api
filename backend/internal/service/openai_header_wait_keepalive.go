@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -12,6 +13,19 @@ import (
 )
 
 const openAIHeaderWaitWriterKey = "openai_header_wait_writer"
+const openAIWriteFailedKey = "openai_downstream_write_failed"
+
+// Share only a one-way signal with the transport: a heartbeat can fail while
+// the proxy is connecting, before net/http cancels the inbound request.
+func openAIWriteFailedFlag(c *gin.Context) *atomic.Bool {
+	v, _ := c.Get(openAIWriteFailedKey)
+	if failed, _ := v.(*atomic.Bool); failed != nil {
+		return failed
+	}
+	failed := new(atomic.Bool)
+	c.Set(openAIWriteFailedKey, failed)
+	return failed
+}
 
 // WrapOpenAIResponsesHeaderWait owns the downstream representation across account
 // attempts. No timer runs here. Each physical header wait arms a bounded timer,
@@ -24,7 +38,7 @@ func WrapOpenAIResponsesHeaderWait(c *gin.Context, enabled bool) func() {
 		return func() {}
 	}
 	original := c.Writer
-	w := &openAIHeaderWaitWriter{ResponseWriter: original, c: c}
+	w := &openAIHeaderWaitWriter{ResponseWriter: original, c: c, failed: openAIWriteFailedFlag(c)}
 	c.Set(openAIHeaderWaitWriterKey, w)
 	c.Writer = w
 	return func() {
@@ -42,6 +56,7 @@ type openAIHeaderWaitWriter struct {
 	errorStatus  int
 	terminalSent bool
 	writeErr     error
+	failed       *atomic.Bool
 }
 
 func (w *openAIHeaderWaitWriter) WriteHeader(status int) {
@@ -70,6 +85,7 @@ func (w *openAIHeaderWaitWriter) Write(p []byte) (int, error) {
 	}
 	if err != nil {
 		w.writeErr = err
+		w.failed.Store(true)
 	}
 	return n, err
 }
@@ -82,6 +98,7 @@ func (w *openAIHeaderWaitWriter) FlushError() error {
 	err := FlushGatewayResponse(w.ResponseWriter)
 	if err != nil {
 		w.writeErr = err
+		w.failed.Store(true)
 	}
 	return err
 }
@@ -116,6 +133,7 @@ func (w *openAIHeaderWaitWriter) writeFailure(body []byte) (int, error) {
 	frame := buildOpenAIResponseFailedSSE("", "", time.Now().Unix(), source, message)
 	if _, err := w.ResponseWriter.WriteString(frame); err != nil {
 		w.writeErr = err
+		w.failed.Store(true)
 		return 0, err
 	}
 	if err := w.FlushError(); err != nil {
@@ -155,9 +173,9 @@ func startOpenAIHeaderWaitKeepaliveInterval(c *gin.Context, w *openAIHeaderWaitW
 			}
 			// Stop acquired k.mu: all heartbeat writes happened-before this handoff.
 			k.mu.Lock()
-			n, started := k.bytes, k.started
+			started := k.started
 			k.mu.Unlock()
-			recordOpenAIStreamKeepaliveBytes(c, n)
+			// Request-scoped compact accounting survives Stop; do not count it twice.
 			if started && w.Status() == http.StatusOK && strings.HasPrefix(w.Header().Get("Content-Type"), "text/event-stream") {
 				w.committed = true
 			}
@@ -172,7 +190,7 @@ func OpenAIHeaderWaitDisconnected(c *gin.Context) bool {
 	if c == nil {
 		return false
 	}
-	value, _ := c.Get(openAIHeaderWaitWriterKey)
-	w, _ := value.(*openAIHeaderWaitWriter)
-	return w != nil && w.writeErr != nil
+	value, _ := c.Get(openAIWriteFailedKey)
+	failed, _ := value.(*atomic.Bool)
+	return failed != nil && failed.Load()
 }

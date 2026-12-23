@@ -1158,13 +1158,15 @@ func TestPrepareGrokImageEditNormalizesOfficialImageObjects(t *testing.T) {
 	}
 }
 
-func TestPrepareGrokImageEditRejectsMoreThanThreeSources(t *testing.T) {
-	body := []byte(`{"images":["https://example.com/1.png","https://example.com/2.png","https://example.com/3.png","https://example.com/4.png"]}`)
+func TestPrepareGrokImageEditRejectsMoreThanFiveSources(t *testing.T) {
+	body := []byte(`{"images":["https://example.com/1.png","https://example.com/2.png","https://example.com/3.png","https://example.com/4.png","https://example.com/5.png","https://example.com/6.png"]}`)
 
 	out, _, err := prepareGrokMediaForwardBody(GrokMediaEndpointImagesEdits, body, "application/json")
 	require.Error(t, err)
 	require.Nil(t, out)
-	require.Contains(t, err.Error(), "maximum of 3 source images")
+	var validationErr *GrokMediaInputValidationError
+	require.ErrorAs(t, err, &validationErr)
+	require.Contains(t, err.Error(), "maximum of 5 source images")
 }
 
 func TestNormalizeGrokMediaModelForEndpoint(t *testing.T) {
@@ -1274,7 +1276,7 @@ func TestForwardGrokMediaAppliesAccountModelMappingAfterEndpointNormalization(t 
 			modelMapping:     map[string]any{"grok-imagine-video": "grok-image-video"},
 			wantRequestModel: "grok-imagine-video-1.5",
 			wantUpstream:     "grok-imagine-video-1.5",
-			wantBody:         `{"model":"grok-imagine-video-1.5","prompt":"waves"}`,
+			wantBody:         `{"model":"grok-imagine-video-1.5","prompt":"waves","duration":8,"resolution":"480p"}`,
 			responseBody:     `{"request_id":"video-request-mapped"}`,
 		},
 		{
@@ -1285,7 +1287,7 @@ func TestForwardGrokMediaAppliesAccountModelMappingAfterEndpointNormalization(t 
 			modelMapping:     map[string]any{"grok-imagine-video-1.5": "vendor-image-video"},
 			wantRequestModel: "grok-imagine-video-1.5",
 			wantUpstream:     "vendor-image-video",
-			wantBody:         `{"model":"vendor-image-video","prompt":"animate","image":{"url":"https://example.com/input.png"}}`,
+			wantBody:         `{"model":"vendor-image-video","prompt":"animate","image":{"url":"https://example.com/input.png"},"duration":8,"resolution":"480p"}`,
 			responseBody:     `{"request_id":"image-video-request-mapped"}`,
 		},
 		{
@@ -1735,10 +1737,10 @@ func TestForwardGrokMediaVideoGenerationPreservesImageToVideoModel(t *testing.T)
 	result, err := svc.ForwardGrokMedia(context.Background(), c, account, GrokMediaEndpointVideosGenerations, "", body, "application/json")
 	require.NoError(t, err)
 	require.Equal(t, "https://xai.test/v1/videos/generations", upstream.lastReq.URL.String())
-	require.JSONEq(t, `{"model":"grok-imagine-video-1.5","prompt":"animate","image":{"url":"data:image/png;base64,aW1n"}}`, string(upstream.lastBody))
+	require.JSONEq(t, `{"model":"grok-imagine-video-1.5","prompt":"animate","image":{"url":"data:image/png;base64,aW1n"},"duration":8,"resolution":"480p"}`, string(upstream.lastBody))
 	require.Equal(t, "video-request-456", result.ResponseID)
 	require.Equal(t, "grok-imagine-video-1.5", result.BillingModel)
-	// 未指定 duration 时按上游默认 8 秒计费。
+	// 未指定 duration 时显式发送本站计费默认的 8 秒。
 	require.Equal(t, VideoBillingDefaultDurationSeconds, result.VideoDurationSeconds)
 }
 
@@ -3796,6 +3798,50 @@ func TestFailoverOpenAIUpstreamHTTPErrorUsesOnlyGrokRateLimitPolicy(t *testing.T
 	require.NotNil(t, failoverErr)
 	require.Equal(t, 1, repo.rateLimitedCalls)
 	require.Zero(t, repo.tempUnschedCalls)
+}
+
+func TestSanitizeGrokReasoningNullContentPreservesRequestSemantics(t *testing.T) {
+	for _, tc := range []struct{ name, body, want string }{
+		{"absent", `{ "input": [{"text":"keep the spacing"}] }`, ""},
+		{"quoted", `{ "input": [{"text":"null","nullable":true}] }`, ""},
+		{"incidental suffix", `{ "input":{"text":"pull the full diff"} }`, ""},
+		{"outside input", `{ "metadata":null, "input":{"text":"ok"} }`, ""},
+		{"compaction", `{ "input":[{"type":"compaction","status":null}] }`, ""},
+		{"spaced null", "{\"input\":{\"items\":[null,0,false],\"drop\": \t\r\n null}}", `{"input":{"items":[null,0,false]}}`},
+		{"duplicate input", `{"input":{},"input":{"keep":1,"drop":null}}`, `{"input":{"keep":1}}`},
+		{"null after incidental suffix", `{"input":{"text":"full","drop":null}}`, `{"input":{"text":"full"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := sanitizeGrokReasoningNullContent([]byte(tc.body))
+			require.NoError(t, err)
+			if tc.want == "" {
+				require.Equal(t, tc.body, string(got))
+				return
+			}
+			require.JSONEq(t, tc.want, string(got))
+		})
+	}
+}
+
+func BenchmarkGrokReasoningNullContent(b *testing.B) {
+	history := strings.Repeat("synthetic history ", 60_000)
+	for _, tc := range []struct{ name, prefix, suffix string }{
+		{"Absent", "", `"}]}`},
+		{"Quoted", "", ` return null"}]}`},
+		{"Nested", "", `","metadata":{"drop":null}}]}`},
+		{"Incidental", "pull the full diff ", `"}]}`},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			body := []byte(`{"input":[{"role":"user","content":"` + tc.prefix + history + tc.suffix)
+			b.SetBytes(int64(len(body)))
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := sanitizeGrokReasoningNullContent(body); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
 
 func TestPatchGrokResponsesBody_StripsReasoningContentNull(t *testing.T) {

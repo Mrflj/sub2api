@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -10,6 +11,12 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+var (
+	openAILegacyMessagesFieldBytes = []byte(`"messages"`)
+	openAILegacyPromptFieldBytes   = []byte(`"prompt"`)
+	openAILegacyCommandsFieldBytes = []byte(`"commands"`)
+)
+
 // normalizeOpenAIResponsesLegacyIngress accepts the Chat Completions-shaped
 // payloads that a few Responses clients still emit. Native Responses input is
 // always authoritative because this path has no separate full-replay attempt.
@@ -17,7 +24,48 @@ func normalizeOpenAIResponsesLegacyIngress(body []byte) ([]byte, bool, error) {
 	return normalizeOpenAIResponsesLegacyIngressWithConfig(nil, body)
 }
 
+type legacyResponsesIngressOptions struct {
+	minOutputTokens int
+	// If set, capture a legacy Chat token limit that was raised during normalization.
+	originalMaxOutputTokens *int
+}
+
+func normalizeResponsesLegacyIngressValidated(body []byte, validated bool, opts legacyResponsesIngressOptions) ([]byte, bool, error) {
+	if len(body) == 0 {
+		return body, false, nil
+	}
+	if validated {
+		trimmed := bytes.TrimLeft(body, " \t\r\n")
+		if len(trimmed) > 0 && trimmed[0] == '{' &&
+			!bytes.Contains(body, openAILegacyMessagesFieldBytes) &&
+			!bytes.Contains(body, openAILegacyPromptFieldBytes) &&
+			!bytes.Contains(body, openAILegacyCommandsFieldBytes) &&
+			!JSONMayEscapePlainASCII(body) {
+			return body, false, nil
+		}
+		view := parseRawJSONView(body)
+		if view.IsObject() {
+			hasLegacyField := false
+			view.ForEach(func(key, _ gjson.Result) bool {
+				switch key.Str {
+				case "messages", "prompt", "commands":
+					hasLegacyField = true
+				}
+				return !hasLegacyField
+			})
+			if !hasLegacyField {
+				return body, false, nil
+			}
+		}
+	}
+	return normalizeResponsesLegacyIngress(body, opts)
+}
+
 func normalizeOpenAIResponsesLegacyIngressWithConfig(cfg *config.Config, body []byte) ([]byte, bool, error) {
+	return normalizeResponsesLegacyIngress(body, legacyResponsesIngressOptions{minOutputTokens: configuredMinOutputTokens(cfg)})
+}
+
+func normalizeResponsesLegacyIngress(body []byte, opts legacyResponsesIngressOptions) ([]byte, bool, error) {
 	if len(body) == 0 {
 		return body, false, nil
 	}
@@ -48,7 +96,7 @@ func normalizeOpenAIResponsesLegacyIngressWithConfig(cfg *config.Config, body []
 	if hasMessages {
 		messages, messagesAreArray := messagesValue.([]any)
 		if messagesAreArray && len(messages) > 0 {
-			legacy, err := convertLegacyResponsesMessages(cfg, body)
+			legacy, err := convertLegacyResponsesMessages(body)
 			if err != nil {
 				return body, false, err
 			}
@@ -56,6 +104,12 @@ func normalizeOpenAIResponsesLegacyIngressWithConfig(cfg *config.Config, body []
 			input, hasInput := request["input"]
 			hasNativeInput := hasInput && input != nil
 			if !hasNativeInput {
+				if limit := legacy.maxOutputTokens; limit != nil && *limit < opts.minOutputTokens {
+					if opts.originalMaxOutputTokens != nil {
+						*opts.originalMaxOutputTokens = *limit
+					}
+					legacy.maxOutputTokens = &opts.minOutputTokens
+				}
 				request["input"] = legacy.input
 				applyLegacyResponsesTopLevelFields(request, legacy)
 				delete(request, "previous_response_id")
@@ -95,6 +149,34 @@ func normalizeOpenAIResponsesLegacyIngressWithConfig(cfg *config.Config, body []
 	return normalized, true, nil
 }
 
+// Both ordinary Codex requests and verified OAuth replays use this projection.
+func convertCodexLegacyFunctionControls(body map[string]any) bool {
+	functions, hasFunctions := body["functions"]
+	call, hasCall := body["function_call"]
+	if hasFunctions {
+		if declarations, ok := functions.([]any); ok {
+			tools := make([]any, 0, len(declarations))
+			for _, declaration := range declarations {
+				tools = append(tools, map[string]any{"type": "function", "function": declaration})
+			}
+			body["tools"] = tools
+		}
+		delete(body, "functions")
+	}
+	if hasCall {
+		switch choice := call.(type) {
+		case string:
+			body["tool_choice"] = choice
+		case map[string]any:
+			if name, ok := choice["name"].(string); ok && strings.TrimSpace(name) != "" {
+				body["tool_choice"] = map[string]any{"type": "function", "name": name}
+			}
+		}
+		delete(body, "function_call")
+	}
+	return hasFunctions || hasCall
+}
+
 type convertedLegacyResponsesMessages struct {
 	input              any
 	instructions       string
@@ -110,13 +192,16 @@ type convertedLegacyResponsesMessages struct {
 	hasReasoningEffort bool
 }
 
-func convertLegacyResponsesMessages(cfg *config.Config, body []byte) (convertedLegacyResponsesMessages, error) {
+func convertLegacyResponsesMessages(body []byte) (convertedLegacyResponsesMessages, error) {
 	var converted convertedLegacyResponsesMessages
 	var chatRequest apicompat.ChatCompletionsRequest
 	if err := json.Unmarshal(body, &chatRequest); err != nil {
 		return converted, fmt.Errorf("normalize legacy Responses messages: %w", err)
 	}
-	responsesRequest, err := chatCompletionsToResponses(cfg, &chatRequest)
+	responsesRequest, err := apicompat.ChatCompletionsToResponsesWithMinOutputTokens(&chatRequest, 0)
+	if err == nil && len(deepseekFileIDs(body, APIProtocolChatCompletions)) > 0 {
+		err = apicompat.PreserveChatToolFileIDs(&chatRequest, responsesRequest, false)
+	}
 	if err != nil {
 		return converted, fmt.Errorf("normalize legacy Responses messages: %w", err)
 	}

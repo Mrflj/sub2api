@@ -106,6 +106,8 @@ const (
 	FieldModelPricing = "model_pricing"
 	// FieldClaudeCodeOnly holds the string denoting the claude_code_only field in the database.
 	FieldClaudeCodeOnly = "claude_code_only"
+	// FieldIgnoreClientSystemPrompt holds the string denoting the ignore_client_system_prompt field in the database.
+	FieldIgnoreClientSystemPrompt = "ignore_client_system_prompt"
 	// FieldFallbackGroupID holds the string denoting the fallback_group_id field in the database.
 	FieldFallbackGroupID = "fallback_group_id"
 	// FieldFallbackGroupIDOnInvalidRequest holds the string denoting the fallback_group_id_on_invalid_request field in the database.
@@ -134,6 +136,10 @@ const (
 	FieldForceOpenaiFast = "force_openai_fast"
 	// FieldForceOpenaiUltrafast holds the string denoting the force_openai_ultrafast field in the database.
 	FieldForceOpenaiUltrafast = "force_openai_ultrafast"
+	// FieldForceOpenaiFastOauthOnly holds the string denoting the force_openai_fast_oauth_only field in the database.
+	FieldForceOpenaiFastOauthOnly = "force_openai_fast_oauth_only"
+	// FieldForceOpenaiUltrafastOauthOnly holds the string denoting the force_openai_ultrafast_oauth_only field in the database.
+	FieldForceOpenaiUltrafastOauthOnly = "force_openai_ultrafast_oauth_only"
 	// FieldFreeOpenaiFast holds the string denoting the free_openai_fast field in the database.
 	FieldFreeOpenaiFast = "free_openai_fast"
 	// FieldFreeOpenaiUltrafast holds the string denoting the free_openai_ultrafast field in the database.
@@ -284,6 +290,7 @@ var Columns = []string{
 	FieldLongContextPricingEnabled,
 	FieldModelPricing,
 	FieldClaudeCodeOnly,
+	FieldIgnoreClientSystemPrompt,
 	FieldFallbackGroupID,
 	FieldFallbackGroupIDOnInvalidRequest,
 	FieldBlockSubagents,
@@ -298,6 +305,8 @@ var Columns = []string{
 	FieldAllowLive,
 	FieldForceOpenaiFast,
 	FieldForceOpenaiUltrafast,
+	FieldForceOpenaiFastOauthOnly,
+	FieldForceOpenaiUltrafastOauthOnly,
 	FieldFreeOpenaiFast,
 	FieldFreeOpenaiUltrafast,
 	FieldRequireOauthOnly,
@@ -418,6 +427,8 @@ var (
 	DefaultLongContextPricingEnabled bool
 	// DefaultClaudeCodeOnly holds the default value on creation for the "claude_code_only" field.
 	DefaultClaudeCodeOnly bool
+	// DefaultIgnoreClientSystemPrompt holds the default value on creation for the "ignore_client_system_prompt" field.
+	DefaultIgnoreClientSystemPrompt bool
 	// DefaultBlockSubagents holds the default value on creation for the "block_subagents" field.
 	DefaultBlockSubagents bool
 	// DefaultCodexCliOnly holds the default value on creation for the "codex_cli_only" field.
@@ -440,6 +451,10 @@ var (
 	DefaultForceOpenaiFast bool
 	// DefaultForceOpenaiUltrafast holds the default value on creation for the "force_openai_ultrafast" field.
 	DefaultForceOpenaiUltrafast bool
+	// DefaultForceOpenaiFastOauthOnly holds the default value on creation for the "force_openai_fast_oauth_only" field.
+	DefaultForceOpenaiFastOauthOnly bool
+	// DefaultForceOpenaiUltrafastOauthOnly holds the default value on creation for the "force_openai_ultrafast_oauth_only" field.
+	DefaultForceOpenaiUltrafastOauthOnly bool
 	// DefaultFreeOpenaiFast holds the default value on creation for the "free_openai_fast" field.
 	DefaultFreeOpenaiFast bool
 	// DefaultFreeOpenaiUltrafast holds the default value on creation for the "free_openai_ultrafast" field.
@@ -696,6 +711,11 @@ func ByClaudeCodeOnly(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldClaudeCodeOnly, opts...).ToFunc()
 }
 
+// ByIgnoreClientSystemPrompt orders the results by the ignore_client_system_prompt field.
+func ByIgnoreClientSystemPrompt(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldIgnoreClientSystemPrompt, opts...).ToFunc()
+}
+
 // ByFallbackGroupID orders the results by the fallback_group_id field.
 func ByFallbackGroupID(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldFallbackGroupID, opts...).ToFunc()
@@ -754,6 +774,16 @@ func ByForceOpenaiFast(opts ...sql.OrderTermOption) OrderOption {
 // ByForceOpenaiUltrafast orders the results by the force_openai_ultrafast field.
 func ByForceOpenaiUltrafast(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldForceOpenaiUltrafast, opts...).ToFunc()
+}
+
+// ByForceOpenaiFastOauthOnly orders the results by the force_openai_fast_oauth_only field.
+func ByForceOpenaiFastOauthOnly(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldForceOpenaiFastOauthOnly, opts...).ToFunc()
+}
+
+// ByForceOpenaiUltrafastOauthOnly orders the results by the force_openai_ultrafast_oauth_only field.
+func ByForceOpenaiUltrafastOauthOnly(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldForceOpenaiUltrafastOauthOnly, opts...).ToFunc()
 }
 
 // ByFreeOpenaiFast orders the results by the free_openai_fast field.

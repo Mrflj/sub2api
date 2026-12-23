@@ -174,3 +174,46 @@ func TestRequestGenerationStopSequencesRequireNativeOrLocalHandling(t *testing.T
 	_, err = AnthropicToResponses(&req)
 	require.ErrorContains(t, err, "stop_sequences")
 }
+
+func TestAnthropicBridgeOutputPolicyIsolation(t *testing.T) {
+	req := &ResponsesRequest{
+		Model: "claude-opus-4-8", Input: json.RawMessage(`"fixture"`),
+		Reasoning: &ResponsesReasoning{Effort: "high"}, Stop: json.RawMessage(`"END"`),
+		Text: &ResponsesText{Format: json.RawMessage(`{"type":"json_schema","name":"fixture","strict":false,"schema":{"type":"object"}}`)},
+	}
+	// The legacy converter must keep the schema for a round trip, but a
+	// native Messages target must not enforce a best-effort schema.
+	legacy, err := ResponsesToAnthropicRequest(req)
+	require.NoError(t, err)
+	require.NotNil(t, legacy.OutputConfig)
+	require.Equal(t, "high", legacy.OutputConfig.Effort)
+	require.JSONEq(t, `{"type":"json_schema","schema":{"type":"object"}}`, string(legacy.OutputConfig.Format))
+	require.Empty(t, legacy.StopSeqs)
+	native, err := ResponsesToAnthropicRequestWithOptions(req, ResponsesToAnthropicOptions{NativeTarget: true, StrictMedia: true})
+	require.NoError(t, err)
+	require.NotNil(t, native.OutputConfig)
+	require.Equal(t, "high", native.OutputConfig.Effort)
+	require.Empty(t, native.OutputConfig.Format)
+	require.Equal(t, []string{"END"}, native.StopSeqs)
+	require.NotNil(t, native.Thinking)
+	require.Equal(t, "adaptive", native.Thinking.Type)
+	req.Text.Verbosity = "low"
+	_, err = ResponsesToAnthropicRequestWithOptions(req, ResponsesToAnthropicOptions{NativeTarget: true, StrictMedia: true})
+	require.NoError(t, err, "native-target policy keeps upstream behavior for unsupported text.verbosity")
+	_, err = ResponsesToAnthropicRequest(req)
+	require.True(t, IsUnsupportedRequestConversion(err), "the legacy intermediate converter still rejects unsupported text.verbosity")
+	req.Text.Verbosity = ""
+
+	req.Text.Format = json.RawMessage(`{"type":"json_schema"}`)
+	_, err = ResponsesToAnthropicRequest(req)
+	require.True(t, IsUnsupportedRequestConversion(err))
+}
+
+func TestChatAnthropicBridgeKeepsMediaValidation(t *testing.T) {
+	_, err := ChatCompletionsToResponsesForAnthropic(&ChatCompletionsRequest{
+		Model:    "claude-opus-5-5",
+		Messages: []ChatMessage{{Role: "user", Content: json.RawMessage(`[{"type":"video_url","video_url":{"url":"https://example.invalid/video.mp4"}}]`)}},
+	})
+	require.ErrorContains(t, err, "video_url")
+	require.True(t, IsUnsupportedRequestConversion(err))
+}

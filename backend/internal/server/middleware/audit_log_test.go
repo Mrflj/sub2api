@@ -40,6 +40,40 @@ type auditCaptureRepository struct {
 	logs []*service.AuditLog
 }
 
+func TestTeamDepositReviewAuditOmitsCredentials(t *testing.T) {
+	repository := &auditCaptureRepository{}
+	audit := service.NewAuditLogService(repository, nil)
+	audit.Start()
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set(string(ContextKeyUser), AuthSubject{UserID: 17})
+		c.Set(string(ContextKeyUserRole), "admin")
+		c.Next()
+	}, gin.HandlerFunc(NewAuditLogMiddleware(audit)))
+	const route = "/api/v1/admin/users/:id/team-deposit-review"
+	router.GET(route, func(c *gin.Context) { c.Status(http.StatusOK) })
+	router.POST(route, func(c *gin.Context) {
+		SetAuditAction(c, "admin.users.team_deposit_review.approve")
+		c.Status(http.StatusOK)
+	})
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		req := httptest.NewRequest(method, "/api/v1/admin/users/77/team-deposit-review",
+			strings.NewReader(`{"reason":"case","verification":{"password":"secret-pw","code":"123456"}}`))
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(httptest.NewRecorder(), req)
+	}
+	audit.Stop()
+	require.Len(t, repository.logs, 2)
+	actions := []string{}
+	for _, entry := range repository.logs {
+		actions = append(actions, entry.Action)
+		require.NotContains(t, entry.RequestBody, "secret-pw")
+		require.NotContains(t, entry.RequestBody, "123456")
+		require.NotContains(t, entry.RequestBody, "case")
+	}
+	require.ElementsMatch(t, []string{"admin.users.team_deposit_review.read", "admin.users.team_deposit_review.approve"}, actions)
+}
+
 func TestUserQuickEnableUsesUserManagementAudit(t *testing.T) {
 	repository := &auditCaptureRepository{}
 	auditService := service.NewAuditLogService(repository, nil)
@@ -373,4 +407,40 @@ func TestIPAuditRecoveryOperatorAuditsWithoutRequestBody(t *testing.T) {
 	require.Equal(t, "anonymous_api", repository.logs[0].Extra["source"])
 	require.Equal(t, "operator_review", repository.logs[0].Extra["reason_code"])
 	require.Equal(t, "released", repository.logs[0].Extra["result"])
+}
+
+// MCP OAuth 是机器凭证：只读工具同样可以批量读取邮箱等数据，必须全部入审计并带上 grant。
+func TestAuditRecordsEveryMCPOAuthReadWithGrant(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	repository := &auditCaptureRepository{}
+	auditService := service.NewAuditLogService(repository, nil)
+	auditService.Start()
+
+	for _, authMethod := range []string{service.AuditAuthMethodMCPOAuth, ""} {
+		router := gin.New()
+		router.Use(func(c *gin.Context) {
+			c.Set(string(ContextKeyUser), AuthSubject{UserID: 77})
+			c.Set(string(ContextKeyUserRole), service.RoleAdmin)
+			if authMethod != "" {
+				c.Set("auth_method", authMethod)
+				SetAuditExtra(c, map[string]any{"mcp_grant_id": "grant-1", "mcp_tool": "admin_list_users"})
+			}
+			c.Next()
+		})
+		router.Use(gin.HandlerFunc(NewAuditLogMiddleware(auditService)))
+		router.GET("/api/v1/admin/users", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"items": []any{}}) })
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/v1/admin/users?search=a", nil))
+		require.Equal(t, http.StatusOK, recorder.Code)
+	}
+	auditService.Stop()
+
+	repository.mu.Lock()
+	logs := append([]*service.AuditLog(nil), repository.logs...)
+	repository.mu.Unlock()
+	require.Len(t, logs, 1, "browser reads stay outside the audit log")
+	require.Equal(t, service.AuditAuthMethodMCPOAuth, logs[0].AuthMethod)
+	require.Equal(t, "admin.users.read", logs[0].Action)
+	require.Equal(t, "grant-1", logs[0].Extra["mcp_grant_id"])
+	require.Equal(t, "admin_list_users", logs[0].Extra["mcp_tool"])
 }

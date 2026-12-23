@@ -18,6 +18,7 @@ export default {
   "unknownTime": "Time not recorded",
   "automationBlocked": "Automation is restricted; review this failure and the re-login budget",
   "reasons": {
+    "email_otp_required": "Email verification code required",
     "phone_verification_required": "Phone verification required",
     "account_deactivated": "Account deactivated",
     "account_deleted": "Account deleted",
@@ -39,6 +40,7 @@ export default {
     "reauthorize": "Check login settings and authorize again.",
     "update_password": "Verify and update the saved login password.",
     "complete_verification": "Complete official verification manually and check MFA / verification code settings.",
+    "complete_email_verification": "This login requires an email code; an authenticator 2FA code cannot replace it. Reauthorize the account from Account Management and complete email verification in the browser.",
     "review_authorization": "Review official authorization or security verification requirements manually.",
     "check_service_later": "Check network or service availability; retry later under the existing policy.",
     "review_diagnostics": "Review this operation’s safe stage and code to confirm the cause manually."
@@ -146,7 +148,7 @@ sessionExport: {
 
   legacyEngine: "Keep existing account settings",
   legacyEngineHint: "No global engine is selected yet. Existing accounts keep their engine; new accounts use the local worker. Selecting an engine applies it to all password/TOTP accounts. Email OTP continues locally.",
-  sessionStudioGlobalHint: "Subsequent password/TOTP re-logins send account email, password and TOTP secret to the Session Studio service configured in Credential Guard. The service uses its own egress, not account proxies. Email OTP stays local. Failures do not switch engines.",
+  sessionStudioGlobalHint: "Session Studio remote authorization does not require a proxy. Forced OAuth proxy configuration binds the business proxy after successful remote login; the local Worker binds its proxy before authorization.",
   workerConcurrency: "Local worker count",
   workerConcurrencyHint: "Saved immediately; 1–16 processes per worker instance. Updated workers sync about every 5 seconds; shrinking waits for active tasks to finish. Session Studio tasks also use processes. Older workers must be upgraded.",
   automation: "Automation",
@@ -157,8 +159,8 @@ sessionExport: {
   reloginEngine: 'Re-login engine',
   localWorkerEngine: 'Local Worker (default)',
   sessionStudioEngine: 'Session Studio (temporary fast path)',
-  localWorkerEngineHint: 'Sign in using your own Worker and the selected account proxy.',
-  sessionStudioEngineHint: 'Sends this account’s email, password and TOTP secret to the re-login service configured in Credential Guard. Password / TOTP only; uses the service’s egress instead of the account proxy. No automatic engine fallback. Upgrade the Worker first.',
+  localWorkerEngineHint: "Uses the selected account proxy. Forced OAuth proxy configuration or permanent account protection requires a valid proxy; missing or invalid proxies stop authorization. Otherwise existing settings apply.",
+  sessionStudioEngineHint: "Uses the configured remote login service without an authorization proxy requirement. Forced proxy mode saves the business binding after success and preserves an existing valid binding.",
   runtimeTitle: 'Automatic re-login service',
   runtimeManaged: 'Prepared and managed by the application. Password / 2FA needs no extra setup.',
   runtimeExternal: 'Using the existing external re-login service.',

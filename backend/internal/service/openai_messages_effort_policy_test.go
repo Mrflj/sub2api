@@ -54,6 +54,13 @@ func TestMessagesEffortPolicyHTTP(t *testing.T) {
 					{name: "omitted none mapping and ceiling unchanged", mappings: noneToLow, ceiling: "low", want: "medium"},
 					{name: "omitted above ceiling none mapping leaves default", mappings: []ReasoningEffortMapping{{From: "none", To: "xhigh"}}, ceiling: "low", overLimit: ReasoningEffortOverLimitDeny, want: "medium"},
 					{name: "omitted none mapping leaves default", mappings: noneToLow, want: "medium"},
+					{name: "disabled effort mapped", preference: `,"output_config":{"effort":"disabled"}`, mappings: []ReasoningEffortMapping{{From: "disabled", To: "low"}}, want: "low"},
+					{name: "disabled thinking wins over none once", preference: `,"thinking":{"type":"disabled"},"output_config":{"effort":"high"}`, mappings: []ReasoningEffortMapping{{From: "disabled", To: "low"}, {From: "none", To: "deny"}, {From: "low", To: "high"}}, want: "low"},
+					{name: "disabled thinking on client alias", model: "claude-sonnet-4-5", preference: `,"thinking":{"type":"disabled"}`, mappings: []ReasoningEffortMapping{{From: "disabled", To: "low", Model: "claude-", MatchType: "prefix"}}, want: "low"},
+					{name: "disabled wrong scope falls back to none", preference: `,"thinking":{"type":"disabled"}`, mappings: []ReasoningEffortMapping{{From: "disabled", To: "deny", Model: "other"}, {From: "none", To: "low"}}, want: "low"},
+					{name: "disabled thinking denied", preference: `,"thinking":{"type":"disabled"}`, mappings: []ReasoningEffortMapping{{From: "disabled", To: "deny"}}, status: 403},
+					{name: "literal none is not disabled", upstreamModel: "gpt-6.1-terra", preference: `,"output_config":{"effort":"none"}`, mappings: []ReasoningEffortMapping{{From: "disabled", To: "deny"}}, want: "none"},
+					{name: "disabled rule preserves omitted default", mappings: []ReasoningEffortMapping{{From: "disabled", To: "low"}}, want: "medium"},
 					{name: "disabled omitted mapped", preference: `,"thinking":{"type":"disabled"}`, mappings: noneToLow, want: "low"},
 					{name: "disabled synthesized ceiling downgrade", preference: `,"thinking":{"type":"disabled"}`, mappings: []ReasoningEffortMapping{{From: "none", To: "high"}}, ceiling: "low", want: "low"},
 					{name: "disabled synthesized ceiling deny", preference: `,"thinking":{"type":"disabled"}`, mappings: []ReasoningEffortMapping{{From: "none", To: "high"}}, ceiling: "low", overLimit: ReasoningEffortOverLimitDeny, status: 403},
@@ -167,6 +174,52 @@ func TestMessagesEffortPolicyHTTP(t *testing.T) {
 					})
 				}
 			}
+		}
+	}
+}
+
+func TestMessagesDeepSeekDefaultEffort(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const model = "deepseek-v4.1-flash"
+	for _, chat := range []bool{false, true} {
+		for _, test := range []struct {
+			name       string
+			preference string
+			want       string
+		}{
+			{name: "omitted uses DeepSeek default", want: "high"},
+			{name: "enabled thinking uses DeepSeek default", preference: `,"thinking":{"type":"enabled","budget_tokens":1024}`, want: "high"},
+			{name: "adaptive thinking uses DeepSeek default", preference: `,"thinking":{"type":"adaptive"}`, want: "high"},
+			{name: "explicit low preserved", preference: `,"output_config":{"effort":"low"}`, want: "low"},
+			{name: "explicit medium preserved", preference: `,"output_config":{"effort":"medium"}`, want: "medium"},
+			{name: "explicit max preserved", preference: `,"output_config":{"effort":"max"}`, want: "max"},
+		} {
+			t.Run(fmt.Sprintf("chat=%t/%s", chat, test.name), func(t *testing.T) {
+				account := rawGPT56ResponsesAPIKeyAccount(model, model)
+				endpoint, effortPath := "/responses", "reasoning.effort"
+				response := openAICompatSSECompletedResponse("resp_effort", model)
+				if chat {
+					account.Extra = map[string]any{openai_compat.ExtraKeyResponsesMode: string(openai_compat.ResponsesSupportModeForceChatCompletions)}
+					endpoint, effortPath = "/chat/completions", "reasoning_effort"
+					payload := `{"id":"chat_effort","model":"` + model + `","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2}}`
+					response = &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(payload))}
+				}
+				upstream := &httpUpstreamRecorder{resp: response}
+				svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+				body := fmt.Sprintf(`{"model":%q,"max_tokens":1024,"messages":[{"role":"user","content":"Hello"}]%s}`, model, test.preference)
+				var forwardErr error
+				router := gin.New()
+				router.POST("/v1/messages", func(c *gin.Context) {
+					ctx := WithOpenAIReasoningEffortPolicyForMessages(c.Request.Context(), []byte(body), "", nil, "")
+					_, forwardErr = svc.ForwardAsAnthropic(ctx, c, account, []byte(body), "", "")
+				})
+				recorder := httptest.NewRecorder()
+				router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+				require.NoError(t, forwardErr)
+				require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+				require.True(t, strings.HasSuffix(upstream.lastReq.URL.Path, endpoint), upstream.lastReq.URL.String())
+				require.Equal(t, test.want, gjson.GetBytes(upstream.lastBody, effortPath).String())
+			})
 		}
 	}
 }

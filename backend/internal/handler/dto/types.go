@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/domain"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/requesttiming"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
@@ -53,6 +52,11 @@ type AdminUser struct {
 	// RestrictPublicGroups 为 true 时，该用户仅可使用 allowed_groups 中列出的
 	// 公开分组。这是管理侧的权限开关，不下发给用户自身的接口。
 	RestrictPublicGroups bool `json:"restrict_public_groups"`
+}
+
+type AdminAPIKey struct {
+	APIKey
+	AllowedAccountIDs []int64 `json:"allowed_account_ids"`
 }
 
 type APIKey struct {
@@ -181,10 +185,13 @@ type Group struct {
 // 注意：普通用户接口不得返回 model_routing/account_count/account_groups 等内部信息。
 type AdminGroup struct {
 	Group
+	IgnoreClientSystemPrompt bool `json:"ignore_client_system_prompt"`
 	// ForceOpenAIFast 是管理端请求策略，用户侧分组 DTO 无需暴露。
-	ForceOpenAIUltrafast bool  `json:"force_openai_ultrafast"`
-	ForceOpenAIFast      bool  `json:"force_openai_fast"`
-	WebSearchAccountID   int64 `json:"web_search_account_id"`
+	ForceOpenAIUltrafast          bool  `json:"force_openai_ultrafast"`
+	ForceOpenAIUltrafastOAuthOnly bool  `json:"force_openai_ultrafast_oauth_only"`
+	ForceOpenAIFastOAuthOnly      bool  `json:"force_openai_fast_oauth_only"`
+	ForceOpenAIFast               bool  `json:"force_openai_fast"`
+	WebSearchAccountID            int64 `json:"web_search_account_id"`
 	// FreeOpenAIFast/FreeOpenAIUltrafast 是独立的管理端计费策略，用户侧分组 DTO 无需暴露。
 	FreeOpenAIFast      bool `json:"free_openai_fast"`
 	FreeOpenAIUltrafast bool `json:"free_openai_ultrafast"`
@@ -468,17 +475,18 @@ type AccountGroup struct {
 }
 
 type Proxy struct {
-	ID           int64     `json:"id"`
-	Name         string    `json:"name"`
-	Protocol     string    `json:"protocol"`
-	Host         string    `json:"host"`
-	Port         int       `json:"port"`
-	MihomoNodeID string    `json:"mihomo_node_id,omitempty"`
-	Username     string    `json:"username"`
-	Password     string    `json:"-"`
-	Status       string    `json:"status"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	InitialStaticEligible bool      `json:"initial_static_eligible"`
+	ID                    int64     `json:"id"`
+	Name                  string    `json:"name"`
+	Protocol              string    `json:"protocol"`
+	Host                  string    `json:"host"`
+	Port                  int       `json:"port"`
+	MihomoNodeID          string    `json:"mihomo_node_id,omitempty"`
+	Username              string    `json:"username"`
+	Password              string    `json:"-"`
+	Status                string    `json:"status"`
+	CreatedAt             time.Time `json:"created_at"`
+	UpdatedAt             time.Time `json:"updated_at"`
 
 	ExpiresAt      *time.Time `json:"expires_at"`
 	FallbackMode   string     `json:"fallback_mode"`
@@ -488,20 +496,21 @@ type Proxy struct {
 
 type ProxyWithAccountCount struct {
 	Proxy
-	AccountCount   int64  `json:"account_count"`
-	LatencyMs      *int64 `json:"latency_ms,omitempty"`
-	LatencyStatus  string `json:"latency_status,omitempty"`
-	LatencyMessage string `json:"latency_message,omitempty"`
-	IPAddress      string `json:"ip_address,omitempty"`
-	Country        string `json:"country,omitempty"`
-	CountryCode    string `json:"country_code,omitempty"`
-	Region         string `json:"region,omitempty"`
-	City           string `json:"city,omitempty"`
-	QualityStatus  string `json:"quality_status,omitempty"`
-	QualityScore   *int   `json:"quality_score,omitempty"`
-	QualityGrade   string `json:"quality_grade,omitempty"`
-	QualitySummary string `json:"quality_summary,omitempty"`
-	QualityChecked *int64 `json:"quality_checked,omitempty"`
+	AccountCount   int64      `json:"account_count"`
+	LatencyMs      *int64     `json:"latency_ms,omitempty"`
+	LatencyStatus  string     `json:"latency_status,omitempty"`
+	LatencyMessage string     `json:"latency_message,omitempty"`
+	IPAddress      string     `json:"ip_address,omitempty"`
+	Country        string     `json:"country,omitempty"`
+	CountryCode    string     `json:"country_code,omitempty"`
+	Region         string     `json:"region,omitempty"`
+	City           string     `json:"city,omitempty"`
+	QualityStatus  string     `json:"quality_status,omitempty"`
+	QualityScore   *int       `json:"quality_score,omitempty"`
+	QualityGrade   string     `json:"quality_grade,omitempty"`
+	QualitySummary string     `json:"quality_summary,omitempty"`
+	QualityChecked *int64     `json:"quality_checked,omitempty"`
+	LatencyChecked *time.Time `json:"latency_checked_at,omitempty"`
 }
 
 // AdminProxy 是管理员接口使用的 proxy DTO（包含密码等敏感字段）。
@@ -513,21 +522,23 @@ type AdminProxy struct {
 
 // AdminProxyWithAccountCount 是管理员接口使用的带账号统计的 proxy DTO。
 type AdminProxyWithAccountCount struct {
+	OAuthUsageToday int64 `json:"oauth_usage_today"`
 	AdminProxy
-	AccountCount   int64  `json:"account_count"`
-	LatencyMs      *int64 `json:"latency_ms,omitempty"`
-	LatencyStatus  string `json:"latency_status,omitempty"`
-	LatencyMessage string `json:"latency_message,omitempty"`
-	IPAddress      string `json:"ip_address,omitempty"`
-	Country        string `json:"country,omitempty"`
-	CountryCode    string `json:"country_code,omitempty"`
-	Region         string `json:"region,omitempty"`
-	City           string `json:"city,omitempty"`
-	QualityStatus  string `json:"quality_status,omitempty"`
-	QualityScore   *int   `json:"quality_score,omitempty"`
-	QualityGrade   string `json:"quality_grade,omitempty"`
-	QualitySummary string `json:"quality_summary,omitempty"`
-	QualityChecked *int64 `json:"quality_checked,omitempty"`
+	AccountCount   int64      `json:"account_count"`
+	LatencyMs      *int64     `json:"latency_ms,omitempty"`
+	LatencyStatus  string     `json:"latency_status,omitempty"`
+	LatencyMessage string     `json:"latency_message,omitempty"`
+	IPAddress      string     `json:"ip_address,omitempty"`
+	Country        string     `json:"country,omitempty"`
+	CountryCode    string     `json:"country_code,omitempty"`
+	Region         string     `json:"region,omitempty"`
+	City           string     `json:"city,omitempty"`
+	QualityStatus  string     `json:"quality_status,omitempty"`
+	QualityScore   *int       `json:"quality_score,omitempty"`
+	QualityGrade   string     `json:"quality_grade,omitempty"`
+	QualitySummary string     `json:"quality_summary,omitempty"`
+	QualityChecked *int64     `json:"quality_checked,omitempty"`
+	LatencyChecked *time.Time `json:"latency_checked_at,omitempty"`
 }
 
 type ProxyAccountSummary struct {
@@ -624,14 +635,19 @@ type BatchUpdateRedeemCodesRequest struct {
 
 // UsageLog 是普通用户接口使用的 usage log DTO（不包含管理员字段）。
 type UsageLog struct {
-	CustomerCostDetails *service.CustomerCostDetails      `json:"customer_cost_details,omitempty"`
-	ContentTiming       *requesttiming.ContentObservation `json:"content_timing,omitempty"`
-	ID                  int64                             `json:"id"`
-	UserID              int64                             `json:"user_id"`
-	APIKeyID            int64                             `json:"api_key_id"`
-	AccountID           int64                             `json:"account_id"`
-	RequestID           string                            `json:"request_id"`
-	Model               string                            `json:"model"`
+	ImageFailureReason  string                       `json:"image_failure_reason,omitempty"`
+	CustomerCostDetails *service.CustomerCostDetails `json:"customer_cost_details,omitempty"`
+	ID                  int64                        `json:"id"`
+	UserID              int64                        `json:"user_id"`
+	APIKeyID            int64                        `json:"api_key_id"`
+	AccountID           int64                        `json:"account_id"`
+	RequestID           string                       `json:"request_id"`
+	Model               string                       `json:"model"`
+	// ResponseModel is the final model that actually answered the request. It is
+	// only populated for regular users when the record's channel enables
+	// features_config.expose_response_model and it differs from Model. The
+	// intermediate mapping chain is never exposed.
+	ResponseModel *string `json:"response_model,omitempty"`
 	// ServiceTier records the OpenAI service tier used for billing, e.g. "priority" / "flex".
 	ServiceTier *string `json:"service_tier,omitempty"`
 	// ReasoningEffort is the client-requested effort (mapping-hidden, like Model).
@@ -747,6 +763,8 @@ type AdminUsageLog struct {
 	AccountRateMultiplier *float64 `json:"account_rate_multiplier"`
 	// AccountStatsCost 自定义定价规则计算的账号统计费用（nil 表示使用默认公式）
 	AccountStatsCost *float64 `json:"account_stats_cost,omitempty"`
+	// ProcurementCostSnapshot follows existing admin/authorized observer cost scope.
+	ProcurementCostSnapshot *service.ProcurementCostSnapshot `json:"procurement_cost_snapshot,omitempty"`
 
 	// IPAddress 用户请求 IP
 	IPAddress *string `json:"ip_address,omitempty"`

@@ -10,6 +10,10 @@ import type { OpenAIWSMode } from '@/utils/openaiWsMode'
 import type { OpenAIAPIKeyFallbackConfig, OpenAIAPIKeyFallbackStatus } from '@/utils/openaiAPIKeyFallback'
 export type OAuthInitialQualityRule = Pick<ScheduledTestPlan, 'model_id' | 'cron_expression' | 'enabled' | 'max_results' | 'pelican_config'>
 export interface AutoConfig {
+ auto_proxy_enabled?: boolean
+ static_proxy_ids?: number[]
+ json_import_auto_schedule?: Record<string, boolean>
+ two_fa_login_auto_schedule?: Record<string, boolean>
  apikey_disposition?: import('@/utils/oauthAPIKeyDisposition').OAuthAPIKeyDispositionConfig
  degradation_action?: import('@/utils/oauthDegradation').OAuthDegradationConfig
  openai_two_fa_admission?: OpenAITwoFAAdmissionConfig
@@ -30,6 +34,7 @@ export interface AutoConfig {
  priority: number
  load_factor: number
  concurrency: number
+ base_rpm?: number
  group_ids: number[]
  upgrade_enabled: boolean
  upgrade_group_ids: number[]
@@ -44,7 +49,13 @@ export interface AutoConfig {
 export async function getAutoConfig(): Promise<AutoConfig> { return (await apiClient.get('/admin/account-ops/auto-config')).data }
 export async function saveAutoConfig(config: AutoConfig): Promise<AutoConfig> { return (await apiClient.put('/admin/account-ops/auto-config', config)).data }
 
-export type AutoConfigEventKind = 'config_saved' | 'initial_applied' | 'concurrency_upgraded' | 'failure_cooldown' | 'degradation_applied'
+// The handler merges omitted fields; revision CAS protects changes from other tabs.
+export async function saveOAuthProxyPool(ids: number[], revision: string): Promise<AutoConfig> {
+ return (await apiClient.put('/admin/account-ops/auto-config', { static_proxy_ids: ids, revision })).data
+}
+
+
+export type AutoConfigEventKind = 'config_saved' | 'initial_applied' | 'concurrency_upgraded' | 'failure_cooldown' | 'degradation_applied' | 'oauth429_review_completed'
 export interface AutoConfigEvent {
   id: number
   account_id: number
@@ -53,7 +64,8 @@ export interface AutoConfigEvent {
   kind: AutoConfigEventKind
   created_at: string
   details: {
-    degradation?: { trigger_reason?: string; upstream_error?: import('@/types/accountPerformance').UpstreamHTTPErrorEvidence; upstream_error_threshold_percent?: number; upstream_429_share_threshold_percent?: number; revision: string; limit_concurrency?: boolean; limit_models?: boolean; limit_groups?: boolean; models: string[] | null; group_ids?: number[]; removed_group_ids?: number[]; threshold_percent: number; degradation_percent: number; quality_samples: number; window_start: string; window_end: string; concurrency_cap: number }
+    oauth429?: { model: string; reason?: 'five_consecutive_429' | 'two_wrong_answers'; model_blocked?: boolean; trigger_id: string; runs: Array<{ id: string; result_id: string; verdict: string }> }
+    degradation?: { trigger_reason?: string; candy_review?: { model_id: string; incorrect: number; rate_limited?: number }; upstream_error?: import('@/types/accountPerformance').UpstreamHTTPErrorEvidence; upstream_error_threshold_percent?: number; upstream_429_share_threshold_percent?: number; revision: string; limit_concurrency?: boolean; limit_models?: boolean; limit_groups?: boolean; models: string[] | null; group_ids?: number[]; removed_group_ids?: number[]; threshold_percent: number; degradation_percent: number; quality_samples: number; window_start: string; window_end: string; concurrency_cap: number }
     model_mapping?: Record<string, string>
     config?: AutoConfig
     priority: number

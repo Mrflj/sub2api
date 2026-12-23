@@ -20,6 +20,8 @@ const (
 	AuditAuthMethodJWT         = "jwt"
 	AuditAuthMethodAdminAPIKey = "admin_api_key"
 	AuditAuthMethodPasskey     = "passkey"
+	// AuditAuthMethodMCPOAuth 标记管理 MCP 的 OAuth 访问令牌（机器凭证）。
+	AuditAuthMethodMCPOAuth = "mcp_oauth"
 
 	// auditRequestBodyMaxBytes 请求体脱敏后入库的最大长度（字节），超出截断。
 	auditRequestBodyMaxBytes = 16 * 1024
@@ -125,7 +127,7 @@ func auditNormalizeBodyKey(key string) string {
 //   - providerSensitiveConfigFields：支付渠道密钥字段（pkey / privatekey / apiv3key 等）
 var auditBodySensitiveExactKeys = func() map[string]struct{} {
 	builtin := []string{
-		"code", "codes", "pin", "cvv",
+		"code", "codes", "coupon_code", "pin", "cvv",
 		"authorization", "cookie", "x-api-key",
 		"key",
 		// 字符串值内嵌完整凭证的字段：

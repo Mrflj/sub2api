@@ -17,7 +17,7 @@ import (
 func GroupPrompt(settings *service.SettingService) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		format := groupPromptFormat(c)
-		if settings == nil || format == "" {
+		if format == "" {
 			c.Next()
 			return
 		}
@@ -26,13 +26,19 @@ func GroupPrompt(settings *service.SettingService) gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		config := settings.GroupPromptForRequest(c.Request.Context(), *key.GroupID)
-		if !config.Enabled {
+		ignoreClient := key.Group != nil && key.Group.IgnoreClientSystemPrompt &&
+			(key.Group.Platform == service.PlatformOpenAI || key.Group.Platform == service.PlatformAnthropic)
+		config := groupprompt.Config{}
+		if settings != nil {
+			config = settings.GroupPromptForRequest(c.Request.Context(), *key.GroupID)
+		}
+		if !config.Enabled && !ignoreClient {
 			c.Next()
 			return
 		}
 		if isResponsesWebSocketRoute(c) {
-			c.Request = c.Request.WithContext(groupprompt.WithConfig(c.Request.Context(), config))
+			ctx := groupprompt.WithIgnoreClientSystemPrompt(c.Request.Context(), ignoreClient)
+			c.Request = c.Request.WithContext(groupprompt.WithConfig(ctx, config))
 			c.Next()
 			return
 		}
@@ -48,7 +54,12 @@ func GroupPrompt(settings *service.SettingService) gin.HandlerFunc {
 			if model == "" {
 				model = requestmodel.FromBodyForRoute(c.FullPath(), c.GetHeader("Content-Type"), body)
 			}
-			body, err = groupprompt.Prepend(body, format, config.Prompt(model))
+			if ignoreClient {
+				body, err = groupprompt.StripClientSystemPrompt(body, format)
+			}
+			if err == nil {
+				body, err = groupprompt.Prepend(body, format, config.Prompt(model))
+			}
 		}
 		if err != nil {
 			if RejectRequestBodyReadError(c, err) {

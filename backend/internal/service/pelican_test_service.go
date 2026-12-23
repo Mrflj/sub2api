@@ -44,7 +44,7 @@ func recordQualityBatchRoute(c *gin.Context, account *Account, model, route stri
 	options, ok := pelicanTestOptionsFromContext(c.Request.Context())
 	if ok && options.qualityBatch != nil {
 		options.qualityBatch.Route = route
-		options.qualityBatch.MappedModel = account.GetMappedModel(model)
+		options.qualityBatch.MappedModel = pelicanTargetModel(account, model)
 	}
 }
 

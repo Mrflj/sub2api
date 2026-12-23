@@ -76,6 +76,8 @@ type TestEvent struct {
 type AccountTestOptions struct {
 	ImageDataURL string
 	AudioDataURL string
+	GroupID      int64
+	Platform     string
 }
 
 func firstAccountTestOptions(opts []AccountTestOptions) AccountTestOptions {
@@ -144,13 +146,8 @@ func normalizeGrokAccountTestMode(mode string) string {
 
 // AccountTestService handles account testing operations
 type AccountTestService struct {
-	astraGatewayActionMu      sync.Mutex
-	astraSetupMu              sync.Mutex
-	astraSetupCancel          context.CancelFunc
-	astraSetupStatus          AstraSetupStatus
-	astraGatewayTestMu        sync.Mutex
-	astraGatewayLastTest      *AstraGatewayTestResult
 	accountRepo               AccountRepository
+	pelicanBank               PelicanQuestionBankRepository
 	geminiTokenProvider       *GeminiTokenProvider
 	claudeTokenProvider       *ClaudeTokenProvider
 	grokTokenProvider         *GrokTokenProvider
@@ -168,6 +165,7 @@ type AccountTestService struct {
 	bpsProbeAccounts          map[int64]struct{}
 	stateProbeAccounts        sync.Map
 	modelTraceAccounts        sync.Map
+	cialloAccounts            sync.Map
 	agentIdentityTaskMu       sync.Mutex
 	agentIdentityWS           agentIdentityWSConnectionInvalidator
 	// grokWSDialer is optional; realtime account tests use the default OpenAI-style
@@ -197,6 +195,9 @@ func (s *AccountTestService) SetOpenAIGatewayService(gateway *OpenAIGatewayServi
 // It only fills picker-only gaps (local display-name fallbacks, OAuth image choices)
 // on its own copy; the shared catalog and its cache stay untouched.
 func (s *AccountTestService) FetchOpenAIAccountModels(ctx context.Context, account *Account) ([]openai.Model, error) {
+	if err := account.ValidateInitialProxy(); err != nil {
+		return nil, err
+	}
 	if s == nil || s.openaiGatewayService == nil {
 		return nil, errors.New("OpenAI model discovery service is unavailable")
 	}
@@ -231,44 +232,14 @@ func (s *AccountTestService) FetchOpenAIAccountModels(ctx context.Context, accou
 		}
 	}
 	// Codex discovery lists Responses drivers, not image_generation tool models.
-	// Add locally supported image choices only to the OAuth test picker; keep the
+	// Add locally supported image choices only for OAuth accounts; keep the
 	// shared upstream catalog and API-key discovery authoritative.
 	if account != nil && account.IsOpenAIOAuthLike() {
-		passthrough := account.IsOpenAIPassthroughEnabled()
-		seen := make(map[string]bool, len(payload.Data))
+		seen := make(map[string]struct{}, len(payload.Data))
 		for _, model := range payload.Data {
-			seen[model.ID] = true
+			seen[model.ID] = struct{}{}
 		}
-		for _, model := range openai.DefaultModels {
-			if IsGPTImageGenerationModel(model.ID) && account.IsModelSupported(model.ID) && !seen[model.ID] {
-				if !passthrough && !IsGPTImageGenerationModel(account.GetMappedModel(model.ID)) {
-					continue
-				}
-				payload.Data = append(payload.Data, model)
-				seen[model.ID] = true
-			}
-		}
-		// Image models that a configured alias points at are absent from the Codex
-		// manifest, so the projection alone cannot surface them. Resolve each public
-		// name to its target and keep the entry when that target is an image model.
-		// Judging by the target rather than the public name keeps a lookalike name
-		// (for example an alias spelled "gpt-image-*" that maps to a text model)
-		// from being synthesized into the picker.
-		// Passthrough keeps native image names without applying mapping targets.
-		for publicID := range account.GetModelMapping() {
-			if strings.Contains(publicID, "*") || seen[publicID] {
-				continue
-			}
-			target := publicID
-			if !passthrough {
-				target = account.GetMappedModel(publicID)
-			}
-			if !IsGPTImageGenerationModel(target) {
-				continue
-			}
-			payload.Data = append(payload.Data, openai.Model{ID: publicID, Object: "model", Type: "model", OwnedBy: "openai", DisplayName: openaiCodexDisplayName(publicID)})
-			seen[publicID] = true
-		}
+		payload.Data = append(payload.Data, openAIOAuthSupplementImageModels(account, seen)...)
 	}
 	return payload.Data, nil
 }
@@ -335,7 +306,7 @@ func createTestPayload(modelID string) (map[string]any, error) {
 		return nil, err
 	}
 
-	return map[string]any{
+	payload := map[string]any{
 		"model": modelID,
 		"messages": []map[string]any{
 			{
@@ -363,14 +334,90 @@ func createTestPayload(modelID string) (map[string]any, error) {
 		"metadata": map[string]string{
 			"user_id": sessionID,
 		},
-		"max_tokens":  1024,
-		"temperature": 1,
-		"stream":      true,
-	}, nil
+		"max_tokens": 1024,
+		"stream":     true,
+	}
+	if !claude.RejectsTemperature(modelID) {
+		payload["temperature"] = 1
+	}
+	return payload, nil
 }
 
-// TestAccountConnection tests an account's connection by sending a test request
-// All account types use full Claude Code client characteristics, only auth header differs
+// isOfficialAnthropicAPIBaseURL reports whether baseURL targets Anthropic's
+// official API host (api.anthropic.com) or is empty (which defaults to it).
+// Custom third-party relay hosts return false so relays that enforce Claude
+// Code client validation continue receiving the Claude Code probe.
+func isOfficialAnthropicAPIBaseURL(baseURL string) bool {
+	trimmed := strings.TrimSpace(baseURL)
+	if trimmed == "" {
+		return true
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+	return host == "api.anthropic.com"
+}
+
+func shouldUseStandardAnthropicAPIKeyProbe(account *Account) bool {
+	if account == nil || account.Type != AccountTypeAPIKey {
+		return false
+	}
+	return !account.IsAnthropicStripClaudeCodeIdentityEnabled() && isOfficialAnthropicAPIBaseURL(account.GetBaseURL())
+}
+
+func createClaudeAccountTestPayload(account *Account, modelID string) (map[string]any, error) {
+	if shouldUseStandardAnthropicAPIKeyProbe(account) {
+		return map[string]any{
+			"model":      modelID,
+			"messages":   []map[string]any{{"role": "user", "content": "hi"}},
+			"max_tokens": 128,
+			"stream":     true,
+		}, nil
+	}
+	return createTestPayload(modelID)
+}
+
+func applyClaudeAccountTestHeaders(req *http.Request, account *Account, authToken string) {
+	if req == nil || account == nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("anthropic-version", "2023-06-01")
+
+	if account.IsOAuth() {
+		for key, value := range claude.DefaultHeaders() {
+			req.Header.Set(key, value)
+		}
+		req.Header.Set("anthropic-beta", claude.DefaultBetaHeader)
+		req.Header.Set("Authorization", "Bearer "+authToken)
+	} else {
+		if !shouldUseStandardAnthropicAPIKeyProbe(account) {
+			// Third-party Anthropic-compatible relays (e.g. Claude Code-only
+			// relays or cascaded Sub2API groups) often enforce Claude Code
+			// client headers and beta tokens.
+			for key, value := range claude.DefaultHeaders() {
+				req.Header.Set(key, value)
+			}
+			req.Header.Set("anthropic-beta", claude.APIKeyBetaHeader)
+		}
+		// Ollama Cloud Anthropic 兼容端点按实际 base_url 强制 Bearer，
+		// 其余保持 extra/default 行为。
+		setAnthropicAPIKeyAuthHeader(req.Header, account, authToken, account.GetBaseURL())
+	}
+	if account.IsAnthropicStripClaudeCodeIdentityEnabled() {
+		stripAnthropicClaudeCodeIdentityFromHeaders(req.Header)
+	}
+	if account.IsAnthropicMimicClaudeCodeEnabled() {
+		applyAnthropicClaudeCodeMimicHeaders(req.Header, claude.DefaultUserAgent())
+	}
+	account.ApplyHeaderOverridesWithContext(req.Context(), req.Header)
+}
+
+// TestAccountConnection tests an account's connection by sending a test request.
+// Official Anthropic API keys (api.anthropic.com) use standard API probes;
+// OAuth and third-party Anthropic relays retain Claude Code probes.
 // modelID is optional - if empty, defaults to claude.DefaultTestModel
 // mode is optional - "compact" routes OpenAI accounts to the /responses/compact probe path
 // opts is optional media (image/audio data URLs for real generation / STT).
@@ -386,7 +433,13 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 		if testErr == nil {
 			testErr = c.Request.Context().Err()
 		}
+		gatewayProbe := IsGatewayAccountTest(c.Request.Context())
 		stopKeepalive()
+		// Keepalive restores the caller's uncancelled context for legacy health
+		// recovery. Preserve only the trusted diagnostic classification on it.
+		if gatewayProbe {
+			c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), gatewayAccountTestKey{}, true))
+		}
 		s.finishAccountConnectionTiming(c, collector, testErr)
 	}()
 	started := requesttiming.AccountTestStarted(start)
@@ -399,7 +452,50 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 	if err != nil {
 		return s.sendErrorAndEnd(c, "Account not found")
 	}
+	if err := account.ValidateInitialProxy(); err != nil {
+		return s.sendErrorAndEnd(c, err.Error())
+	}
+	if boundURL, required, err := requiredOAuthMaintenanceProxy(ctx, account, s.accountRepo); err != nil {
+		return s.sendErrorAndEnd(c, err.Error())
+	} else if required {
+		if !IsInitialStaticProxy(account.Proxy, time.Now()) || account.Proxy.URL() != boundURL {
+			return s.sendErrorAndEnd(c, ErrOAuthInitialProxyUnavailable.Error())
+		}
+	}
+	if expected, ok := ctx.Value(oauth429ExecutionKey{}).(*oauth429Execution); ok {
+		if account.ID != expected.AccountID || !OAuth429RequestModelSupported(account, modelID, expected.Endpoint, expected.CompactModel) || ResolveOAuth429TargetModel(account, modelID, expected.Endpoint, expected.CompactModel) != expected.Model || account.IsCredentialShadow() || account.IsSIWCEnabled() || account.IsExcelBPSEnabled() || account.IsPrismBrowserEnabledForModel(modelID) || isOpenAIImageModel(expected.Model) {
+			return s.sendErrorAndEnd(c, "Independent test target route is unavailable")
+		}
+	}
+	// The admin URL is not an inference capability. Select the same durable
+	// registration as Responses before inspecting protocol flags or credentials.
+	// Unsupported managed modes must fail closed instead of probing the parent.
+	if account.Platform == PlatformOpenAI {
+		gateway := s.openaiGatewayService
+		if gateway == nil {
+			gateway = &OpenAIGatewayService{}
+		}
+		probeRequest := c.Request.Clone(ctx)
+		if probeRequest.URL == nil {
+			// Background quality jobs carry headers/context without an HTTP URL.
+			probeRequest.URL = &url.URL{}
+		}
+		probeCtx := &gin.Context{Request: probeRequest}
+		probeCtx.Request.URL.Path = "/v1/responses"
+		model := firstNonEmptyString(modelID, openai.DefaultTestModel)
+		if isOpenAIImageModel(account.GetMappedModel(model)) || account.AllowsExtraImageModel(model) {
+			probeCtx.Request.URL.Path = "/v1/images/generations"
+		}
+		selected, err := gateway.prepareAuthConnection(ctx, probeCtx, account, account, model)
+		if err != nil {
+			return s.sendErrorAndEnd(c, err.Error())
+		}
+		account = selected
+	}
 	bindAccountTestPlatform(c, account)
+	if account.gatewayProtocolsPending() {
+		return s.testGatewayAccountConnection(c, account, modelID, prompt, mode, testOpts)
+	}
 	recordQualityBatchRoute(c, account, modelID, account.Platform+":"+account.GetAPIProtocol())
 	if expected, ok := ctx.Value(modelTraceContextKey{}).(modelTraceEnvironment); ok {
 		actual, err := modelTraceEnvironmentForAccount(account, modelID)
@@ -434,8 +530,38 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 		return nil
 	}
 
+	if account.UsesGeminiUpstreamBridge() {
+		if err := ValidateGeminiUpstreamProtocol(account.Platform, account.Type, account.Credentials); err != nil {
+			return s.sendErrorAndEnd(c, err.Error())
+		}
+		// Test one resolved endpoint; do not send paid requests to unconfigured URLs.
+		protocol := account.resolveGeminiUpstreamProtocol(APIProtocolGemini)
+		view := *account
+		view.Credentials = make(map[string]any, len(account.Credentials))
+		for key, value := range account.Credentials {
+			view.Credentials[key] = value
+		}
+		view.Credentials["api_protocol"] = protocol
+		view.Credentials["base_url"] = account.geminiProtocolBaseURL(protocol)
+		if modelID == "" {
+			modelID = "gemini-2.5-flash"
+		}
+		switch protocol {
+		case APIProtocolGemini:
+			return s.testGeminiAccountConnection(c, &view, modelID, prompt)
+		case APIProtocolChatCompletions:
+			return s.testCNProviderChatCompletionsConnection(c, &view, modelID, prompt)
+		case APIProtocolAnthropic:
+			return s.testCNProviderAnthropicConnection(c, &view, modelID)
+		case APIProtocolResponses:
+			return s.testOpenAIAccountConnection(c, &view, modelID, prompt, normalizeAccountTestMode(mode))
+		}
+	}
 	// Route to platform-specific test method
 	// 按入站协议分流的多协议供应商（国产厂商等）：按账号协议选测试路径。
+	if account.IsOllamaCloud() {
+		return s.testOllamaCloudAccountConnection(c, account, modelID, prompt)
+	}
 	if account.RoutesProtocolByInbound() {
 		switch account.GetAPIProtocol() {
 		case APIProtocolAdaptive:
@@ -552,24 +678,65 @@ func (s *AccountTestService) testModelRoutedAccountConnection(c *gin.Context, ac
 	case APIProtocolAnthropic:
 		return s.testCNProviderAnthropicConnection(c, account, testModelID)
 	case APIProtocolResponses:
-		return s.testModelRoutedResponsesConnection(c, account, testModelID)
+		return s.testNativeResponsesConnection(c, account, testModelID)
 	default:
 		return s.testCNProviderChatCompletionsConnection(c, account, testModelID, prompt)
 	}
 }
 
-func (s *AccountTestService) testModelRoutedResponsesConnection(c *gin.Context, account *Account, testModelID string) error {
+// testNativeResponsesConnection probes a multi-protocol API-key account's
+// native Responses endpoint (the same probe the adaptive path uses, including
+// the stateless body normalization). Shared by OpenCode Go and Ollama Cloud.
+func (s *AccountTestService) testNativeResponsesConnection(c *gin.Context, account *Account, testModelID string) error {
 	authToken := strings.TrimSpace(account.GetOpenAIProtocolAPIKey())
 	if authToken == "" {
 		return s.sendErrorAndEnd(c, "No API key available")
 	}
+	mappedModelID := account.GetMappedModel(testModelID)
 	c.Writer.Header().Set("Content-Type", "text/event-stream")
 	c.Writer.Header().Set("Cache-Control", "no-cache")
 	c.Writer.Header().Set("Connection", "keep-alive")
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
 	c.Writer.Flush()
-	s.sendEvent(c, TestEvent{Type: "test_start", Model: testModelID})
-	return s.testCNProviderAdaptiveResponsesConnection(c, account, testModelID, authToken)
+	s.sendEvent(c, TestEvent{Type: "test_start", Model: mappedModelID})
+	return s.testCNProviderAdaptiveResponsesConnection(c, account, mappedModelID, authToken)
+}
+
+// testOllamaCloudAccountConnection probes an Ollama Cloud account's native
+// endpoints per GetAPIProtocol. Falling through to the generic Claude tester
+// sent Claude Code payloads to {base}/v1/messages?beta=true, so ollama accounts
+// always failed the connection test regardless of account health. Adaptive
+// (the default protocol for ollama_cloud) probes Chat Completions + Anthropic
+// + native Responses in sequence; a pinned protocol probes that single endpoint.
+func (s *AccountTestService) testOllamaCloudAccountConnection(c *gin.Context, account *Account, modelID string, prompt string) error {
+	testModelID := strings.TrimSpace(modelID)
+	if testModelID == "" {
+		// 无静态目录：默认探测账号自身的第一个可出站模型（保存期门禁保证
+		// mapping 或 allowed_models 至少其一非空）。
+		testModelID = defaultOllamaCloudTestModel(account)
+	}
+	switch account.GetAPIProtocol() {
+	case APIProtocolAdaptive:
+		// 复用 CN adaptive 三端点探针：base_url 解析、Anthropic Bearer 头与
+		// Responses 无状态归一化均已按 ollama_cloud 适配。
+		return s.testCNProviderAdaptiveConnection(c, account, testModelID, prompt)
+	case APIProtocolAnthropic:
+		return s.testCNProviderAnthropicConnection(c, account, testModelID)
+	case APIProtocolResponses:
+		return s.testNativeResponsesConnection(c, account, testModelID)
+	default:
+		return s.testCNProviderChatCompletionsConnection(c, account, testModelID, prompt)
+	}
+}
+
+// defaultOllamaCloudTestModel 返回 ollama_cloud 账号连接测试的默认模型：
+// model_mapping 目标优先，其次 extra.allowed_models 首项；两者皆空时退回
+// OpenAI 测试模型（仅出现在未过保存期门禁的账号上，由上游报错暴露）。
+func defaultOllamaCloudTestModel(account *Account) string {
+	if models := ollamaCloudOutboundModelNames(account); len(models) > 0 {
+		return models[0]
+	}
+	return openai.DefaultTestModel
 }
 
 func (s *AccountTestService) testCNProviderChatCompletionsConnection(c *gin.Context, account *Account, modelID string, prompt string) error {
@@ -655,8 +822,7 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
 	c.Writer.Flush()
 
-	// Create Claude Code style payload (same for all account types)
-	payload, err := createTestPayload(testModelID)
+	payload, err := createClaudeAccountTestPayload(account, testModelID)
 	if options, ok := pelicanTestOptionsFromContext(ctx); ok {
 		payload, err = createPelicanClaudePayload(testModelID, options.prompt, options.reasoningEffort)
 	}
@@ -680,35 +846,7 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 		return s.sendErrorAndEnd(c, "Failed to create request")
 	}
 
-	// Set common headers
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("anthropic-version", "2023-06-01")
-
-	// Apply Claude Code client headers
-	for key, value := range claude.DefaultHeaders() {
-		req.Header.Set(key, value)
-	}
-
-	// Set authentication header
-	if account.IsOAuth() {
-		req.Header.Set("anthropic-beta", claude.DefaultBetaHeader)
-		req.Header.Set("Authorization", "Bearer "+authToken)
-	} else {
-		req.Header.Set("anthropic-beta", claude.APIKeyBetaHeader)
-		// Ollama Cloud Anthropic 兼容端点按实际 base_url 强制 Bearer，
-		// 其余保持 extra/default 行为。
-		setAnthropicAPIKeyAuthHeader(req.Header, account, authToken, account.GetBaseURL())
-	}
-
-	if account.IsAnthropicStripClaudeCodeIdentityEnabled() {
-		stripAnthropicClaudeCodeIdentityFromHeaders(req.Header)
-	}
-	if account.IsAnthropicMimicClaudeCodeEnabled() {
-		applyAnthropicClaudeCodeMimicHeaders(req.Header, claude.DefaultUserAgent())
-	}
-
-	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
-	account.ApplyHeaderOverrides(req.Header)
+	applyClaudeAccountTestHeaders(req, account, authToken)
 
 	// Get proxy URL
 	proxyURL := ""
@@ -726,12 +864,12 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 		body, _ := io.ReadAll(resp.Body)
 		errMsg := fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body))
 
-		// A relay's rejected probe must not disable the whole pool.
-		if resp.StatusCode == http.StatusForbidden && !account.IsPoolMode() {
+		// 403 表示账号被上游封禁，标记为 error 状态
+		if resp.StatusCode == http.StatusForbidden && !account.IsPoolMode() && !isOAuth429Execution(ctx) && !IsGatewayAccountTest(ctx) {
 			_ = s.accountRepo.SetError(ctx, account.ID, errMsg)
 		}
 
-		return s.sendErrorAndEnd(c, errMsg)
+		return s.sendHTTPErrorAndEnd(c, resp.StatusCode, errMsg)
 	}
 
 	// Process SSE stream
@@ -800,13 +938,35 @@ func (s *AccountTestService) testClaudeVertexServiceAccountConnection(c *gin.Con
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
 		errMsg := fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body))
-		if resp.StatusCode == http.StatusForbidden && !account.IsPoolMode() {
+		if resp.StatusCode == http.StatusForbidden && !account.IsPoolMode() && !isOAuth429Execution(ctx) {
 			_ = s.accountRepo.SetError(ctx, account.ID, errMsg)
 		}
-		return s.sendErrorAndEnd(c, errMsg)
+		return s.sendHTTPErrorAndEnd(c, resp.StatusCode, errMsg)
 	}
 
 	return s.processClaudeStream(accountTestResponseContext(c, resp), resp.Body)
+}
+
+func buildBedrockTestPayload(modelID string) map[string]any {
+	payload := map[string]any{
+		"anthropic_version": "bedrock-2023-05-31",
+		"messages": []map[string]any{
+			{
+				"role": "user",
+				"content": []map[string]any{
+					{
+						"type": "text",
+						"text": "hi",
+					},
+				},
+			},
+		},
+		"max_tokens": 256,
+	}
+	if !claude.RejectsTemperature(modelID) {
+		payload["temperature"] = 1
+	}
+	return payload
 }
 
 // testBedrockAccountConnection tests a Bedrock (SigV4 or API Key) account using non-streaming invoke
@@ -826,23 +986,7 @@ func (s *AccountTestService) testBedrockAccountConnection(c *gin.Context, ctx co
 	c.Writer.Flush()
 
 	// Create a minimal Bedrock-compatible payload (no stream, no cache_control)
-	bedrockPayload := map[string]any{
-		"anthropic_version": "bedrock-2023-05-31",
-		"messages": []map[string]any{
-			{
-				"role": "user",
-				"content": []map[string]any{
-					{
-						"type": "text",
-						"text": "hi",
-					},
-				},
-			},
-		},
-		"max_tokens":  256,
-		"temperature": 1,
-	}
-	bedrockBody, _ := json.Marshal(bedrockPayload)
+	bedrockBody, _ := json.Marshal(buildBedrockTestPayload(testModelID))
 
 	// Use non-streaming endpoint (response is standard Claude JSON)
 	apiURL := BuildBedrockURL(region, testModelID, false)
@@ -886,7 +1030,7 @@ func (s *AccountTestService) testBedrockAccountConnection(c *gin.Context, ctx co
 	body, _ := io.ReadAll(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
-		return s.sendErrorAndEnd(c, fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body)))
+		return s.sendHTTPErrorAndEnd(c, resp.StatusCode, fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body)))
 	}
 
 	// Bedrock non-streaming response is standard Claude JSON, extract the text
@@ -967,7 +1111,11 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	// account model mapping. Native remote compaction v2 rides the ordinary
 	// /responses wire and does NOT apply the legacy compact-only mapping
 	// (post-#5641 semantics: compact_model_mapping is /responses/compact-only).
-	testModelID = account.GetMappedModel(testModelID)
+	if pelicanTestRequested(c) {
+		testModelID = pelicanTargetModel(account, testModelID)
+	} else {
+		testModelID = account.GetMappedModel(testModelID)
+	}
 	if mode == AccountTestModeCompact {
 		return s.testOpenAICompactConnection(c, account, testModelID)
 	}
@@ -1036,7 +1184,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 		if err != nil {
 			return s.sendErrorAndEnd(c, fmt.Sprintf("Invalid base URL: %s", err.Error()))
 		}
-		if !openai_compat.ShouldUseResponsesAPI(account.Extra) {
+		if !account.UsesGeminiUpstreamBridge() && !openai_compat.ShouldUseResponsesAPI(account.Extra) {
 			return s.testOpenAIChatCompletionsConnection(c, account, testModelID, prompt, normalizedBaseURL, authToken)
 		}
 		apiURL = buildOpenAIResponsesURLForPlatform(credentialAccount.Platform, normalizedBaseURL)
@@ -1057,7 +1205,17 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	if isOAuth {
 		upstreamTestModelID = normalizeOpenAIModelForUpstream(credentialAccount, testModelID)
 	}
+	if expected, ok := ctx.Value(oauth429ExecutionKey{}).(*oauth429Execution); ok {
+		// The independent review pins the observed wire target, including a
+		// compact mapping or passthrough route. Public-input admission and the
+		// live resolver were checked above; transport verifies these exact bytes.
+		upstreamTestModelID = expected.Model
+	}
+	officialAPIKey := credentialAccount.IsOpenAIApiKey() && isOfficialOpenAIModelsBaseURL(apiURL)
 	payload := createOpenAITestPayload(upstreamTestModelID, isOAuth)
+	if officialAPIKey {
+		delete(payload, "instructions")
+	}
 	if options, ok := pelicanTestOptionsFromContext(ctx); ok {
 		payload = createPelicanOpenAIPayload(upstreamTestModelID, isOAuth, options.prompt, options.reasoningEffort)
 	}
@@ -1083,7 +1241,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 
 	// Set common headers
 	req.Header.Set("Content-Type", "application/json")
-	if !isOAuth {
+	if !isOAuth && !officialAPIKey {
 		applyOpenAICodexProbeHeaders(req.Header)
 	}
 	if credentialAccount.IsOpenAIAgentIdentity() {
@@ -1120,7 +1278,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 
 	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
 	applyOpenAIAPIKeyIdentityHeaders(req.Header, credentialAccount, credentialAccount.GetOpenAIUserAgent())
-	credentialAccount.ApplyHeaderOverrides(req.Header)
+	credentialAccount.ApplyHeaderOverridesWithContext(req.Context(), req.Header)
 
 	// Get proxy URL
 	proxyURL := ""
@@ -1134,7 +1292,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if isOAuth && s.accountRepo != nil && !IsAstraSourceAcquisition(ctx) {
+	if isOAuth && s.accountRepo != nil && !IsAstraSourceAcquisition(ctx) && !isCialloRequest(ctx) && !isOAuth429Execution(ctx) {
 		if updates, err := extractOpenAICodexProbeUpdates(resp); err == nil && len(updates) > 0 {
 			_ = s.accountRepo.UpdateExtra(ctx, account.ID, updates)
 			mergeAccountExtra(account, updates)
@@ -1142,8 +1300,14 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	}
 
 	if resp.StatusCode != http.StatusOK {
+		if isCialloRequest(ctx) || isOAuth429Execution(ctx) {
+			return s.sendHTTPErrorAndEnd(c, resp.StatusCode, fmt.Sprintf("API returned %d:", resp.StatusCode))
+		}
 		body, _ := io.ReadAll(resp.Body)
 		body = redactAgentIdentitySensitiveBodyForAccount(ctx, s.accountRepo, credentialAccount, body)
+		if isOpenAIWrappedConcurrency401(credentialAccount, resp.StatusCode, body) {
+			return s.sendOpenAIProbeConcurrencyError(c)
+		}
 		if !agentIdentityTaskRecoveryWasTried(ctx) && credentialAccount.IsOpenAIAgentIdentity() && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, body) {
 			expectedTaskID := credentialAccount.GetCredential("task_id")
 			if err := ensureAgentIdentityTaskForAccount(ctx, s.accountRepo, s.agentIdentityWS, &s.agentIdentityTaskMu, credentialAccount, expectedTaskID); err != nil {
@@ -1158,7 +1322,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 		}
 		// Only an actual own-credential OAuth response can count toward rule
 		// cleanup. BPS, SIWC, borrowed credentials and acquisition failures do not.
-		if resp.StatusCode == http.StatusUnauthorized && isOAuth && credentialAccount.ID == account.ID && authToken != "" && req.Header.Get("Authorization") == "Bearer "+authToken && !IsAstraSourceAcquisition(ctx) && !aiRecoveryProbe {
+		if resp.StatusCode == http.StatusUnauthorized && account.AuthConnectionID == "" && isOAuth && credentialAccount.ID == account.ID && authToken != "" && req.Header.Get("Authorization") == "Bearer "+authToken && !IsAstraSourceAcquisition(ctx) && !aiRecoveryProbe {
 			if options, ok := pelicanTestOptionsFromContext(ctx); ok && options.directOAuth401 != nil && options.nativeOAuthTransport != nil && *options.nativeOAuthTransport {
 				*options.directOAuth401 = true
 				if options.directOAuthRevoked401 != nil {
@@ -1167,11 +1331,13 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 			}
 		}
 		// 401 Unauthorized: 标记账号为永久错误
-		if resp.StatusCode == http.StatusUnauthorized && s.accountRepo != nil && !account.IsPoolMode() && !IsAstraSourceAcquisition(ctx) && !aiRecoveryProbe {
+		if resp.StatusCode == http.StatusUnauthorized && account.AuthConnectionID == "" && s.accountRepo != nil && !account.IsPoolMode() && !IsAstraSourceAcquisition(ctx) && !aiRecoveryProbe && !IsGatewayAccountTest(ctx) {
 			errMsg := fmt.Sprintf("Authentication failed (401): %s", string(body))
-			_ = s.accountRepo.SetError(ctx, account.ID, errMsg)
+			if !isOAuth429Execution(ctx) {
+				_ = s.accountRepo.SetError(ctx, account.ID, errMsg)
+			}
 		}
-		return s.sendErrorAndEnd(c, fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body)))
+		return s.sendHTTPErrorAndEnd(c, resp.StatusCode, fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body)))
 	}
 
 	// Process SSE stream
@@ -1187,11 +1353,15 @@ func (s *AccountTestService) testResponsesGatewayAccountConnection(c *gin.Contex
 	if model == "" {
 		model = openai.DefaultTestModel
 	}
-	model = account.GetMappedModel(model)
+	if pelicanTestRequested(c) {
+		model = pelicanTargetModel(account, model)
+	} else {
+		model = account.GetMappedModel(model)
+	}
 	prompt = promptOrDefault(prompt)
 	s.sendEvent(c, TestEvent{Type: "test_start", Model: model})
 
-	body, err := buildExcelBPSAccountTestBody(model, prompt)
+	body, err := buildExcelBPSAccountTestBody(c.Request.Context(), model, prompt)
 	if err != nil {
 		return s.sendErrorAndEnd(c, "Failed to create Excel BPS test payload")
 	}
@@ -1199,6 +1369,10 @@ func (s *AccountTestService) testResponsesGatewayAccountConnection(c *gin.Contex
 	probe := httptest.NewRecorder()
 	probeCtx, _ := gin.CreateTestContext(probe)
 	probeCtx.Request = c.Request.Clone(s.withBPSTestEvidence(c.Request.Context(), c))
+	if probeCtx.Request.URL == nil {
+		probeCtx.Request.URL = &url.URL{}
+	}
+	probeCtx.Request.URL.Path = "/v1/responses"
 	if probeCtx.Request.Header == nil {
 		probeCtx.Request.Header = make(http.Header)
 	}
@@ -1214,6 +1388,9 @@ func (s *AccountTestService) testResponsesGatewayAccountConnection(c *gin.Contex
 		// A single-account test has no other account to fail over to.
 		var failover *UpstreamFailoverError
 		if errors.As(err, &failover) && failover.ClientMessage != "" {
+			if failover.Reason == ExcelBPSRateLimitedReason && failover.StatusCode == http.StatusTooManyRequests {
+				return s.sendHTTPErrorAndEnd(c, failover.StatusCode, failover.ClientMessage)
+			}
 			return s.sendErrorAndEnd(c, failover.ClientMessage)
 		}
 		var local *excelBPSForwardError
@@ -1263,13 +1440,19 @@ func (s *AccountTestService) testResponsesGatewayAccountConnection(c *gin.Contex
 	return nil
 }
 
-func buildExcelBPSAccountTestBody(model, prompt string) ([]byte, error) {
+func buildExcelBPSAccountTestBody(ctx context.Context, model, prompt string) ([]byte, error) {
+	// Keep the connectivity probe default. The BPS bridge applies its own
+	// supported range after recording the requested Pelican effort.
+	effort := "medium"
+	if options, ok := pelicanTestOptionsFromContext(ctx); ok && options.reasoningEffort != "" {
+		effort = options.reasoningEffort
+	}
 	return json.Marshal(map[string]any{
 		"model": model, "stream": true, "store": false,
 		"input": []any{map[string]any{"type": "message", "role": "user", "content": []any{
 			map[string]any{"type": "input_text", "text": promptOrDefault(prompt)},
 		}}},
-		"reasoning": map[string]any{"effort": "medium"},
+		"reasoning": map[string]any{"effort": effort},
 	})
 }
 
@@ -1433,12 +1616,15 @@ func (s *AccountTestService) applyGrokTestRequestHeaders(req *http.Request, acco
 	if account.IsGrokOAuth() && req.URL != nil && isGrokCLIProxyTarget(req.URL.String()) {
 		applyGrokCLIHeaders(req.Header)
 	}
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverridesWithContext(req.Context(), req.Header)
 }
 
 func (s *AccountTestService) observeGrokTestResponse(ctx context.Context, account *Account, resp *http.Response) {
-	if resp == nil {
+	if resp == nil || isOAuth429Execution(ctx) {
 		return
+	}
+	if recovery, ok := ctx.Value(grokTestRecoveryContextKey{}).(*grokTestRecovery); ok && account.IsGrokOAuth() {
+		recovery.observed = true
 	}
 	now := time.Now()
 	// Error bodies carry Grok's free-usage, billing, and content-policy
@@ -1473,10 +1659,10 @@ func (s *AccountTestService) observeGrokTestResponse(ctx context.Context, accoun
 		if limited && !skipAccountState {
 			persistGrokRateLimit(ctx, s.accountRepo, account, resetAt)
 		} else if isSuccessfulGrokRateLimitRecovery(account, snapshot) {
-			clearGrokRateLimitAfterRecovery(ctx, s.accountRepo, account)
+			s.recoverGrokTestRateLimit(ctx, account)
 		}
 	} else if s.accountRepo != nil && isSuccessfulGrokRateLimitRecovery(account, &xai.QuotaSnapshot{StatusCode: resp.StatusCode}) {
-		clearGrokRateLimitAfterRecovery(ctx, s.accountRepo, account)
+		s.recoverGrokTestRateLimit(ctx, account)
 	}
 	if s.accountRepo == nil || len(responseBody) == 0 {
 		if resp.StatusCode == http.StatusPaymentRequired && s.accountRepo != nil {
@@ -1524,7 +1710,9 @@ func (s *AccountTestService) observeGrokTestResponse(ctx context.Context, accoun
 	case http.StatusForbidden:
 		cooldown, reason = 30*time.Minute, "grok entitlement or subscription tier denied"
 	default:
-		if resp.StatusCode >= 500 {
+		// The opt-out mirrors the gateway path: only a bare 5xx (server class)
+		// skips the default pause; other classified 5xx bodies keep it.
+		if resp.StatusCode >= 500 && (decision.Class != GrokFailureServer || !account.SkipGrokServerErrorPause()) {
 			cooldown, reason = 2*time.Minute, "grok upstream temporary error"
 		}
 	}
@@ -1599,7 +1787,7 @@ func (s *AccountTestService) testGrokResponsesConnection(c *gin.Context, ctx con
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return s.sendErrorAndEnd(c, fmt.Sprintf("Grok Responses API returned %d: %s", resp.StatusCode, string(body)))
+		return s.sendHTTPErrorAndEnd(c, resp.StatusCode, fmt.Sprintf("Grok Responses API returned %d: %s", resp.StatusCode, string(body)))
 	}
 
 	return s.processOpenAIStream(accountTestResponseContext(c, resp), resp.Body)
@@ -1693,7 +1881,7 @@ func (s *AccountTestService) testGrokImageGeneration(c *gin.Context, ctx context
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to read Grok image response: %s", err.Error()))
 	}
 	if resp.StatusCode != http.StatusOK {
-		return s.sendErrorAndEnd(c, formatGrokImagesAPIError(resp.StatusCode, body, hasSourceImage))
+		return s.sendHTTPErrorAndEnd(c, resp.StatusCode, formatGrokImagesAPIError(resp.StatusCode, body, hasSourceImage))
 	}
 
 	var result struct {
@@ -1780,7 +1968,7 @@ func (s *AccountTestService) testGrokVideoGeneration(c *gin.Context, ctx context
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to read Grok video response: %s", err.Error()))
 	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusCreated {
-		return s.sendErrorAndEnd(c, fmt.Sprintf("Grok videos API returned %d: %s", resp.StatusCode, string(body)))
+		return s.sendHTTPErrorAndEnd(c, resp.StatusCode, fmt.Sprintf("Grok videos API returned %d: %s", resp.StatusCode, string(body)))
 	}
 
 	requestID := strings.TrimSpace(gjson.GetBytes(body, "request_id").String())
@@ -1816,7 +2004,7 @@ func (s *AccountTestService) testGrokVideoGeneration(c *gin.Context, ctx context
 		statusBody, _ := io.ReadAll(statusResp.Body)
 		_ = statusResp.Body.Close()
 		if statusResp.StatusCode != http.StatusOK && statusResp.StatusCode != http.StatusAccepted {
-			return s.sendErrorAndEnd(c, fmt.Sprintf("Grok video status returned %d: %s", statusResp.StatusCode, string(statusBody)))
+			return s.sendHTTPErrorAndEnd(c, statusResp.StatusCode, fmt.Sprintf("Grok video status returned %d: %s", statusResp.StatusCode, string(statusBody)))
 		}
 		st := strings.ToLower(strings.TrimSpace(gjson.GetBytes(statusBody, "status").String()))
 		progress := gjson.GetBytes(statusBody, "progress")
@@ -1880,7 +2068,7 @@ func (s *AccountTestService) emitGrokVideoResult(c *gin.Context, ctx context.Con
 			s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
 			return nil
 		}
-		return s.sendErrorAndEnd(c, fmt.Sprintf("Grok video content returned %d: %s", resp.StatusCode, truncateString(string(body), 300)))
+		return s.sendHTTPErrorAndEnd(c, resp.StatusCode, fmt.Sprintf("Grok video content returned %d: %s", resp.StatusCode, truncateString(string(body), 300)))
 	}
 	ct := resp.Header.Get("Content-Type")
 	if ct == "" || strings.HasPrefix(ct, "application/octet-stream") {
@@ -1947,7 +2135,7 @@ User query:
 
 	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		return s.sendErrorAndEnd(c, fmt.Sprintf("standalone web_search probe returned %d: %s", resp.StatusCode, string(body)))
+		return s.sendHTTPErrorAndEnd(c, resp.StatusCode, fmt.Sprintf("standalone web_search probe returned %d: %s", resp.StatusCode, string(body)))
 	}
 
 	// Normalize like gateway extractGrokWebSearchSources (URL-only sources are enough for connectivity).
@@ -2108,7 +2296,7 @@ func (s *AccountTestService) testGrokSTT(c *gin.Context, ctx context.Context, ac
 	if account.IsGrokOAuth() {
 		applyGrokCLIHeaders(req.Header)
 	}
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverridesWithContext(req.Context(), req.Header)
 
 	resp, err := timedAccountTestUpstream(s.httpUpstream).Do(req, s.grokTestProxyURL(account), account.ID, account.Concurrency)
 	if err != nil {
@@ -2119,7 +2307,7 @@ func (s *AccountTestService) testGrokSTT(c *gin.Context, ctx context.Context, ac
 	respBody, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		// 4xx on synthetic audio still proves the STT endpoint is wired; report clearly.
-		return s.sendErrorAndEnd(c, fmt.Sprintf("Grok STT returned %d: %s", resp.StatusCode, string(respBody)))
+		return s.sendHTTPErrorAndEnd(c, resp.StatusCode, fmt.Sprintf("Grok STT returned %d: %s", resp.StatusCode, string(respBody)))
 	}
 	text := strings.TrimSpace(gjson.GetBytes(respBody, "text").String())
 	if text == "" {
@@ -2181,7 +2369,7 @@ func (s *AccountTestService) testGrokRealtime(c *gin.Context, ctx context.Contex
 	if account.IsGrokOAuth() {
 		applyGrokCLIHeaders(headers)
 	}
-	account.ApplyHeaderOverrides(headers)
+	account.ApplyHeaderOverridesWithContext(ctx, headers)
 
 	dialer := s.grokWSDialer
 	if dialer == nil {
@@ -2485,7 +2673,7 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 	applyOpenCodeUpstreamUserAgent(account, apiURL, req.Header)
 
 	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverridesWithContext(req.Context(), req.Header)
 	applyOpenCodeSessionHeader(c, account, apiURL, req.Header, payloadBytes)
 
 	proxyURL := ""
@@ -2504,11 +2692,13 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 		if resp.StatusCode == http.StatusTooManyRequests {
 			s.reconcileOpenAI429State(ctx, account, resp.Header, body)
 		}
-		if resp.StatusCode == http.StatusUnauthorized && s.accountRepo != nil && !account.IsPoolMode() {
+		if resp.StatusCode == http.StatusUnauthorized && s.accountRepo != nil && !account.IsPoolMode() && !IsGatewayAccountTest(ctx) {
 			errMsg := fmt.Sprintf("Chat Completions authentication failed (401): %s", string(body))
-			_ = s.accountRepo.SetError(ctx, account.ID, errMsg)
+			if !isOAuth429Execution(ctx) {
+				_ = s.accountRepo.SetError(ctx, account.ID, errMsg)
+			}
 		}
-		return s.sendErrorAndEnd(c, fmt.Sprintf("Chat Completions API (/v1/chat/completions) returned %d: %s", resp.StatusCode, string(body)))
+		return s.sendHTTPErrorAndEnd(c, resp.StatusCode, fmt.Sprintf("Chat Completions API (/v1/chat/completions) returned %d: %s", resp.StatusCode, string(body)))
 	}
 
 	return s.processOpenAIChatCompletionsStream(accountTestResponseContext(c, resp), resp.Body, account)
@@ -2623,7 +2813,7 @@ func (s *AccountTestService) testOpenAICompactConnection(c *gin.Context, account
 
 	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
 	applyOpenAIAPIKeyIdentityHeaders(req.Header, credentialAccount, credentialAccount.GetOpenAIUserAgent())
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverridesWithContext(req.Context(), req.Header)
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
@@ -2669,11 +2859,16 @@ func (s *AccountTestService) testOpenAICompactConnection(c *gin.Context, account
 	}
 
 	if resp.StatusCode != http.StatusOK {
+		if isOpenAIWrappedConcurrency401(credentialAccount, resp.StatusCode, body) {
+			return s.sendOpenAIProbeConcurrencyError(c)
+		}
 		if resp.StatusCode == http.StatusUnauthorized && s.accountRepo != nil && !account.IsPoolMode() {
 			errMsg := fmt.Sprintf("Authentication failed (401): %s", string(body))
-			_ = s.accountRepo.SetError(ctx, account.ID, errMsg)
+			if !isOAuth429Execution(ctx) {
+				_ = s.accountRepo.SetError(ctx, account.ID, errMsg)
+			}
 		}
-		return s.sendErrorAndEnd(c, fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body)))
+		return s.sendHTTPErrorAndEnd(c, resp.StatusCode, fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body)))
 	}
 
 	if !compactionFound {
@@ -2687,7 +2882,7 @@ func (s *AccountTestService) testOpenAICompactConnection(c *gin.Context, account
 
 func (s *AccountTestService) reconcileOpenAI429State(ctx context.Context, account *Account, headers http.Header, body []byte) {
 	// Route collection is observational, including upstream authentication and quota failures.
-	if IsAstraSourceAcquisition(ctx) {
+	if IsAstraSourceAcquisition(ctx) || isOAuth429Execution(ctx) {
 		return
 	}
 	if s == nil || s.accountRepo == nil || account == nil {
@@ -2804,7 +2999,7 @@ func (s *AccountTestService) testGeminiAccountConnection(c *gin.Context, account
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return s.sendErrorAndEnd(c, fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body)))
+		return s.sendHTTPErrorAndEnd(c, resp.StatusCode, fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body)))
 	}
 
 	// Process SSE stream
@@ -3077,6 +3272,9 @@ func (s *AccountTestService) processGeminiStream(c *gin.Context, body io.Reader)
 
 		var data map[string]any
 		if err := json.Unmarshal([]byte(jsonStr), &data); err != nil {
+			if isOAuth429Execution(c.Request.Context()) {
+				return s.sendErrorAndEnd(c, "Independent test received invalid stream data")
+			}
 			continue
 		}
 
@@ -3115,6 +3313,7 @@ func (s *AccountTestService) processGeminiStream(c *gin.Context, body io.Reader)
 
 				// Check for completion after extracting content
 				if finishReason, ok := candidate["finishReason"].(string); ok && finishReason != "" {
+					confirmOAuth429Answer(c.Request.Context(), finishReason == "STOP")
 					s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
 					return nil
 				}
@@ -3155,7 +3354,7 @@ func createOpenAITestPayload(modelID string, isOAuth bool) map[string]any {
 		payload["store"] = false
 	}
 
-	// All accounts require instructions for Responses API
+	// Codex and compatible upstreams use the default Codex instructions.
 	payload["instructions"] = openai.DefaultInstructions
 
 	return payload
@@ -3190,6 +3389,7 @@ func (s *AccountTestService) processClaudeStream(c *gin.Context, body io.Reader)
 	stopReason, refusalCategory := "", ""
 	messageStopped := false
 	complete := func() error {
+		confirmOAuth429Answer(c.Request.Context(), messageStopped && stopReason == "end_turn" && refusalCategory == "")
 		if modelTraceRequested(c.Request.Context()) && (!messageStopped || stopReason != "end_turn") {
 			return s.sendErrorAndEnd(c, "ModelTrace generation did not finish normally")
 		}
@@ -3224,6 +3424,9 @@ func (s *AccountTestService) processClaudeStream(c *gin.Context, body io.Reader)
 
 		var data map[string]any
 		if err := json.Unmarshal([]byte(jsonStr), &data); err != nil {
+			if isOAuth429Execution(c.Request.Context()) {
+				return s.sendErrorAndEnd(c, "Independent test received invalid stream data")
+			}
 			continue
 		}
 
@@ -3346,6 +3549,10 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 				if modelTraceRequested(c.Request.Context()) && finishReason != "stop" {
 					return s.sendErrorAndEnd(c, "ModelTrace generation did not finish normally")
 				}
+				if isOAuth429Execution(c.Request.Context()) && finishReason != "stop" {
+					return s.sendErrorAndEnd(c, "Independent test answer incomplete")
+				}
+				confirmOAuth429Answer(c.Request.Context(), finishReason == "stop")
 				seenFinish = true
 			}
 		}
@@ -3389,6 +3596,9 @@ func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader)
 
 		var data map[string]any
 		if err := json.Unmarshal([]byte(jsonStr), &data); err != nil {
+			if isOAuth429Execution(c.Request.Context()) {
+				return s.sendErrorAndEnd(c, "Independent test received invalid stream data")
+			}
 			continue
 		}
 
@@ -3401,7 +3611,32 @@ func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader)
 				accountTestContent(c, delta)
 				s.sendEvent(c, TestEvent{Type: "content", Text: delta})
 			}
+		case "response.refusal.delta", "response.refusal.done", "response.incomplete":
+			if isOAuth429Execution(c.Request.Context()) {
+				return s.sendErrorAndEnd(c, "Independent test answer incomplete")
+			}
+			if eventType == "response.incomplete" && isCialloRequest(c.Request.Context()) {
+				return s.sendErrorAndEnd(c, "Ciallo generation incomplete")
+			}
 		case "response.completed", "response.done":
+			if isOAuth429Execution(c.Request.Context()) {
+				status := gjson.Get(jsonStr, "response.status").String()
+				refusal := gjson.Get(jsonStr, "response.output.#.content.#(type==\"refusal\").type")
+				var refused bool
+				for _, item := range refusal.Array() {
+					if item.String() == "refusal" {
+						refused = true
+						break
+					}
+				}
+				normal := status == "completed" || status == "" && eventType == "response.completed"
+				confirmOAuth429Answer(c.Request.Context(), normal && !refused && gjson.Get(jsonStr, "response.incomplete_details").Type == gjson.Null && gjson.Get(jsonStr, "response.error").Type == gjson.Null)
+			}
+			if isCialloRequest(c.Request.Context()) {
+				if obj, ok := data["response"].(map[string]any); ok && (obj["incomplete_details"] != nil || (obj["status"] != nil && obj["status"] != "completed")) {
+					return s.sendErrorAndEnd(c, "Ciallo generation incomplete")
+				}
+			}
 			if modelTraceRequested(c.Request.Context()) {
 				if responseData, ok := data["response"].(map[string]any); ok {
 					if status, _ := responseData["status"].(string); status != "" && status != "completed" {
@@ -3477,7 +3712,7 @@ func (s *AccountTestService) testOpenAIImageAPIKey(c *gin.Context, ctx context.C
 
 	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
 	applyOpenAIAPIKeyIdentityHeaders(req.Header, account, account.GetOpenAIUserAgent())
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverridesWithContext(req.Context(), req.Header)
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
@@ -3496,7 +3731,7 @@ func (s *AccountTestService) testOpenAIImageAPIKey(c *gin.Context, ctx context.C
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return s.sendErrorAndEnd(c, fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body)))
+		return s.sendHTTPErrorAndEnd(c, resp.StatusCode, fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body)))
 	}
 
 	// Parse {"data": [{"b64_json": "...", "revised_prompt": "..."}]}
@@ -3763,6 +3998,13 @@ func (s *AccountTestService) sendEvent(c *gin.Context, event TestEvent) {
 	c.Writer.Flush()
 }
 
+// Preserve the relay's HTTP status for diagnosis without treating a wrapped
+// capacity rejection as evidence of invalid credentials or a successful probe.
+func (s *AccountTestService) sendOpenAIProbeConcurrencyError(c *gin.Context) error {
+	return s.sendHTTPErrorAndEnd(c, http.StatusServiceUnavailable,
+		"API returned 503: Too many concurrent requests; retry later (upstream HTTP 401)")
+}
+
 // sendErrorAndEnd sends an error event and ends the stream
 func (s *AccountTestService) sendErrorAndEnd(c *gin.Context, errorMsg string) error {
 	logAccountTestError(c, errorMsg)
@@ -3770,10 +4012,12 @@ func (s *AccountTestService) sendErrorAndEnd(c *gin.Context, errorMsg string) er
 	return fmt.Errorf("%s", errorMsg)
 }
 
-// RunTestBackground executes an account test in-memory (no real HTTP client),
-// capturing SSE output via httptest.NewRecorder, then parses the result.
+// RunTestBackground captures an account test's SSE in memory, then parses the
+// result. Grok recovery evidence is returned for the runner to apply after save.
 func (s *AccountTestService) RunTestBackground(ctx context.Context, accountID int64, modelID string) (*ScheduledTestResult, error) {
 	startedAt := time.Now()
+	recovery := &grokTestRecovery{}
+	ctx = context.WithValue(ctx, grokTestRecoveryContextKey{}, recovery)
 
 	w := httptest.NewRecorder()
 	ginCtx, _ := gin.CreateTestContext(w)
@@ -3795,6 +4039,7 @@ func (s *AccountTestService) RunTestBackground(ctx context.Context, accountID in
 	}
 
 	return &ScheduledTestResult{
+		grokRecovery: recovery,
 		Status:       status,
 		ResponseText: responseText,
 		ErrorMessage: errMsg,

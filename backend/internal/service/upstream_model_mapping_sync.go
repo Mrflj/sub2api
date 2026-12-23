@@ -3,15 +3,21 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"strings"
 	"time"
+
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
 
+var errUpstreamModelCatalogEmpty = errors.New("upstream model catalog is empty")
+
 const (
-	UpstreamModelSyncExtraKey = "upstream_model_sync"
-	upstreamModelSyncInterval = 5 * time.Minute
-	upstreamModelSyncTimeout  = time.Minute
+	ModelWhitelistAutoSyncExtraKey = "model_whitelist_auto_sync"
+	UpstreamModelSyncExtraKey      = "upstream_model_sync"
+	upstreamModelSyncInterval      = 5 * time.Minute
+	upstreamModelSyncTimeout       = time.Minute
 )
 
 // UpstreamModelMappingSyncRepository keeps automatic reads bounded across
@@ -23,16 +29,29 @@ type UpstreamModelMappingSyncRepository interface {
 }
 
 type UpstreamModelSyncOptions struct {
-	Apply     bool `json:"apply"`
-	Automatic bool `json:"automatic"`
+	Apply         bool `json:"apply"`
+	Automatic     bool `json:"automatic"`
+	WhitelistOnly bool `json:"whitelist_only"`
+}
+
+// Validate rejects combinations that could silently turn a mapping-only edit
+// into metadata discovery or an automatic refresh window.
+func (options UpstreamModelSyncOptions) Validate() error {
+	if options.WhitelistOnly && (!options.Apply || options.Automatic) {
+		return newUpstreamModelSyncConfigError("Whitelist-only sync requires an explicit manual apply", nil)
+	}
+	if options.Automatic && !options.Apply {
+		return newUpstreamModelSyncConfigError("Automatic model sync requires apply=true", nil)
+	}
+	return nil
 }
 
 // SyncUpstreamModelCatalogWithOptions preserves the original discovery-only API
 // unless Apply is explicitly requested. An automatic attempt claims its window
 // before any upstream request; failures therefore cannot cause a polling storm.
 func (s *AccountTestService) SyncUpstreamModelCatalogWithOptions(ctx context.Context, account *Account, options UpstreamModelSyncOptions) (*UpstreamModelCatalog, error) {
-	if options.Automatic && !options.Apply {
-		return nil, newUpstreamModelSyncConfigError("Automatic model sync requires apply=true", nil)
+	if err := options.Validate(); err != nil {
+		return nil, err
 	}
 	if !options.Apply {
 		return s.SyncUpstreamModelCatalog(ctx, account)
@@ -52,6 +71,9 @@ func (s *AccountTestService) SyncUpstreamModelCatalogWithOptions(ctx context.Con
 	// An administrator can still deliberately replace it with an explicit apply.
 	if options.Automatic && account.Type == AccountTypeOAuth && account.GetCredential(OpenAIModelMappingModeKey) == "whitelist" && len(rawUpstreamModelMapping(account)) > 0 {
 		return skippedUpstreamModelSync("account_policy", nil), nil
+	}
+	if options.Automatic && !account.ModelWhitelistAutoSyncEnabled() {
+		return skippedUpstreamModelSync("disabled", nil), nil
 	}
 	if options.Automatic && (account.Status != StatusActive || !account.Schedulable) {
 		return skippedUpstreamModelSync("inactive", nil), nil
@@ -83,7 +105,15 @@ func (s *AccountTestService) SyncUpstreamModelCatalogWithOptions(ctx context.Con
 
 	ctx, cancel := context.WithTimeout(ctx, upstreamModelSyncTimeout)
 	defer cancel()
-	catalog, err := s.SyncUpstreamModelCatalog(ctx, account)
+	var catalog *UpstreamModelCatalog
+	var err error
+	if options.Automatic {
+		catalog, err = s.fetchMappingCatalog(ctx, account, true)
+	} else if options.WhitelistOnly {
+		catalog, err = s.fetchWhitelistCatalog(ctx, account)
+	} else {
+		catalog, err = s.SyncUpstreamModelCatalog(ctx, account)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -91,6 +121,9 @@ func (s *AccountTestService) SyncUpstreamModelCatalogWithOptions(ctx context.Con
 		return skippedUpstreamModelSync("empty", nextSyncAt), nil
 	}
 	catalog.NextSyncAt = nextSyncAt
+	if catalog.Skipped != "" {
+		return catalog, nil
+	}
 	if catalog.DiscoverySource != "upstream" {
 		catalog.Skipped = "unverified_catalog"
 		return catalog, nil
@@ -105,9 +138,9 @@ func (s *AccountTestService) SyncUpstreamModelCatalogWithOptions(ctx context.Con
 		catalog.Skipped = "empty"
 		return catalog, nil
 	}
-	if reflect.DeepEqual(rawUpstreamModelMapping(account), mapping) {
-		catalog.Applied = true
-		return catalog, nil
+	changed := !reflect.DeepEqual(rawUpstreamModelMapping(account), mapping)
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	applied, err := repo.UpdateUpstreamModelMappingIfUnchanged(ctx, account, mapping)
 	if err != nil {
@@ -118,8 +151,65 @@ func (s *AccountTestService) SyncUpstreamModelCatalogWithOptions(ctx context.Con
 		return catalog, nil
 	}
 	catalog.Applied = true
-	catalog.Changed = true
+	catalog.Changed = changed
 	return catalog, nil
+}
+
+// Mapping-only edits never refresh capability snapshots, observations, quality
+// state or the automatic cooldown. Use only the authenticated live listing.
+func (s *AccountTestService) fetchWhitelistCatalog(ctx context.Context, account *Account) (*UpstreamModelCatalog, error) {
+	return s.fetchMappingCatalog(ctx, account, false)
+}
+
+// Automatic refresh retains the existing Gemini/Antigravity OAuth token
+// lifecycle. Only explicit whitelist-only edits prohibit credential writes.
+// Neither path persists capability metadata or quality observations here.
+func (s *AccountTestService) fetchMappingCatalog(ctx context.Context, account *Account, allowOAuthRefresh bool) (*UpstreamModelCatalog, error) {
+	if _, _, err := s.modelCatalogMaintenanceProxy(ctx, account); err != nil {
+		return nil, err
+	}
+	if account.IsOpenAIAgentIdentity() {
+		// The non-BPS request builder can register and persist an identity task.
+		// Whitelist-only edits never own that credential lifecycle.
+		return nil, newUpstreamModelSyncUnsupportedError("Read-only model discovery does not support agent identity accounts", nil)
+	}
+	if !allowOAuthRefresh && account.Type == AccountTypeOAuth && (account.Platform == PlatformAntigravity || account.Platform == PlatformGemini) {
+		// These providers can refresh credentials, backfill project IDs and
+		// update cooldowns while obtaining a token. They have no read-only
+		// catalog policy, so reject before entering their credential lifecycle.
+		return nil, newUpstreamModelSyncUnsupportedError("Read-only model discovery does not support Gemini or Antigravity OAuth accounts", nil)
+	}
+	var models []string
+	var body []byte
+	var err error
+	if account.IsExcelBPSEnabled() && s.openaiGatewayService != nil {
+		// The display catalog tolerates one source failing. A replacement
+		// whitelist needs both native and BPS sources when both routes apply.
+		response, fetchErr := s.openaiGatewayService.fetchExcelBPSAccountModelsWithPolicy(ctx, account, true)
+		if fetchErr != nil {
+			return nil, newUpstreamModelSyncUpstreamError("Excel BPS model discovery failed", fetchErr)
+		}
+		body = response.Body
+		models, _, err = extractUpstreamModelCatalog(body, false)
+	} else {
+		models, body, err = s.fetchUpstreamModelList(ctx, account)
+	}
+	if errors.Is(err, errUpstreamModelCatalogEmpty) || errors.Is(err, errGrokCatalogEmpty) {
+		return skippedUpstreamModelSync("empty", nil), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	// Vertex's list reader consumes every page and returns no raw envelope.
+	// Do not replace an entire mapping with a partial single-page catalog.
+	var page struct {
+		HasMore       bool   `json:"has_more"`
+		NextPageToken string `json:"nextPageToken"`
+	}
+	if len(body) > 0 && json.Unmarshal(body, &page) == nil && (page.HasMore || page.NextPageToken != "") {
+		return skippedUpstreamModelSync("unverified_catalog", nil), nil
+	}
+	return &UpstreamModelCatalog{DiscoverySource: "upstream", Models: visibleUpstreamModelIDs(account, models)}, nil
 }
 
 func skippedUpstreamModelSync(reason string, next *time.Time) *UpstreamModelCatalog {
@@ -185,4 +275,54 @@ func reconciledUpstreamModelMapping(existing map[string]string, models []string)
 		}
 	}
 	return result
+}
+
+// Existing accounts retain the automatic refresh default. An explicit object
+// must opt in; malformed imported configuration therefore fails closed.
+func (a *Account) ModelWhitelistAutoSyncEnabled() bool {
+	if a == nil {
+		return false
+	}
+	raw, exists := a.Extra[ModelWhitelistAutoSyncExtraKey]
+	if !exists {
+		return true
+	}
+	config, ok := raw.(map[string]any)
+	enabled, _ := config["enabled"].(bool)
+	return ok && enabled
+}
+
+func ValidateModelWhitelistAutoSyncExtra(extra map[string]any) error {
+	raw, exists := extra[ModelWhitelistAutoSyncExtraKey]
+	if !exists {
+		return nil
+	}
+	config, ok := raw.(map[string]any)
+	if !ok {
+		return infraerrors.BadRequest("MODEL_WHITELIST_AUTO_SYNC_INVALID", "model_whitelist_auto_sync must contain enabled: boolean")
+	}
+	if _, ok := config["enabled"].(bool); !ok {
+		return infraerrors.BadRequest("MODEL_WHITELIST_AUTO_SYNC_INVALID", "model_whitelist_auto_sync.enabled must be a boolean")
+	}
+	return nil
+}
+
+// Adapted from #889: an explicit creation-time mapping is administrator policy,
+// and must not silently become a mirror of an aggregator's entire catalog.
+func applyDefaultModelWhitelistAutoSyncOnCreate(accountType string, credentials, extra map[string]any) map[string]any {
+	if accountType != AccountTypeAPIKey {
+		return extra
+	}
+	if _, explicit := extra[ModelWhitelistAutoSyncExtraKey]; explicit {
+		return extra
+	}
+	if len(rawUpstreamModelMapping(&Account{Credentials: credentials})) == 0 {
+		return extra
+	}
+	out := make(map[string]any, len(extra)+1)
+	for key, value := range extra {
+		out[key] = value
+	}
+	out[ModelWhitelistAutoSyncExtraKey] = map[string]any{"enabled": false}
+	return out
 }

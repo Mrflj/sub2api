@@ -1,7 +1,6 @@
 package middleware
 
 import (
-	"errors"
 	"fmt"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requesttiming"
 	"net/http"
@@ -58,7 +57,7 @@ func GroupModelAllowlist() gin.HandlerFunc {
 			return
 		}
 
-		if isResponsesWebSocketRoute(c) {
+		if isResponsesWebSocketRoute(c) || IsExplicitVideoUpload(c) {
 			// Responses WS 长连接由 ResponsesWebSocket 校验首帧与每个 response.create。
 			done()
 			c.Next()
@@ -152,15 +151,7 @@ func readAdmissionRequestBody(c *gin.Context) ([]byte, bool) {
 		if RejectRequestBodyReadError(c, err) {
 			return nil, false
 		}
-		status := http.StatusBadRequest
-		message := "Failed to read request body"
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			status = http.StatusRequestEntityTooLarge
-			message = "Request body is too large"
-		}
-		c.JSON(status, gin.H{"error": gin.H{"type": "invalid_request_error", "message": message}})
-		c.Abort()
+		AbortWithRequestBodyReadFailure(c, "group_model_allowlist", err)
 		return nil, false
 	}
 	requestmodel.ResetRequestBody(c.Request, body)
@@ -196,9 +187,16 @@ func groupModelAllowlistErrorWriter(c *gin.Context) GatewayErrorWriter {
 	switch {
 	case strings.HasPrefix(path, "/v1beta") || strings.HasPrefix(path, "/antigravity/v1beta"):
 		return GoogleErrorWriter
-	case strings.Contains(path, "/messages"):
+	case strings.Contains(path, "/messages"), path == "/v1/files" && service.IsDeepseekFilesAnthropicRequest(c):
 		return AnthropicErrorWriter
 	default:
 		return OpenAIErrorWriter
 	}
+}
+
+// IsExplicitVideoUpload is scoped to the streaming MP4 store. Only its
+// strict multipart parser may consume the body before its upload deadline.
+func IsExplicitVideoUpload(c *gin.Context) bool {
+	return c != nil && c.Request != nil && c.Request.Method == http.MethodPost && c.FullPath() == "/v1/files" &&
+		strings.EqualFold(strings.TrimSpace(c.GetHeader("X-Sub2API-Video-Backend")), "codex")
 }

@@ -25,6 +25,7 @@ const appStore = vi.hoisted(() => ({
   backendModeEnabled: false,
   publicSettingsLoaded: false,
   cachedPublicSettings: null as null | {
+    catfk_enabled?: boolean
     payment_enabled?: boolean
     risk_control_enabled?: boolean
     subscription_enabled?: boolean
@@ -89,7 +90,7 @@ function createDeferred<T>() {
   return { promise, resolve }
 }
 
-function runGuard(meta: Record<string, unknown>, path: string) {
+function runGuard(meta: Record<string, unknown>, path: string, name = 'FeatureRoute') {
   if (!routerHarness.guard) {
     throw new Error('router guard was not registered')
   }
@@ -99,7 +100,7 @@ function runGuard(meta: Record<string, unknown>, path: string) {
     {
       path,
       fullPath: path,
-      name: 'FeatureRoute',
+      name,
       params: {},
       meta: { requiresAuth: true, ...meta },
     },
@@ -118,6 +119,7 @@ describe('feature route guard', () => {
     authStore.isAuthenticated = true
     authStore.isAdmin = false
     authStore.isObserver = false
+    authStore.canManageAccounts = false
     appStore.backendModeEnabled = false
     authStore.isSimpleMode = false
     appStore.publicSettingsLoaded = false
@@ -144,6 +146,33 @@ describe('feature route guard', () => {
     const user = runGuard({}, '/usage')
     await user.navigation
     expect(user.next).toHaveBeenCalledWith('/login')
+  })
+
+  it.each([false, true])('allows observer personal pages and scoped account management in normal mode (simple=%s)', async simple => {
+    Object.assign(authStore, { isObserver: true, canManageAccounts: true, isSimpleMode: simple })
+    for (const path of ['/dashboard', '/keys', '/usage', '/profile']) {
+      const own = runGuard({}, path)
+      await own.navigation
+      expect(own.next).toHaveBeenCalledWith()
+    }
+    const accounts = runGuard({ requiresAccountManagement: true }, '/admin/accounts')
+    await accounts.navigation
+    expect(accounts.next).toHaveBeenCalledWith()
+    for (const path of ['/admin/users', '/admin/settings', '/admin/usage']) {
+      const admin = runGuard({ requiresAdmin: true }, path)
+      await admin.navigation
+      expect(admin.next).toHaveBeenCalledWith('/dashboard')
+    }
+  })
+
+  it.each([undefined, false, true])('requires explicit Catfk access (catfk_enabled=%s)', async enabled => {
+    appStore.publicSettingsLoaded = true
+    appStore.cachedPublicSettings = { catfk_enabled: enabled, payment_enabled: !enabled }
+    const { navigation, next } = runGuard({}, '/catfk', 'CatfkRecharge')
+    await navigation
+    expect(next).toHaveBeenCalledOnce()
+    if (enabled) expect(next).toHaveBeenCalledWith()
+    else expect(next).toHaveBeenCalledWith('/dashboard')
   })
 
   it('waits for the first public-settings request before deciding payment access', async () => {

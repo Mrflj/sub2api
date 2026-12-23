@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"testing"
 
@@ -47,6 +48,65 @@ func TestCanonicalRequestedReasoningEffort(t *testing.T) {
 	require.Equal(t, "high", *claude)
 
 	require.Nil(t, CanonicalRequestedReasoningEffort([]byte(`{"model":"gpt-5.4"}`), "gpt-5.4"))
+}
+
+func TestCanonicalRequestedReasoningEffortFromConfigurationUpdates(t *testing.T) {
+	for _, tc := range []struct {
+		name, input, want string
+	}{
+		{"current turn", `[{"role":"user","content":"hi"},{"type":"configuration_update","reasoning":{"effort":"high"}}]`, "high"},
+		{"history and partial updates", `[{"type":"configuration_update","reasoning":{"effort":"high"}},{"type":"configuration_update","reasoning":{"effort":"MAX"}},{"type":"configuration_update","text":{"verbosity":"low"}},{"role":"user","content":"next"}]`, "max"},
+		{"thinking off", `[{"type":"configuration_update","reasoning":{"effort":"none"}}]`, "none"},
+		{"escaped type", `[{"type":"configuration\u005fupdate","reasoning":{"effort":"low"}}]`, "low"},
+		{"no effort selected", `[{"type":"configuration_update","text":{"verbosity":"low"}}]`, "medium"},
+		{"non-string effort", `[{"type":"configuration_update","reasoning":{"effort":123}}]`, "medium"},
+		{"nested in message", `[{"role":"user","content":[{"type":"configuration_update","reasoning":{"effort":"low"}}]}]`, "medium"},
+		{"non-array input", `{"item":{"type":"configuration_update","reasoning":{"effort":"low"}}}`, "medium"},
+		{"unknown explicit effort", `[{"type":"configuration_update","reasoning":{"effort":"unknown"}}]`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(`{"model":"gpt-6.1-sol","reasoning":{"effort":"medium"},"input":` + tc.input + `}`)
+			var parsed map[string]any
+			require.NoError(t, json.Unmarshal(body, &parsed))
+			for _, got := range []*string{CanonicalRequestedReasoningEffort(body), CanonicalRequestedReasoningEffortFromReqBody(parsed)} {
+				if tc.want == "" {
+					require.Nil(t, got)
+				} else {
+					require.NotNil(t, got)
+					require.Equal(t, tc.want, *got)
+				}
+			}
+		})
+	}
+}
+
+func TestForwardedReasoningEffortFromConfigurationUpdates(t *testing.T) {
+	const astra = "gpt-6.3-astra"
+	for _, tc := range []struct{ name, model, input, want string }{
+		{"latest known effort", astra, `[{"type":"configuration_update","reasoning":{"effort":"high"}},{"type":"configuration_update","reasoning":{"effort":"max"}},{"type":"configuration_update","reasoning":{"effort":"unknown"}}]`, "max"},
+		{"back to xhigh", astra, `[{"type":"configuration_update","reasoning":{"effort":"max"}},{"type":"configuration\u005fupdate","reasoning":{"effort":"xhigh"}},{"type":"configuration_update","text":{"verbosity":"low"}}]`, "xhigh"},
+		{"legacy max", "gpt-5.5", `[{"type":"configuration_update","reasoning":{"effort":"max"}}]`, "xhigh"},
+		{"persistent has no fixed effort", astra, `[{"type":"configuration_update","reasoning":{"effort":"disabled"}}]`, ""},
+		{"ignore nested update", astra, `[{"role":"user","content":[{"type":"configuration_update","reasoning":{"effort":"max"}}]}]`, "low"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(fmt.Sprintf(`{"model":%q,"reasoning":{"effort":"low"},"input":%s}`, tc.model, tc.input))
+			var parsed map[string]any
+			require.NoError(t, json.Unmarshal(body, &parsed))
+			for _, got := range []*string{
+				extractOpenAIReasoningEffortFromView(newOpenAIRequestView(body), tc.model),
+				extractOpenAIReasoningEffortFromBody(body, tc.model),
+				extractOpenAIReasoningEffort(parsed, tc.model),
+			} {
+				if tc.want == "" {
+					require.Nil(t, got)
+				} else {
+					require.NotNil(t, got)
+					require.Equal(t, tc.want, *got)
+				}
+			}
+		})
+	}
 }
 
 func TestRequestedReasoningEffortContext(t *testing.T) {
@@ -189,6 +249,24 @@ func TestNormalizeReasoningEffortMappings(t *testing.T) {
 		require.ErrorContains(t, err, "empty or unknown")
 	})
 
+	t.Run("disabled is a GPT-only source, not a target or ceiling", func(t *testing.T) {
+		for _, platform := range []string{PlatformOpenAI, PlatformComposite} {
+			got, err := NormalizeReasoningEffortMappings(platform, []ReasoningEffortMapping{
+				{From: " DISABLED ", To: "low"}, {From: "none", To: "deny"},
+			})
+			require.NoError(t, err)
+			require.Equal(t, []ReasoningEffortMapping{{From: "disabled", To: "low"}, {From: "none", To: "deny"}}, got)
+			_, err = NormalizeReasoningEffortMappings(platform, []ReasoningEffortMapping{{From: "low", To: "disabled"}})
+			require.Error(t, err)
+			_, err = normalizeMaxReasoningEffortForPlatform(platform, "disabled")
+			require.Error(t, err)
+		}
+		for _, platform := range []string{PlatformAnthropic, PlatformGemini, PlatformGrok} {
+			_, err := NormalizeReasoningEffortMappings(platform, []ReasoningEffortMapping{{From: "disabled", To: "low"}})
+			require.ErrorContains(t, err, "only supported for OpenAI accounts")
+		}
+	})
+
 	t.Run("allows deny as a mapping target", func(t *testing.T) {
 		for _, platform := range []string{PlatformOpenAI, PlatformComposite, PlatformAnthropic} {
 			got, err := NormalizeReasoningEffortMappings(platform, []ReasoningEffortMapping{{From: " XHIGH ", To: " DENY "}})
@@ -322,6 +400,13 @@ func TestApplyOpenAIReasoningEffortPolicy(t *testing.T) {
 		{name: "caps both shapes", body: `{"reasoning":{"effort":"high"},"reasoning_effort":"xhigh"}`, max: "low", path: "reasoning.effort", want: "low", changed: true},
 		{name: "maps before cap", body: `{"reasoning":{"effort":"MAX"}}`, max: "medium", mappings: []ReasoningEffortMapping{{From: "max", To: "xhigh"}}, path: "reasoning.effort", want: "medium", changed: true},
 		{name: "does not chain mappings", body: `{"reasoning_effort":"max"}`, mappings: []ReasoningEffortMapping{{From: "max", To: "xhigh"}, {From: "xhigh", To: "low"}}, path: "reasoning_effort", want: "xhigh", changed: true},
+		{name: "disabled nested once", body: `{"reasoning":{"effort":" DISABLED "}}`, mappings: []ReasoningEffortMapping{{From: "disabled", To: "low"}, {From: "low", To: "high"}}, path: "reasoning.effort", want: "low", changed: true},
+		{name: "disabled chat capped", body: `{"reasoning_effort":"disabled"}`, max: "low", mappings: []ReasoningEffortMapping{{From: "disabled", To: "high"}}, path: "reasoning_effort", want: "low", changed: true},
+		{name: "disabled effort in GPT-compatible payload", body: `{"output_config":{"effort":"disabled"}}`, mappings: []ReasoningEffortMapping{{From: "disabled", To: "low"}}, path: "output_config.effort", want: "low", changed: true},
+		{name: "disabled WS scoped", body: `{"type":"response.create","response":{"model":"gpt-test","reasoning":{"effort":"disabled"}}}`, mappings: []ReasoningEffortMapping{{From: "disabled", To: "low", MatchType: "suffix", Model: "test"}}, path: "response.reasoning.effort", want: "low", changed: true},
+		{name: "disabled denied", body: `{"reasoning_effort":"disabled"}`, mappings: []ReasoningEffortMapping{{From: "disabled", To: "deny"}}, path: "reasoning_effort", want: "disabled", mappingDeny: true},
+		{name: "disabled not none", body: `{"reasoning_effort":"disabled"}`, mappings: []ReasoningEffortMapping{{From: "none", To: "low"}}, path: "reasoning_effort", want: "disabled"},
+		{name: "disabled no mapping", body: `{ "reasoning_effort": "disabled" }`, max: "low", path: "reasoning_effort", want: "disabled"},
 		{name: "maps nested none", body: `{"reasoning":{"effort":"none"}}`, mappings: []ReasoningEffortMapping{{From: "none", To: "low"}}, path: "reasoning.effort", want: "low", changed: true},
 		{name: "maps flat none", body: `{"reasoning_effort":"none"}`, mappings: []ReasoningEffortMapping{{From: "none", To: "low"}}, path: "reasoning_effort", want: "low", changed: true},
 		{name: "none mapping runs before cap", body: `{"reasoning_effort":"none"}`, max: "low", mappings: []ReasoningEffortMapping{{From: "none", To: "high"}}, path: "reasoning_effort", want: "low", changed: true},

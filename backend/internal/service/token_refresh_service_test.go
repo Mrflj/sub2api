@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -46,6 +47,9 @@ type tokenRefreshAccountRepo struct {
 	setErrorErr                  error
 	setTempUnschedErr            error
 	beforeConditionalState       func()
+	openAISuccessCASCalls        int
+	openAIPersistCtxErr          error
+	openAIPersistDeadline        time.Time
 }
 
 func (r *tokenRefreshAccountRepo) Update(ctx context.Context, account *Account) error {
@@ -252,6 +256,35 @@ func (r *tokenRefreshAccountRepo) UpdateGrokOAuthCredentialsIfUnchanged(
 	return true, nil
 }
 
+func (r *tokenRefreshAccountRepo) UpdateOpenAIOAuthCredentialsIfUnchanged(
+	ctx context.Context,
+	id int64,
+	expectedCredentials map[string]any,
+	expectedProxyID *int64,
+	credentials map[string]any,
+) (bool, error) {
+	r.openAISuccessCASCalls++
+	r.openAIPersistCtxErr = ctx.Err()
+	r.openAIPersistDeadline, _ = ctx.Deadline()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if r.conditionalSuccessErr != nil {
+		return false, r.conditionalSuccessErr
+	}
+	account := r.accountsByID[id]
+	if account == nil || account.Platform != PlatformOpenAI || account.Type != AccountTypeOAuth ||
+		account.IsCredentialShadow() || !reflect.DeepEqual(account.Credentials, expectedCredentials) ||
+		!reflect.DeepEqual(account.ProxyID, expectedProxyID) {
+		return false, nil
+	}
+	r.updateCalls++
+	r.updateCredentialsCalls++
+	account.Credentials = shallowCopyMap(credentials)
+	r.lastAccount = account
+	return true, nil
+}
+
 func (r *tokenRefreshAccountRepo) SetGrokOAuthRefreshTempUnschedulableIfCredentialsUnchanged(
 	_ context.Context,
 	id int64,
@@ -364,7 +397,7 @@ func (s *tempUnschedCacheStub) SetTempUnsched(ctx context.Context, accountID int
 }
 
 func (s *tempUnschedCacheStub) GetTempUnsched(ctx context.Context, accountID int64) (*TempUnschedState, error) {
-	return nil, nil
+	return s.lastState, nil
 }
 
 func (s *tempUnschedCacheStub) DeleteTempUnsched(ctx context.Context, accountID int64) error {
@@ -836,6 +869,7 @@ func TestTokenRefreshService_RefreshWithRetry_ClearsTempUnschedulable(t *testing
 	}
 	service := NewTokenRefreshService(repo, nil, nil, nil, nil, invalidator, nil, cfg, tempCache)
 	until := time.Now().Add(10 * time.Minute)
+	tempCache.lastState = &TempUnschedState{UntilUnix: until.Unix(), StatusCode: 401}
 	account := &Account{
 		ID:                     15,
 		Platform:               PlatformGemini,
@@ -1208,6 +1242,124 @@ func TestTokenRefreshService_PersistedSuccessCrossingAttemptDeadlineStaysSuccess
 	require.False(t, state.isTripped(), "a durable success must not count toward the provider breaker")
 	require.Equal(t, "provider-refresh", repo.accountsByID[account.ID].GetGrokRefreshToken())
 	require.Equal(t, 1, scheduler.setAccountCalls)
+}
+
+func TestTokenRefreshService_OpenAIRotationSurvivesAttemptDeadline(t *testing.T) {
+	for _, unified := range []bool{false, true} {
+		name := "fallback"
+		if unified {
+			name = "unified"
+		}
+		t.Run(name, func(t *testing.T) {
+			account := openAIRefreshTestAccount()
+			repo := &tokenRefreshAccountRepo{snapshotReads: true, respectReadContext: true}
+			repo.accountsByID = map[int64]*Account{account.ID: account}
+			invalidator := &tokenCacheInvalidatorStub{}
+			svc := &TokenRefreshService{
+				accountRepo:            repo,
+				cfg:                    &config.TokenRefreshConfig{MaxRetries: 3},
+				refreshPolicy:          DefaultBackgroundRefreshPolicy(),
+				cacheInvalidator:       invalidator,
+				attemptTimeoutOverride: 10 * time.Millisecond,
+			}
+			if unified {
+				svc.refreshAPI = NewOAuthRefreshAPI(repo, nil)
+			}
+			executor := &refreshAPIExecutorStub{
+				needsRefresh:     true,
+				credentials:      map[string]any{"access_token": "rotated-access", "refresh_token": "rotated-refresh"},
+				onRefreshContext: func(ctx context.Context) { <-ctx.Done() },
+			}
+
+			err := svc.refreshWithRetry(context.Background(), account, executor, executor, time.Hour)
+
+			require.NoError(t, err)
+			require.Equal(t, 1, executor.refreshCalls, "received rotation must not be retried after the attempt deadline")
+			require.Equal(t, 1, repo.openAISuccessCASCalls)
+			require.NoError(t, repo.openAIPersistCtxErr)
+			require.False(t, repo.openAIPersistDeadline.IsZero())
+			require.LessOrEqual(t, time.Until(repo.openAIPersistDeadline), 10*time.Second)
+			require.Equal(t, "rotated-refresh", repo.accountsByID[account.ID].GetOpenAIRefreshToken())
+			require.Equal(t, 1, invalidator.calls)
+			require.NoError(t, invalidator.ctxErr)
+			require.Zero(t, repo.setErrorCalls)
+			require.Zero(t, repo.setTempUnschedCalls)
+		})
+	}
+}
+
+func TestTokenRefreshService_OpenAIPersistenceFailureDoesNotRetryUpstream(t *testing.T) {
+	for _, unified := range []bool{false, true} {
+		for _, expireAttempt := range []bool{false, true} {
+			name := fmt.Sprintf("unified=%t/expired=%t", unified, expireAttempt)
+			t.Run(name, func(t *testing.T) {
+				account := openAIRefreshTestAccount()
+				repo := &tokenRefreshAccountRepo{snapshotReads: true, respectReadContext: true, conditionalSuccessErr: errors.New("database unavailable")}
+				repo.accountsByID = map[int64]*Account{account.ID: account}
+				svc := &TokenRefreshService{
+					accountRepo:            repo,
+					cfg:                    &config.TokenRefreshConfig{MaxRetries: 3},
+					refreshPolicy:          DefaultBackgroundRefreshPolicy(),
+					attemptTimeoutOverride: 10 * time.Millisecond,
+				}
+				if unified {
+					svc.refreshAPI = NewOAuthRefreshAPI(repo, nil)
+				}
+				executor := &refreshAPIExecutorStub{
+					needsRefresh: true,
+					credentials:  map[string]any{"access_token": "rotated-access", "refresh_token": "rotated-refresh"},
+				}
+				if expireAttempt {
+					executor.onRefreshContext = func(ctx context.Context) { <-ctx.Done() }
+				}
+
+				err := svc.refreshWithRetry(context.Background(), account, executor, executor, time.Hour)
+
+				var containment *providerCycleContainmentRefreshError
+				require.ErrorAs(t, err, &containment)
+				require.Equal(t, 1, executor.refreshCalls, "a failed save must not reuse the consumed refresh token")
+				require.Equal(t, 1, repo.openAISuccessCASCalls)
+				require.NoError(t, repo.openAIPersistCtxErr)
+				require.Equal(t, "old-refresh", account.GetOpenAIRefreshToken())
+				require.Zero(t, repo.setErrorCalls)
+				require.Zero(t, repo.setTempUnschedCalls)
+			})
+		}
+	}
+}
+
+func TestTokenRefreshService_OpenAIParentCancellationStillPersists(t *testing.T) {
+	for _, unified := range []bool{false, true} {
+		t.Run(fmt.Sprintf("unified=%t", unified), func(t *testing.T) {
+			account := openAIRefreshTestAccount()
+			repo := &tokenRefreshAccountRepo{snapshotReads: true, respectReadContext: true}
+			repo.accountsByID = map[int64]*Account{account.ID: account}
+			invalidator := &tokenCacheInvalidatorStub{}
+			svc := &TokenRefreshService{
+				accountRepo: repo, cfg: &config.TokenRefreshConfig{MaxRetries: 3},
+				refreshPolicy: DefaultBackgroundRefreshPolicy(), cacheInvalidator: invalidator,
+			}
+			if unified {
+				svc.refreshAPI = NewOAuthRefreshAPI(repo, nil)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			executor := &refreshAPIExecutorStub{
+				needsRefresh: true, onRefresh: cancel,
+				credentials: map[string]any{"access_token": "rotated-access", "refresh_token": "rotated-refresh"},
+			}
+
+			err := svc.refreshWithRetry(ctx, account, executor, executor, time.Hour)
+
+			require.ErrorIs(t, err, context.Canceled)
+			require.Equal(t, 1, executor.refreshCalls)
+			require.Equal(t, 1, repo.openAISuccessCASCalls)
+			require.NoError(t, repo.openAIPersistCtxErr)
+			require.Equal(t, "rotated-refresh", repo.accountsByID[account.ID].GetOpenAIRefreshToken())
+			require.Equal(t, 1, invalidator.calls)
+			require.NoError(t, invalidator.ctxErr)
+		})
+	}
 }
 
 func TestPathA_ParentCancellationAfterPersistStillSynchronizesCacheState(t *testing.T) {
@@ -1627,4 +1779,21 @@ func TestPathA_DBUpdateFailed(t *testing.T) {
 	require.ErrorIs(t, err, errOAuthRefreshCredentialPersist)
 	require.Equal(t, 1, repo.updateCalls)  // DB 更新被尝试
 	require.Equal(t, 0, invalidator.calls) // DB 失败时不应触发缓存失效
+}
+
+func (r *tokenRefreshAccountRepo) ClearTempUnschedulableIfMatch(ctx context.Context, id int64, until time.Time, reason string) (bool, error) {
+	if r.accountsByID != nil {
+		current := r.accountsByID[id]
+		if current == nil || current.TempUnschedulableUntil == nil || !current.TempUnschedulableUntil.Equal(until) || current.TempUnschedulableReason != reason {
+			return false, nil
+		}
+	}
+	return true, r.ClearTempUnschedulable(ctx, id)
+}
+
+func (s *tempUnschedCacheStub) DeleteTempUnschedIfMatch(ctx context.Context, id int64, expected *TempUnschedState) error {
+	if s.lastState != nil && *s.lastState == *expected {
+		return s.DeleteTempUnsched(ctx, id)
+	}
+	return nil
 }

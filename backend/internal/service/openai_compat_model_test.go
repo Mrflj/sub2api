@@ -266,6 +266,14 @@ func TestForwardAsAnthropic_PreservesMaxForFinalGPT56ResponsesModel(t *testing.T
 			wantEffort:    "max",
 		},
 		{
+			name:       "未登记的上游模型保留 max",
+			account:    rawGPT56ResponsesAPIKeyAccount("public", "future-model"),
+			model:      "public",
+			effort:     "max",
+			wantModel:  "future-model",
+			wantEffort: "max",
+		},
+		{
 			name:       "old model still maps max to xhigh",
 			account:    rawGPT56ResponsesAPIKeyAccount("gpt-5.5", "gpt-5.5"),
 			model:      "gpt-5.5",
@@ -424,6 +432,44 @@ func TestForwardAsAnthropic_MappedClaudeModelAcceptsChatUsageShape(t *testing.T)
 	require.Equal(t, 9, result.Usage.OutputTokens)
 	require.Equal(t, 11, result.Usage.CacheReadInputTokens)
 	require.Equal(t, "gpt-5.5", gjson.GetBytes(upstream.lastBody, "model").String())
+}
+
+func TestForwardAsAnthropic_DropsForeignThinkingSignatureForGPTMessagesMapping(t *testing.T) {
+	t.Parallel()
+	gin.SetMode(gin.TestMode)
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	body := []byte(`{"model":"claude-opus-5-5","max_tokens":1024,"stream":false,"messages":[{"role":"user","content":"start"},{"role":"assistant","content":[{"type":"thinking","thinking":"provider-private thought","signature":"anthropic-signature-from-claude"},{"type":"text","text":"I will check."},{"type":"tool_use","id":"toolu_1","name":"lookup","input":{"key":"value"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"found"},{"type":"text","text":"continue"}]}]}`)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	upstream := &httpUpstreamRecorder{resp: openAICompatSSECompletedResponse("resp_foreign_thinking", "gpt-6.1-sol")}
+	svc := &OpenAIGatewayService{
+		httpUpstream: upstream,
+		cfg:          &config.Config{Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{Enabled: false}}},
+	}
+	account := rawGPT56ResponsesAPIKeyAccount("claude-opus-5-5", "gpt-6.1-sol")
+
+	result, err := svc.ForwardAsAnthropic(context.Background(), c, account, body, "", "gpt-6.1-sol")
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, "gpt-6.1-sol", result.UpstreamModel)
+	require.Len(t, upstream.requests, 1)
+
+	var input []apicompat.ResponsesInputItem
+	require.NoError(t, json.Unmarshal([]byte(gjson.GetBytes(upstream.lastBody, "input").Raw), &input))
+	for _, item := range input {
+		require.NotEqual(t, "reasoning", item.Type)
+	}
+	require.NotContains(t, string(upstream.lastBody), "anthropic-signature-from-claude")
+	require.NotContains(t, string(upstream.lastBody), "provider-private thought")
+	require.Len(t, input, 5)
+	require.Equal(t, "assistant", input[1].Role)
+	require.Equal(t, "function_call", input[2].Type)
+	require.Equal(t, "toolu_1", input[2].CallID)
+	require.Equal(t, "function_call_output", input[3].Type)
+	require.Equal(t, "toolu_1", input[3].CallID)
 }
 
 func TestForwardAsAnthropic_InjectsPromptCacheKeyForAPIKeyMessagesDispatch(t *testing.T) {

@@ -782,7 +782,8 @@ data: {"type":"response.completed","response":{"id":"resp_messages_success","sta
 	bodies := append([][]byte(nil), upstream.requestBodies...)
 	headers := append([]http.Header(nil), upstream.requestHeaders...)
 	upstream.mu.Unlock()
-	require.Len(t, calls, test.wantCalls, "Messages must honor retry count, status and output boundaries")
+	eventsForDiagnostic, _ := c.Get(service.OpsUpstreamErrorsKey)
+	require.Len(t, calls, test.wantCalls, "Messages must honor retry count, status and output boundaries: body=%s events=%+v context=%v", rec.Body.String(), eventsForDiagnostic, c.Request.Context().Err())
 	for _, id := range calls {
 		require.Equal(t, accountID, id)
 	}

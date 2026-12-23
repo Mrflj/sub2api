@@ -53,6 +53,14 @@ func isExplicitOpenAICompactRequest(c *gin.Context, body []byte) bool {
 // for the client-visible model. The process-wide fallback is used only when
 // that account has no matching compact rule.
 func (s *OpenAIGatewayService) resolveOpenAICompactFallbackModel(account *Account, requestedModel string) string {
+	globalModel := ""
+	if s != nil && s.cfg != nil {
+		globalModel = s.cfg.Gateway.OpenAICompactModel
+	}
+	return resolveOpenAICompactFallbackModel(account, requestedModel, globalModel)
+}
+
+func resolveOpenAICompactFallbackModel(account *Account, requestedModel, globalModel string) string {
 	requestedModel = strings.TrimSpace(requestedModel)
 	if account != nil {
 		if mapped, matched := account.ResolveCompactMappedModel(requestedModel); matched {
@@ -64,11 +72,11 @@ func (s *OpenAIGatewayService) resolveOpenAICompactFallbackModel(account *Accoun
 			}
 		}
 	}
-	if s == nil || s.cfg == nil {
+	fallback := strings.TrimSpace(globalModel)
+	if fallback == "" {
 		return ""
 	}
-	fallback := strings.TrimSpace(s.cfg.Gateway.OpenAICompactModel)
-	if fallback == "" {
+	if !accountServesGlobalOpenAICompactModel(account, fallback) {
 		return ""
 	}
 	resolved := strings.TrimSpace(resolveOpenAIAccountUpstreamModelForRequest(account, fallback, false))
@@ -76,6 +84,23 @@ func (s *OpenAIGatewayService) resolveOpenAICompactFallbackModel(account *Accoun
 		return ""
 	}
 	return resolved
+}
+
+// accountServesGlobalOpenAICompactModel reports whether the global
+// gateway.openai_compact_model may be sent to this account. That setting names
+// an OpenAI model. Accounts on other platforms routed through the OpenAI
+// gateway (DeepSeek, Kimi, Zhipu, ...) only get it when their own
+// model_mapping declares it: an empty mapping means "allow whatever the client
+// asks for", not "this upstream serves OpenAI models". Without this guard the
+// fallback retry sends an OpenAI model name to a non-OpenAI upstream, which
+// answers model_not_found and the failure cools that model on the account
+// (#7330). OpenAI accounts and the account-level compact_model_mapping are
+// unaffected.
+func accountServesGlobalOpenAICompactModel(account *Account, model string) bool {
+	if account == nil || account.IsOpenAI() {
+		return true
+	}
+	return len(account.GetModelMapping()) > 0 && account.IsModelSupported(model)
 }
 
 func isOpenAICompactModelFailure(statusCode int, upstreamMsg string, upstreamBody []byte) bool {
@@ -252,7 +277,8 @@ func (s *OpenAIGatewayService) prepareOpenAICompactFallbackRetry(
 	upstreamBody []byte,
 	alreadyRetried bool,
 ) ([]byte, string, bool) {
-	if alreadyRetried || !isExplicitOpenAICompactRequest(c, currentBody) ||
+	if alreadyRetried || openAIStreamClientCanceled(c) || OpenAIHeaderWaitDisconnected(c) ||
+		!isExplicitOpenAICompactRequest(c, currentBody) ||
 		!isOpenAICompactModelFailure(statusCode, upstreamMsg, upstreamBody) {
 		return currentBody, "", false
 	}
@@ -262,6 +288,10 @@ func (s *OpenAIGatewayService) prepareOpenAICompactFallbackRetry(
 		return currentBody, "", false
 	}
 	retryBody := ReplaceModelInBody(currentBody, fallbackModel)
+	retryBody, err := normalizeGPT63ResponsesRequest(retryBody, fallbackModel)
+	if err != nil {
+		return currentBody, "", false
+	}
 	if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(retryBody, "model").String()), currentModel) {
 		return currentBody, "", false
 	}
@@ -273,14 +303,10 @@ func (s *OpenAIGatewayService) applyOpenAIPassthroughCompactFallbackFromSignal(
 	account *Account,
 	requestedModel string,
 	body []byte,
-	err error,
+	signal *openAICompactFallbackSignal,
 	alreadyRetried bool,
 	resp *http.Response,
 ) ([]byte, string, bool) {
-	signal, ok := asOpenAICompactFallbackSignal(err)
-	if !ok {
-		return body, "", false
-	}
 	retryBody, fallbackModel, retry := s.prepareOpenAICompactFallbackRetry(
 		c, account, requestedModel, body, http.StatusBadRequest, signal.message, signal.payload, alreadyRetried,
 	)

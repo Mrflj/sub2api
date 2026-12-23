@@ -16,7 +16,6 @@ func TestOpenAILossyHistoryRestart(t *testing.T) {
 		for _, body := range []string{
 			`{"model":"gpt-6-astra","instructions":"current control","tools":[],"input":[{"role":"user","content":"current task"},{"type":"agent_message","encrypted_content":"fixture-cipher"}]}`,
 			`{"model":"gpt-6-astra","input":[{"type":"agent_message","encrypted_content":"fixture-cipher"}]}`,
-			`{"model":"gpt-6-astra","input":[{"type":"compaction","encrypted_content":"fixture-cipher","summary":"readable summary"}]}`,
 		} {
 			cfg := &config.Config{}
 			cfg.Gateway.OpenAIWS.LossyHistoryRestartEnabled = true
@@ -60,5 +59,37 @@ func TestOpenAILossyHistoryRestart(t *testing.T) {
 			require.Equal(t, body, string(same))
 			manager.abort()
 		}
+	}
+}
+
+func TestOpenAILossyHistoryRestartPreservesEncryptedCompaction(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "compaction",
+			body: `{"model":"gpt-6.3-astra","input":[{"type":"compaction","encrypted_content":"fixture-cipher","summary":"readable summary"}]}`,
+		},
+		{
+			name: "compaction_summary",
+			body: `{"model":"gpt-6.3-astra","input":[{"type":"compaction_summary","encrypted_content":"fixture-cipher","summary":"readable summary"}]}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(tc.body)
+			cfg := &config.Config{}
+			cfg.Gateway.OpenAIWS.LossyHistoryRestartEnabled = true
+			svc := &OpenAIGatewayService{cfg: cfg, settingService: NewSettingService(&codexPolicyMigrationRepoStub{values: map[string]string{SettingKeyOpenAI409OmitEncryptedHistoryEnabled: "true"}}, nil)}
+			manager, c, _ := issue715WSManager(t, svc, context.Background())
+			defer manager.abort()
+			SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+			next, clean, changed, err := svc.PrepareOpenAI409ReadableContinuation(context.Background(), c, body, "fixture-session", "gpt-6.3-astra")
+			require.NoError(t, err)
+			require.False(t, changed, "opaque compaction state must stay on the native continuation path")
+			require.Equal(t, body, clean)
+			require.NotNil(t, next)
+		})
 	}
 }

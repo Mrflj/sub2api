@@ -3,30 +3,58 @@ package service
 import (
 	"context"
 	"math"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 )
 
 // ProbeAPIKeyGroup checks scheduler eligibility without reserving slots,
 // registering sessions, setting account errors, or binding sticky accounts.
 func (s *GatewayService) ProbeAPIKeyGroup(ctx context.Context, group *Group, model, kind string) (APIKeyGroupAvailability, error) {
 	availability := APIKeyGroupAvailability{}
-	ctx = s.withGroupContext(ctx, group)
-	platform, forced, err := s.resolvePlatform(ctx, &group.ID, group, model)
-	if err != nil {
-		availability.UnavailableReason = "platform_unresolved"
-		return availability, nil
+	if primary, restricted := primaryOnlyGroupFromContext(ctx); restricted && (group == nil || group.ID != primary) {
+		return APIKeyGroupAvailability{}, nil
 	}
-	if group.Platform == PlatformComposite {
-		decision, ok, err := s.resolveCompositeRouteDecision(ctx, group, model, CompositeRouteEndpointAny)
+	ctx = s.withGroupContext(ctx, group)
+	platform, forced := PlatformDeepseek, true
+	var fileOwner int64
+	capability := OpenAIEndpointCapabilityDeepseekTools
+	if kind == DeepseekToolsGroupKind {
+		probe, _ := ctx.Value(openAIFileProbe{}).(bool)
+		if probe && group != nil && group.Platform == PlatformOpenAI {
+			platform = PlatformOpenAI
+			capability = OpenAIEndpointCapabilityFiles
+			ctx = WithOpenAIFileScope(ctx)
+		} else if group == nil || group.Platform != PlatformDeepseek && group.Platform != PlatformComposite {
+			return APIKeyGroupAvailability{}, nil
+		}
+		if fileID, ok := ctx.Value(deepseekGroupFileKey{}).(string); ok {
+			userID, _ := ctx.Value(ctxkey.UserID).(int64)
+			binding, err := lookupDeepseekFileBinding(ctx, s.cache, userID, []string{fileID})
+			if err != nil {
+				return APIKeyGroupAvailability{}, err
+			}
+			fileOwner = binding.accountID
+		}
+	} else {
+		var err error
+		ctx, platform, forced, err = s.resolvePlatform(ctx, &group.ID, group, model)
 		if err != nil {
-			availability.UnavailableReason = "composite_route_error"
-			return availability, err
+			return APIKeyGroupAvailability{}, nil
 		}
-		if !ok {
-			availability.UnavailableReason = "composite_route_unavailable"
-			return availability, nil
+		if group.Platform == PlatformComposite {
+			decision, ok, err := s.resolveCompositeRouteDecision(ctx, group, model, CompositeRouteEndpointAny)
+			if err != nil {
+				return APIKeyGroupAvailability{}, err
+			}
+			if !ok {
+				return APIKeyGroupAvailability{}, nil
+			}
+			// Pools retain the public model; each candidate applies its own mapping.
+			if !isCompositePoolDecision(decision) {
+				model = decision.UpstreamModel
+			}
+			ctx = WithCompositeRouteDecision(ctx, decision)
 		}
-		model = decision.UpstreamModel
-		ctx = WithCompositeRouteDecision(ctx, decision)
 	}
 	if kind == "token" {
 		ctx, _ = WithGatewayTokenRequestPricing(ctx)
@@ -51,13 +79,15 @@ func (s *GatewayService) ProbeAPIKeyGroup(ctx context.Context, group *Group, mod
 		account := &accounts[i]
 		reason := ""
 		switch {
+		case kind == DeepseekToolsGroupKind && (!account.SupportsOpenAIEndpointCapability(capability) || !account.matchesSchedulingGroup(&group.ID) || (fileOwner != 0 && fileOwner != account.ID)):
+			reason = "capability_unsupported"
 		case !s.isAccountSchedulableForSelection(account):
 			reason = "not_schedulable"
 		case !s.isGatewayAccountProfitEligible(ctx, account):
 			reason = "profit_control"
 		case group.RequirePrivacySet && !account.IsPrivacySet():
 			reason = "privacy_required"
-		case model != "" && !s.isModelSupportedByAccountInGroup(ctx, account, &group.ID, model):
+		case model != "" && !s.gatewaySchedulingModelSupported(ctx, account, model, &group.ID):
 			reason = "model_unsupported"
 		case !s.isAccountSchedulableForModelSelection(ctx, account, model):
 			reason = "model_unavailable"

@@ -110,6 +110,8 @@ type Group struct {
 	ModelPricing jsontext.Value `json:"model_pricing,omitempty"`
 	// 是否仅允许 Claude Code 客户端
 	ClaudeCodeOnly bool `json:"claude_code_only,omitempty"`
+	// 是否忽略客户端传入的系统提示词（仅 OpenAI/Anthropic 分组）
+	IgnoreClientSystemPrompt bool `json:"ignore_client_system_prompt,omitempty"`
 	// 非 Claude Code 请求降级使用的分组 ID
 	FallbackGroupID *int64 `json:"fallback_group_id,omitempty"`
 	// 无效请求兜底使用的分组 ID
@@ -138,6 +140,10 @@ type Group struct {
 	ForceOpenaiFast bool `json:"force_openai_fast,omitempty"`
 	// 是否对支持 Ultrafast 的模型强制使用 service_tier=ultrafast（优先于 force_openai_fast）
 	ForceOpenaiUltrafast bool `json:"force_openai_ultrafast,omitempty"`
+	// 仅对 OAuth 账号强制 Fast；关闭时保持所有账号适用
+	ForceOpenaiFastOauthOnly bool `json:"force_openai_fast_oauth_only,omitempty"`
+	// 仅对 OAuth 账号强制 UltraFast；关闭时保持所有账号适用
+	ForceOpenaiUltrafastOauthOnly bool `json:"force_openai_ultrafast_oauth_only,omitempty"`
 	// 是否让此 OpenAI/Composite 分组的 Fast 请求按 Standard 价格计费
 	FreeOpenaiFast bool `json:"free_openai_fast,omitempty"`
 	// 是否让此 OpenAI/Composite 分组的 UltraFast 请求按 Standard 价格向用户计费
@@ -276,7 +282,7 @@ func (*Group) scanValues(columns []string) ([]any, error) {
 		switch columns[i] {
 		case group.FieldI18n, group.FieldVideoModelPrices, group.FieldModelPricing, group.FieldModelRouting, group.FieldSupportedModelScopes, group.FieldMessagesDispatchModelConfig, group.FieldModelAllowlist, group.FieldCodexModelsManifestConfig, group.FieldReasoningEffortMappings:
 			values[i] = new([]byte)
-		case group.FieldPeakRateEnabled, group.FieldIsExclusive, group.FieldAllowImageGeneration, group.FieldAllowBatchImageGeneration, group.FieldImageCountBilling, group.FieldImageRateIndependent, group.FieldVideoRateIndependent, group.FieldLongContextPricingEnabled, group.FieldClaudeCodeOnly, group.FieldBlockSubagents, group.FieldCodexCliOnly, group.FieldStreamOnly, group.FieldModelRoutingEnabled, group.FieldMcpXMLInject, group.FieldAllowMessagesDispatch, group.FieldAllowLive, group.FieldForceOpenaiFast, group.FieldForceOpenaiUltrafast, group.FieldFreeOpenaiFast, group.FieldFreeOpenaiUltrafast, group.FieldRequireOauthOnly, group.FieldRequirePrivacySet, group.FieldProfitControlEnabled:
+		case group.FieldPeakRateEnabled, group.FieldIsExclusive, group.FieldAllowImageGeneration, group.FieldAllowBatchImageGeneration, group.FieldImageCountBilling, group.FieldImageRateIndependent, group.FieldVideoRateIndependent, group.FieldLongContextPricingEnabled, group.FieldClaudeCodeOnly, group.FieldIgnoreClientSystemPrompt, group.FieldBlockSubagents, group.FieldCodexCliOnly, group.FieldStreamOnly, group.FieldModelRoutingEnabled, group.FieldMcpXMLInject, group.FieldAllowMessagesDispatch, group.FieldAllowLive, group.FieldForceOpenaiFast, group.FieldForceOpenaiUltrafast, group.FieldForceOpenaiFastOauthOnly, group.FieldForceOpenaiUltrafastOauthOnly, group.FieldFreeOpenaiFast, group.FieldFreeOpenaiUltrafast, group.FieldRequireOauthOnly, group.FieldRequirePrivacySet, group.FieldProfitControlEnabled:
 			values[i] = new(sql.NullBool)
 		case group.FieldRateMultiplier, group.FieldPeakRateMultiplier, group.FieldDailyLimitUsd, group.FieldWeeklyLimitUsd, group.FieldMonthlyLimitUsd, group.FieldImageRateMultiplier, group.FieldImagePrice1k, group.FieldImagePrice2k, group.FieldImagePrice4k, group.FieldBatchImageDiscountMultiplier, group.FieldBatchImageHoldMultiplier, group.FieldVideoRateMultiplier, group.FieldVideoPrice480p, group.FieldVideoPrice720p, group.FieldVideoPrice1080p, group.FieldWebSearchPricePerCall, group.FieldSearchPricePer1k, group.FieldAudioRealtimePricePerMin, group.FieldAudioTtsPricePerMillionChars, group.FieldAudioSttPricePerHour, group.FieldProfitMinMargin, group.FieldProfitSafetyBuffer:
 			values[i] = new(sql.NullFloat64)
@@ -600,6 +606,12 @@ func (_m *Group) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.ClaudeCodeOnly = value.Bool
 			}
+		case group.FieldIgnoreClientSystemPrompt:
+			if value, ok := values[i].(*sql.NullBool); !ok {
+				return fmt.Errorf("unexpected type %T for field ignore_client_system_prompt", values[i])
+			} else if value.Valid {
+				_m.IgnoreClientSystemPrompt = value.Bool
+			}
 		case group.FieldFallbackGroupID:
 			if value, ok := values[i].(*sql.NullInt64); !ok {
 				return fmt.Errorf("unexpected type %T for field fallback_group_id", values[i])
@@ -689,6 +701,18 @@ func (_m *Group) assignValues(columns []string, values []any) error {
 				return fmt.Errorf("unexpected type %T for field force_openai_ultrafast", values[i])
 			} else if value.Valid {
 				_m.ForceOpenaiUltrafast = value.Bool
+			}
+		case group.FieldForceOpenaiFastOauthOnly:
+			if value, ok := values[i].(*sql.NullBool); !ok {
+				return fmt.Errorf("unexpected type %T for field force_openai_fast_oauth_only", values[i])
+			} else if value.Valid {
+				_m.ForceOpenaiFastOauthOnly = value.Bool
+			}
+		case group.FieldForceOpenaiUltrafastOauthOnly:
+			if value, ok := values[i].(*sql.NullBool); !ok {
+				return fmt.Errorf("unexpected type %T for field force_openai_ultrafast_oauth_only", values[i])
+			} else if value.Valid {
+				_m.ForceOpenaiUltrafastOauthOnly = value.Bool
 			}
 		case group.FieldFreeOpenaiFast:
 			if value, ok := values[i].(*sql.NullBool); !ok {
@@ -1033,6 +1057,9 @@ func (_m *Group) String() string {
 	builder.WriteString("claude_code_only=")
 	builder.WriteString(fmt.Sprintf("%v", _m.ClaudeCodeOnly))
 	builder.WriteString(", ")
+	builder.WriteString("ignore_client_system_prompt=")
+	builder.WriteString(fmt.Sprintf("%v", _m.IgnoreClientSystemPrompt))
+	builder.WriteString(", ")
 	if v := _m.FallbackGroupID; v != nil {
 		builder.WriteString("fallback_group_id=")
 		builder.WriteString(fmt.Sprintf("%v", *v))
@@ -1078,6 +1105,12 @@ func (_m *Group) String() string {
 	builder.WriteString(", ")
 	builder.WriteString("force_openai_ultrafast=")
 	builder.WriteString(fmt.Sprintf("%v", _m.ForceOpenaiUltrafast))
+	builder.WriteString(", ")
+	builder.WriteString("force_openai_fast_oauth_only=")
+	builder.WriteString(fmt.Sprintf("%v", _m.ForceOpenaiFastOauthOnly))
+	builder.WriteString(", ")
+	builder.WriteString("force_openai_ultrafast_oauth_only=")
+	builder.WriteString(fmt.Sprintf("%v", _m.ForceOpenaiUltrafastOauthOnly))
 	builder.WriteString(", ")
 	builder.WriteString("free_openai_fast=")
 	builder.WriteString(fmt.Sprintf("%v", _m.FreeOpenaiFast))

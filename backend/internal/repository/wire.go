@@ -76,27 +76,30 @@ func ProvideSchedulerCache(rdb *redis.Client, cfg *config.Config) service.Schedu
 
 // ProviderSet is the Wire provider set for all repositories
 var ProviderSet = wire.NewSet(
+	NewTeamRepository,
+	NewSubsiteRepository,
 	ProvideAutoCreditEmailOutboxRepository,
 	ProvideRegionalMetering,
 	NewRegionalSchedulerAuthority,
 	NewRegionalAuthAuthority,
 	NewUserRepository,
+	NewMCPOAuthRepository,
 	NewAPIKeyRepository,
 	NewGroupRepository,
 	NewGroupAntiDistillationCache,
 	NewAdminGroupRepository,
 	NewCompositeModelRouteRepository,
 	NewAccountRepository,
-	NewAccountPerformanceRepository,
+	ProvideAccountPerformanceRepository,
 	NewAdminAccountRepository,
 	NewAccountOpsRepository,
-	NewAccountTokenGuardRepository,
 	NewOpenAIOAuthReauthRepository,
 	NewOpenAISessionExportRepository,
 	NewAccountTokenGuardV2Repository,
 	NewScheduledTestPlanRepository,   // 定时测试计划仓储
 	NewScheduledTestResultRepository, // 定时测试结果仓储
 	NewQualityRuleTemplateRepository, // 质量运维分组规则仓储
+	NewPelicanQuestionBankRepository, // 鹈鹕测智随机题库
 	NewPelicanShowcaseRepository,     // 鹈鹕测智用户展示快照仓储
 	NewPelicanGroupTestRepository,    // 鹈鹕测智分组测试计划与结果仓储
 	NewControlledExperimentRepository,
@@ -106,6 +109,7 @@ var ProviderSet = wire.NewSet(
 	NewAnnouncementRepository,
 	NewAnnouncementReadRepository,
 	NewUsageLogRepository,
+	NewVideoTaskRepository,
 	NewUsageBillingRepository,
 	NewBatchImageRepository,
 	NewGeminiCachedContentRepository,
@@ -114,7 +118,6 @@ var ProviderSet = wire.NewSet(
 	NewDashboardAggregationRepository,
 	NewSettingRepository,
 	NewCodexHarvestNodeRepository,
-	NewCodexHarvestFlowRepository,
 	NewScopedAdminKeyRepository,
 	NewOpsRepository,
 	NewAuditLogRepository,
@@ -130,6 +133,7 @@ var ProviderSet = wire.NewSet(
 	NewPluginKVStore,
 	NewChannelRepository,
 	NewChannelMonitorRepository,
+	NewModelPlazaPerformanceRepository,
 	NewChannelMonitorV2Repository,
 	NewChannelMonitorV3Repository,
 	NewSupportTicketRepository,
@@ -195,7 +199,7 @@ var ProviderSet = wire.NewSet(
 	NewProxyExitInfoProber,
 	NewClaudeUsageFetcher,
 	NewClaudeOAuthClient,
-	ProvideHTTPUpstream,
+	ProvideHTTPUpstreamWithPoolGuard,
 	NewOpenAIOAuthClient,
 	NewOpenAIReferralClient,
 	NewGrokOAuthClient,

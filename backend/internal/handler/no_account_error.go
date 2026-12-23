@@ -39,7 +39,13 @@ type noAccountErrorClassification struct {
 	Code          string
 	RetryAt       *time.Time
 	Diagnosis     service.ModelAvailabilityDiagnosis
+	// RetryAfterSeconds carries the earliest recovery time the gateway could
+	// determine for a temporary availability failure. Zero means unknown; no
+	// Retry-After header is emitted in that case.
+	RetryAfterSeconds int
 }
+
+var selectionImagePoolPattern = regexp.MustCompile(`\bpool=(\d+), filtered:.*\bimage_model_(not_supported|not_authorized|rate_limited)=(\d+)(?:\s|\)|$)`)
 
 var selectionModelRateLimitedPattern = regexp.MustCompile(`(?:model_rate_limited|rate_limited)=(\d+)`)
 
@@ -83,6 +89,27 @@ func classifySelectionFailureError(err error, fallback noAccountErrorClassificat
 	if fallback.ModelNotFound || fallback.Code != "" {
 		return fallback
 	}
+	if errors.Is(err, service.ErrOpenAIMediaUnavailable) {
+		fallback.Code = "media_route_unavailable"
+		fallback.Message = "No eligible account available for this media request; one or more routes do not support the requested capability"
+		return fallback
+	}
+	// Native image tools require a second capability beyond the outer text
+	// model. A text-only availability query must not hide that exclusion, or
+	// mark the text model as absent. Only classify a unanimous pool verdict.
+	if match := selectionImagePoolPattern.FindStringSubmatch(err.Error()); len(match) == 4 {
+		pool, poolErr := strconv.Atoi(match[1])
+		blocked, blockedErr := strconv.Atoi(match[3])
+		if poolErr == nil && blockedErr == nil && pool > 0 && pool == blocked {
+			fallback.Code = "image_capability_unavailable"
+			fallback.Message = "No eligible account can serve the requested image-generation tool. For a text-only turn, remove the image tool declaration; otherwise use a group with image-capable accounts."
+			if match[2] == "rate_limited" {
+				fallback.Code = "image_capacity_exhausted"
+				fallback.Message = "All eligible accounts are temporarily rate-limited for the requested image-generation tool. Please retry after image capacity recovers."
+			}
+			return fallback
+		}
+	}
 	match := selectionModelRateLimitedPattern.FindStringSubmatch(strings.ToLower(err.Error()))
 	if len(match) != 2 {
 		return fallback
@@ -92,9 +119,10 @@ func classifySelectionFailureError(err error, fallback noAccountErrorClassificat
 		return fallback
 	}
 	return noAccountErrorClassification{
-		Status:  http.StatusTooManyRequests,
-		ErrType: "rate_limit_error",
-		Message: "All available accounts are currently rate-limited. Please retry later.",
+		Status:            http.StatusTooManyRequests,
+		ErrType:           "rate_limit_error",
+		Message:           "All available accounts are currently rate-limited. Please retry later.",
+		RetryAfterSeconds: fallback.RetryAfterSeconds,
 	}
 }
 
@@ -148,6 +176,7 @@ func classifyNoAccountError(
 
 	result := diag.DiagnoseModelAvailabilityForPlatform(ctx, apiKey.GroupID, routingModel, platform)
 	fallback.Diagnosis = result
+	fallback.RetryAfterSeconds = result.RetryAfterSeconds
 	if result.AllModelAccountsRateLimited() {
 		fallback.Code = "model_capacity_exhausted"
 		fallback.RetryAt = result.EarliestRateLimitResetAt
@@ -168,6 +197,7 @@ func classifyNoAccountError(
 			Diagnosis:     result,
 		}
 	}
+	fallback.RetryAfterSeconds = result.RetryAfterSeconds
 	return fallback
 }
 
@@ -206,10 +236,24 @@ func classifyNoAccountErrorFromGin(
 		}
 		c.Header("Retry-After", strconv.FormatInt(seconds, 10))
 	}
+	classification.applyRetryAfter(c)
 	if classification.ModelNotFound {
 		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
 	}
 	return classification
+}
+
+// applyRetryAfter publishes the scheduler-derived recovery hint for temporary
+// availability failures. It never adds the header to a 404 model_not_found or
+// when the recovery time is unknown.
+func (classification noAccountErrorClassification) applyRetryAfter(c *gin.Context) {
+	if c == nil || classification.RetryAfterSeconds <= 0 {
+		return
+	}
+	switch classification.Status {
+	case http.StatusTooManyRequests, http.StatusServiceUnavailable, 529:
+		c.Header("Retry-After", strconv.Itoa(classification.RetryAfterSeconds))
+	}
 }
 
 func classifyOpenAICompatibleNoAccountErrorFromGin(

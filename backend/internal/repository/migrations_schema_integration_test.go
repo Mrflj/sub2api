@@ -42,6 +42,9 @@ func TestMigrationsRunner_IsIdempotent_AndSchemaIsUpToDate(t *testing.T) {
 	require.NoError(t, tx.QueryRowContext(context.Background(), "SELECT COUNT(*) FROM schema_migrations").Scan(&applied))
 	require.GreaterOrEqual(t, applied, 7, "expected schema_migrations to contain applied migrations")
 
+	requireColumn(t, tx, "announcements", "show_in_header", "boolean", 0, false)
+	requireColumnDefaultContains(t, tx, "announcements", "show_in_header", "false")
+
 	// users: columns required by repository queries
 	requireColumn(t, tx, "users", "username", "character varying", 100, false)
 	requireColumn(t, tx, "users", "notes", "text", 0, false)
@@ -60,6 +63,8 @@ func TestMigrationsRunner_IsIdempotent_AndSchemaIsUpToDate(t *testing.T) {
 	requireColumn(t, tx, "groups", "force_openai_fast", "boolean", 0, false)
 	requireColumn(t, tx, "groups", "stream_only", "boolean", 0, false)
 	requireColumn(t, tx, "groups", "force_openai_ultrafast", "boolean", 0, false)
+	requireColumn(t, tx, "groups", "force_openai_ultrafast_oauth_only", "boolean", 0, false)
+	requireColumn(t, tx, "groups", "force_openai_fast_oauth_only", "boolean", 0, false)
 	requireColumn(t, tx, "groups", "free_openai_fast", "boolean", 0, false)
 	requireColumn(t, tx, "groups", "free_openai_ultrafast", "boolean", 0, false)
 

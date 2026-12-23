@@ -39,6 +39,21 @@ func TestOpenAIRequestView_ExtractsFieldsAfterLargeInput(t *testing.T) {
 	require.Equal(t, "high", view.ReasoningEffort)
 }
 
+func TestOpenAIRequestView_FieldsDoNotAliasBody(t *testing.T) {
+	body := []byte(`{"model":"gpt-5","prompt_cache_key":"session-1","previous_response_id":"resp-1","service_tier":"flex","reasoning":{"effort":"high"}}`)
+
+	view := newOpenAIRequestView(body)
+	for i := range body {
+		body[i] = 'x'
+	}
+
+	require.Equal(t, "gpt-5", view.Model)
+	require.Equal(t, "session-1", view.PromptCacheKey)
+	require.Equal(t, "resp-1", view.PreviousResponseID)
+	require.Equal(t, "flex", view.ServiceTier)
+	require.Equal(t, "high", view.ReasoningEffort)
+}
+
 func TestOpenAIRequestView_KeepsFirstDuplicateField(t *testing.T) {
 	view := newOpenAIRequestView([]byte(`{"model":"gpt-5","model":"gpt-5.1","reasoning":{"effort":"low"},"reasoning":{"effort":"high"}}`))
 
@@ -1174,4 +1189,19 @@ func TestOpenAIGatewayService_Forward_StripsReasoningStatusBeforeFirstAttempt(t 
 	require.Equal(t, "keep-cipher", gjson.GetBytes(upstream.bodies[0], "input.0.encrypted_content").String())
 	require.Equal(t, "completed", gjson.GetBytes(upstream.bodies[0], "input.1.status").String())
 	require.Equal(t, "completed", gjson.GetBytes(body, "input.0.status").String(), "leave captured inbound bytes unchanged")
+}
+
+func TestOpenAIGatewayService_Forward_GPT63AstraImageInput(t *testing.T) {
+	const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+	const body = `{"model":"gpt-6.3-astra","stream":false,"instructions":"Describe the image.","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"What is this?"},{"type":"input_image","image_url":"` + png + `"}]}]}`
+	for _, accountType := range []string{AccountTypeAPIKey, AccountTypeOAuth} {
+		t.Run(accountType, func(t *testing.T) {
+			rec, upstream, _ := runOpenAINonStreamRegressionForAccount(t, accountType, false, body,
+				http.Header{"Content-Type": []string{"text/event-stream"}}, openAINonStreamRegressionSSE)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			require.Len(t, upstream.bodies, 1)
+			require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(upstream.lastBody, "model").String())
+			require.JSONEq(t, gjson.Get(body, "input.0.content").Raw, gjson.GetBytes(upstream.lastBody, "input.0.content").Raw)
+		})
+	}
 }

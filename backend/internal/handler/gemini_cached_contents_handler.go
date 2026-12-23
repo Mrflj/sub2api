@@ -68,11 +68,12 @@ func readGeminiCachedContentBody(c *gin.Context) ([]byte, bool) {
 		if middleware.RejectRequestBodyReadError(c, err) {
 			return nil, false
 		}
-		if maxErr, ok := extractMaxBytesError(err); ok {
-			googleError(c, http.StatusRequestEntityTooLarge, buildBodyTooLargeMessage(maxErr.Limit))
-			return nil, false
+		status, message := requestBodyReadFailure(nil, c.Request, err)
+		if status == pkghttputil.StatusClientClosedRequest {
+			c.Status(status)
+		} else {
+			googleError(c, status, message)
 		}
-		googleError(c, http.StatusBadRequest, "Failed to read request body")
 		return nil, false
 	}
 	if len(body) == 0 {
@@ -195,6 +196,9 @@ func (h *GatewayHandler) GeminiCachedContentsCreate(c *gin.Context) {
 			excluded[account.ID] = struct{}{}
 			ttlRejectedLimit = max(ttlRejectedLimit, account.GeminiExplicitCacheUpstreamMaxTTL())
 			continue
+		}
+		if rejectSelectedAccountIfModerated(c, account.ID, selectionReleaseFunc(selection), googleSecurityAuditError) {
+			return
 		}
 		accountReleaseFunc, ok := h.acquireGeminiCachedContentAccountSlot(c, reqLog, geminiConcurrency, selection)
 		if !ok {

@@ -2,6 +2,7 @@
   <AppLayout>
     <TablePageLayout>
       <template #filters>
+        <div ref="whitelistBatchStatusTarget" />
         <div class="flex flex-wrap-reverse items-start justify-between gap-3">
           <AccountTableFilters
             class="lg:w-auto lg:flex-1"
@@ -18,6 +19,7 @@
             @create="showCreate = true"
           >
             <template #after>
+<NewFeatureBadge v-if="authStore.user?.id != null" :notice-id="NEW_FEATURE_NOTICES.accountUpstreamErrors" :user-id="authStore.user?.id" />
               <a href="/admin/upstream-channels" class="btn btn-secondary" data-testid="manage-upstream-channels">{{ t('upstreamEntities.manage') }}</a>
               <!-- Auto Refresh Dropdown -->
               <div class="relative" ref="autoRefreshDropdownRef" data-testid="account-auto-refresh">
@@ -265,26 +267,41 @@
             <span class="font-mono text-xs text-gray-500 dark:text-gray-400">#{{ value }}</span>
           </template>
           <template #cell-name="{ row, value }">
+            <UpstreamCostGuardStatus :extra="row.extra" :user-id="authStore.user?.id" />
             <a v-if="row.upstream_channel_binding" href="/admin/upstream-channels" class="block text-xs text-primary-600" data-testid="account-current-upstream">{{ row.upstream_channel_binding.channel ? `${row.upstream_channel_binding.channel.name} · ${row.upstream_channel_binding.channel.code}` : t('upstreamEntities.unbound') }}</a>
             <div class="flex flex-col">
-              <HelpTooltip
-                v-if="accountHomepageUrl(row)"
-                :content="accountHomepageUrl(row)"
-                width-class="w-max max-w-sm break-all"
-                class="-ml-1 self-start"
-              >
-                <template #trigger>
-                  <a
-                    :href="accountHomepageUrl(row)"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    class="border-b border-dotted border-gray-300 font-medium text-gray-900 dark:border-dark-600 dark:text-white"
-                  >
-                    {{ value }}
-                  </a>
-                </template>
-              </HelpTooltip>
-              <span v-else class="font-medium text-gray-900 dark:text-white">{{ value }}</span>
+              <div class="flex items-center gap-1">
+                <HelpTooltip
+                  v-if="accountHomepageUrl(row)"
+                  :content="accountHomepageUrl(row)"
+                  width-class="w-max max-w-sm break-all"
+                  class="-ml-1 self-start"
+                >
+                  <template #trigger>
+                    <a
+                      :href="accountHomepageUrl(row)"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="border-b border-dotted border-gray-300 font-medium text-gray-900 dark:border-dark-600 dark:text-white"
+                    >
+                      {{ value }}
+                    </a>
+                  </template>
+                </HelpTooltip>
+                <span v-else class="font-medium text-gray-900 dark:text-white">{{ value }}</span>
+                <button
+                  v-if="row.type === 'apikey' || (row.platform === 'antigravity' && row.type === 'upstream')"
+                  type="button"
+                  class="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-blue-600 hover:bg-blue-50 disabled:opacity-50 dark:text-blue-400 dark:hover:bg-blue-900/30"
+                  :title="t('admin.accounts.upstreamBilling.saveGroup')"
+                  :aria-label="t('admin.accounts.upstreamBilling.saveGroup')"
+                  :disabled="syncingUpstreamGroup.has(row.id)"
+                  @click.stop="syncUpstreamGroup(row)"
+                >
+                  <Icon name="refresh" size="xs" :class="{ 'animate-spin': syncingUpstreamGroup.has(row.id) }" />
+                </button>
+                <NewFeatureBadge v-if="authStore.user?.id != null && (row.type === 'apikey' || (row.platform === 'antigravity' && row.type === 'upstream'))" :notice-id="NEW_FEATURE_NOTICES.upstreamBillingGroupSync" :user-id="authStore.user.id" compact />
+              </div>
               <span
                 v-if="accountDisplayEmail(row)"
                 class="text-xs text-gray-500 dark:text-gray-400 truncate max-w-[200px]"
@@ -357,6 +374,7 @@
               :stats="todayStatsByAccountId[String(row.id)] ?? null"
               :loading="todayStatsLoading"
               :error="todayStatsError"
+              @retry="refreshTodayStatsBatch"
             />
           </template>
           <template #cell-groups="{ row }">
@@ -374,6 +392,8 @@
               :notice-user-id="authStore.isAdmin ? authStore.user?.id : null"
               :today-stats="todayStatsByAccountId[String(row.id)] ?? null"
               :today-stats-loading="todayStatsLoading"
+              :today-stats-error="todayStatsError"
+              @retry-stats="refreshTodayStatsBatch"
               :manual-refresh-token="usageManualRefreshToken"
               :batched-usage="usageBatchByAccountId[String(row.id)] ?? null"
               :batched-usage-error="usageBatchErrorByAccountId[String(row.id)] ?? null"
@@ -424,6 +444,7 @@
               <span @click.stop>
                 <HelpTooltip :content="t('admin.accounts.upstreamBilling.trustWarning')" width-class="w-80" />
               </span>
+              <button v-if="upstreamBillingReadError" type="button" class="text-amber-600 underline" :disabled="upstreamBillingRateRefreshing" :title="t('admin.accounts.statsRead.stale')" @click.stop="refreshUpstreamBillingRates(true)">{{ t('admin.accounts.statsRead.retry') }}</button>
             </div>
           </template>
           <template #cell-upstream_billing_rate="{ row }">
@@ -494,6 +515,13 @@
           </template>
           <template #cell-actions="{ row }">
             <div class="flex items-center gap-1">
+              <div v-if="authStore.isAdmin && row.type === 'gateway'" class="flex items-center gap-1">
+                <button type="button" class="rounded-lg p-1.5 text-xs text-emerald-600 disabled:opacity-50"
+                  data-testid="gateway-sync-saved" :disabled="gatewayModelSyncIds.has(row.id)" @click="syncGatewayModels(row)">
+                  {{ t(gatewayModelSyncIds.has(row.id) ? 'admin.accounts.syncUpstreamModelsLoading' : 'admin.accounts.syncUpstreamModels') }}
+                </button>
+                <NewFeatureBadge :notice-id="NEW_FEATURE_NOTICES.gatewayModelSync" :user-id="authStore.user?.id" />
+              </div>
               <button @click="handleEdit(row)" class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-gray-100 hover:text-primary-600 dark:hover:bg-dark-700 dark:hover:text-primary-400">
                 <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M16.862 4.487l1.687-1.688a1.875 1.875 0 112.652 2.652L10.582 16.07a4.5 4.5 0 01-1.897 1.13L6 18l.8-2.685a4.5 4.5 0 011.13-1.897l8.932-8.931zm0 0L19.5 7.125M18 14v4.75A2.25 2.25 0 0115.75 21H5.25A2.25 2.25 0 013 18.75V8.25A2.25 2.25 0 015.25 6H10" /></svg>
                 <span class="text-xs">{{ t('common.edit') }}</span>
@@ -514,8 +542,8 @@
       <template #pagination><Pagination v-if="pagination.total > 0" :page="pagination.page" :total="pagination.total" :page-size="pagination.page_size" @update:page="handlePageChange" @update:pageSize="handlePageSizeChange" /></template>
     </TablePageLayout>
     <NewAPIUpstreamConfigDialog v-if="authStore.isAdmin" :show="newAPIConfigAccount !== null" :account="newAPIConfigAccount" @close="newAPIConfigAccount = null" @saved="reload" />
-    <CreateAccountModal :show="showCreate" :proxies="proxies" :proxies-loading="proxiesLoading" :proxies-load-error="proxiesLoadError" :groups="groups" @retry-proxies="loadProxyCatalog" @close="showCreate = false" @created="reload" />
-    <EditAccountModal :show="showEdit" :account="edAcc" :proxies="proxies" :proxies-loading="proxiesLoading" :proxies-load-error="proxiesLoadError" :groups="groups" @retry-proxies="loadProxyCatalog" @close="showEdit = false" @updated="handleAccountUpdated" />
+    <CreateAccountModal :show="showCreate" :proxies="proxies" :proxies-loading="proxiesLoading" :proxies-load-error="proxiesLoadError" :groups="groups" @retry-proxies="retryProxyCatalog" @close="showCreate = false" @created="handleAccountsCreated" />
+    <EditAccountModal :show="showEdit" :account="edAcc" :proxies="proxies" :proxies-loading="proxiesLoading" :proxies-load-error="proxiesLoadError" :groups="groups" @retry-proxies="retryProxyCatalog" @close="showEdit = false" @updated="handleAccountUpdated" />
     <ReAuthAccountModal :show="showReAuth" :account="reAuthAcc" @close="closeReAuthModal" @reauthorized="handleAccountUpdated" />
     <AccountTestModal :show="showTest" :account="testingAcc" @close="closeTestModal" @tested="reload" />
     <AccountStatsModal :show="showStats" :account="statsAcc" @close="closeStatsModal" />
@@ -525,15 +553,19 @@
     <SyncFromCrsModal v-if="authStore.isAdmin" :show="showSync" @close="showSync = false" @synced="reload" />
     <ImportDataModal :show="showImportData" @close="showImportData = false" @imported="handleDataImported" />
     <BulkEditAccountModal
+      :batch-status-target="whitelistBatchStatusTarget"
       :show="showBulkEdit"
       :account-ids="selIds"
       :selected-platforms="selPlatforms"
       :selected-types="selTypes"
       :target="bulkEditTarget ?? undefined"
+      :filtered-preview="bulkEditFromFilters"
+      :direct-video-eligible="bulkDirectVideoOAuth"
       :proxies="proxies"
       :groups="groups"
       @close="showBulkEdit = false"
       @updated="handleBulkUpdated"
+      @whitelists-saved="reload"
     />
     <TempUnschedStatusModal :show="showTempUnsched" :account="tempUnschedAcc" @close="showTempUnsched = false" @reset="handleTempUnschedReset" />
     <ConfirmDialog :show="showDeleteDialog" :title="t('admin.accounts.deleteAccount')" :message="t('admin.accounts.deleteConfirm', { name: deletingAcc?.name })" :confirm-text="t('common.delete')" :cancel-text="t('common.cancel')" :danger="true" @confirm="confirmDelete" @cancel="showDeleteDialog = false" />
@@ -553,6 +585,7 @@
 </template>
 
 <script setup lang="ts">
+import UpstreamCostGuardStatus from '@/components/account/UpstreamCostGuardStatus.vue'
 import { isValidAccountCostMultiplier } from '@/utils/accountCost'
 import { ref, reactive, computed, onMounted, onUnmounted, toRaw, watch } from 'vue'
 import { useIntervalFn } from '@vueuse/core'
@@ -574,6 +607,7 @@ import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import Pagination from '@/components/common/Pagination.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import NewFeatureBadge from '@/components/common/NewFeatureBadge.vue'
+import { isDirectVideoOAuth } from '@/utils/codexVideoRead'
 import { CreateAccountModal, EditAccountModal, BulkEditAccountModal, SyncFromCrsModal, TempUnschedStatusModal } from '@/components/account'
 import AccountTableActions from '@/components/admin/account/AccountTableActions.vue'
 import AccountTableFilters from '@/components/admin/account/AccountTableFilters.vue'
@@ -605,7 +639,7 @@ import Icon from '@/components/icons/Icon.vue'
 import ErrorPassthroughRulesModal from '@/components/admin/ErrorPassthroughRulesModal.vue'
 import TLSFingerprintProfilesModal from '@/components/admin/TLSFingerprintProfilesModal.vue'
 import { fetchAllAccountIds } from '@/utils/accountSelection'
-import { buildGrokUsageRefreshKey, buildOpenAIUsageRefreshKey } from '@/utils/accountUsageRefresh'
+import { buildGrokUsageRefreshKey, buildAccountUsageRefreshKey } from '@/utils/accountUsageRefresh'
 import { formatDateTime, formatRelativeTime } from '@/utils/format'
 import { proxyExpiryBadgeClass, proxyExpiryLabelKey } from '@/utils/proxyExpiry'
 import { extractApiErrorMessage } from '@/utils/apiError'
@@ -615,6 +649,7 @@ import { createAccountUpstreamModelAutoSync, type UpstreamModelSyncSummary } fro
 import { formatMultiplier } from '@/utils/formatters'
 import type { Account, AccountListItem, AccountPlatform, AccountSchedulerGroupScore, AccountType, AccountUsageInfo, Proxy as AccountProxy, AdminGroup, WindowStats, ClaudeModel, UpstreamBillingProbeSnapshot } from '@/types'
 
+const whitelistBatchStatusTarget = ref<HTMLElement | null>(null)
 const { t } = useI18n()
 const appStore = useAppStore()
 const authStore = useAuthStore()
@@ -636,23 +671,6 @@ const loadConcurrencyUpgradeState = async () => {
 const proxies = ref<AccountProxy[]>([])
 const proxiesLoading = ref(true)
 const proxiesLoadError = ref(false)
-let proxyCatalogPending = false
-const loadProxyCatalog = async () => {
-  if (proxyCatalogPending || accountViewDisposed) return
-  proxyCatalogPending = true
-  proxiesLoading.value = true
-  proxiesLoadError.value = false
-  try {
-    const result = await adminAPI.proxies.getAll()
-    if (!accountViewDisposed) proxies.value = result
-  } catch (error) {
-    if (!accountViewDisposed) proxiesLoadError.value = true
-    console.error('Failed to load proxies:', error)
-  } finally {
-    proxyCatalogPending = false
-    if (!accountViewDisposed) proxiesLoading.value = false
-  }
-}
 const groups = ref<AdminGroup[]>([])
 const groupsByID = computed(() => new Map(groups.value.map(group => [group.id, group])))
 const accountGroupsForRow = (account: Pick<AccountListItem, 'group_ids'>): AdminGroup[] => {
@@ -703,7 +721,9 @@ const selTypes = computed<AccountType[]>(() => {
 })
 const newAPIConfigAccount = ref<Account | null>(null)
 const handleConfigureNewAPIUpstream = (account: Account) => {
-  if (authStore.isAdmin && account.type === 'apikey') newAPIConfigAccount.value = account
+  if (authStore.isAdmin && (account.type === 'apikey' || (account.type === 'gateway' && account.credentials?.upstream_kind === 'new_api'))) {
+    newAPIConfigAccount.value = account
+  }
 }
 const showCreate = ref(false)
 const showEdit = ref(false)
@@ -713,6 +733,7 @@ const export2faIds = ref<number[]>([])
 const showExportDataDialog = ref(false)
 const includeProxyOnExport = ref(true)
 const showBulkEdit = ref(false)
+const bulkEditFromFilters = ref(false)
 const bulkEditTarget = ref<AccountBulkEditTarget | null>(null)
 const showTempUnsched = ref(false)
 const showDeleteDialog = ref(false)
@@ -723,6 +744,51 @@ const showStats = ref(false)
 const showIQTest = ref(false)
 const showErrorPassthrough = ref(false)
 const showTLSFingerprintProfiles = ref(false)
+
+// Proxy account counts change whenever accounts are created, deleted, imported
+// or rebound, so reload them each time a proxy-picking dialog opens. Only a
+// response newer than the last applied one is used, so a slow older response
+// never overwrites fresher counts, while a failed newer request does not
+// discard an older success; a failed refresh keeps the previous list.
+let proxiesLoadSeq = 0
+let proxiesAppliedSeq = 0
+const loadProxies = async (): Promise<void> => {
+  if (accountViewDisposed) return
+  proxiesLoading.value = true
+  proxiesLoadError.value = false
+  const seq = ++proxiesLoadSeq
+  try {
+    const list: AccountProxy[] = await adminAPI.proxies.getAllWithCount()
+    if (!accountViewDisposed && seq > proxiesAppliedSeq) {
+      proxiesAppliedSeq = seq
+      proxies.value = list
+    }
+  } catch (error: unknown) {
+    if (!accountViewDisposed && seq === proxiesLoadSeq) proxiesLoadError.value = true
+    console.error('Failed to load proxies:', error)
+  } finally {
+    if (!accountViewDisposed && seq === proxiesLoadSeq) proxiesLoading.value = false
+  }
+}
+// Coalesce explicit retry clicks from the two mounted dialogs; opening a
+// different dialog still fetches fresh counts and retains sequence protection.
+let proxyRetryPending: Promise<void> | null = null
+const retryProxyCatalog = (): Promise<void> => {
+  if (!proxyRetryPending) {
+    proxyRetryPending = loadProxies().finally(() => { proxyRetryPending = null })
+  }
+  return proxyRetryPending
+}
+watch([showCreate, showEdit, showBulkEdit], (open: boolean[], wasOpen: boolean[] | undefined) => {
+  if (open.some((isOpen: boolean, i: number) => isOpen && !wasOpen?.[i])) void loadProxies()
+})
+// Batch creation can partially succeed and keep the dialog open for the
+// remaining items, so refresh counts on every successful creation too.
+const handleAccountsCreated = (): void => {
+  void reload()
+  void loadProxies()
+}
+
 const edAcc = ref<Account | null>(null)
 const tempUnschedAcc = ref<Account | null>(null)
 const deletingAcc = ref<Account | null>(null)
@@ -738,10 +804,12 @@ const togglingSchedulableIds = reactive(new Set<number>())
 const menu = reactive<{show:boolean, acc:Account|null, anchorRect:DOMRect|null}>({ show: false, acc: null, anchorRect: null })
 const exportingData = ref(false)
 const probingUpstreamBilling = reactive(new Set<number>())
+const syncingUpstreamGroup = reactive(new Set<number>())
 const upstreamBillingProbeGloballyEnabled = ref<boolean | undefined>(undefined)
 const upstreamBillingNow = ref(Date.now())
 const upstreamBillingRateETag = ref<string | null>(null)
 const upstreamBillingRateRefreshing = ref(false)
+const upstreamBillingReadError = ref(false)
 let upstreamBillingRateAbortController: AbortController | null = null
 useIntervalFn(() => { upstreamBillingNow.value = Date.now() }, 60_000)
 
@@ -866,6 +934,8 @@ const autoRefreshFetching = ref(false)
 let autoRefreshAbortController: AbortController | null = null
 let accountViewDisposed = false
 let accountListContextVersion = 0
+let accountReadSequence = 0
+let accountAppliedReadSequence = 0
 const AUTO_REFRESH_SILENT_WINDOW_MS = 15000
 const autoRefreshSilentUntil = ref(0)
 const hasPendingListSync = ref(false)
@@ -880,6 +950,8 @@ const todayStatsByAccountId = ref<Record<string, WindowStats>>({})
 const todayStatsLoading = ref(false)
 const todayStatsError = ref<string | null>(null)
 const todayStatsReqSeq = ref(0)
+let todayStatsAbort: AbortController | null = null
+let todayStatsContext = ''
 const pendingTodayStatsRefresh = ref(false)
 const usageManualRefreshToken = ref(0)
 
@@ -894,20 +966,12 @@ const usageBatchByAccountId = ref<Record<string, AccountUsageInfo | null>>({})
 const usageBatchErrorByAccountId = ref<Record<string, string | null>>({})
 const usageBatchLoadingByAccountId = ref<Record<string, boolean>>({})
 const usageBatchRequestTokenByAccountId = ref<Record<string, number>>({})
-const usageBatchCache = new Map<number, { data: AccountUsageInfo; ts: number }>()
+const usageBatchCache = new Map<number, { data: AccountUsageInfo; ts: number; refreshKey: string }>()
 const USAGE_BATCH_CACHE_TTL = 5 * 60 * 1000
 const pendingUsageBatchIds = new Set<number>()
 let usageBatchFlushTimer: ReturnType<typeof setTimeout> | null = null
 let queuedUsageBatchForce = false
 let usageBatchRequestToken = 0
-
-const buildDefaultTodayStats = (): WindowStats => ({
-  requests: 0,
-  tokens: 0,
-  cost: 0,
-  standard_cost: 0,
-  user_cost: 0
-})
 
 const accountSupportsBatchUsage = (account: Account) => {
   if (account.platform === 'anthropic') {
@@ -948,6 +1012,7 @@ const flushQueuedUsageBatch = async () => {
   usageBatchFlushTimer = null
   const accountIDs = Array.from(pendingUsageBatchIds)
   const force = queuedUsageBatchForce
+  const refreshKeys = new Map(accounts.value.map(account => [account.id, buildAccountUsageRefreshKey(account)]))
   pendingUsageBatchIds.clear()
   queuedUsageBatchForce = false
 
@@ -978,7 +1043,7 @@ const flushQueuedUsageBatch = async () => {
       nextErrors[key] = errorMap[key] ?? null
       nextLoading[key] = false
       if (usage) {
-        usageBatchCache.set(accountID, { data: usage, ts: now })
+        usageBatchCache.set(accountID, { data: usage, ts: now, refreshKey: refreshKeys.get(accountID) ?? '' })
       } else {
         usageBatchCache.delete(accountID)
       }
@@ -1016,7 +1081,7 @@ const queueBatchedUsage = (account: Account, options?: { force?: boolean }) => {
     usageBatchCache.delete(cacheKey)
   } else {
     const cached = usageBatchCache.get(cacheKey)
-    if (cached && Date.now() - cached.ts < USAGE_BATCH_CACHE_TTL) {
+    if (cached && cached.refreshKey === buildAccountUsageRefreshKey(account) && Date.now() - cached.ts < USAGE_BATCH_CACHE_TTL) {
       setUsageBatchState(cacheKey, cached.data, null)
       setUsageBatchLoading(cacheKey, false)
       return
@@ -1042,46 +1107,46 @@ const queueBatchedUsage = (account: Account, options?: { force?: boolean }) => {
 }
 
 const refreshTodayStatsBatch = async () => {
-  // Why this checks both columns:
-  // - today_stats column shows dedicated today's metrics.
-  // - usage column also embeds today's stats for Key/Bedrock rows.
-  // So we only skip fetching when BOTH columns are hidden.
-  if (hiddenColumns.has('today_stats') && hiddenColumns.has('usage')) {
+  if (accountViewDisposed) return
+  const ids = accounts.value.map(account => account.id)
+  const context = JSON.stringify([accountListContextVersion, [...ids].sort((a, b) => a - b), pagination.page, params])
+  if (todayStatsLoading.value && context === todayStatsContext) return
+  todayStatsAbort?.abort()
+  const seq = ++todayStatsReqSeq.value
+  const controller = new AbortController()
+  todayStatsAbort = controller
+  todayStatsContext = context
+  todayStatsByAccountId.value = Object.fromEntries(Object.entries(todayStatsByAccountId.value).filter(([id]) => ids.includes(Number(id))))
+  if (!ids.length || (hiddenColumns.has('today_stats') && hiddenColumns.has('usage'))) {
     todayStatsLoading.value = false
     todayStatsError.value = null
     return
   }
-
-  const accountIDs = accounts.value.map(account => account.id)
-  const reqSeq = ++todayStatsReqSeq.value
-  if (accountIDs.length === 0) {
-    todayStatsByAccountId.value = {}
-    todayStatsError.value = null
-    todayStatsLoading.value = false
-    return
-  }
-
   todayStatsLoading.value = true
   todayStatsError.value = null
-
+  const version = accountListContextVersion
   try {
-    const result = await adminAPI.accounts.getBatchTodayStats(accountIDs)
-    if (reqSeq !== todayStatsReqSeq.value) return
-    const serverStats = result.stats ?? {}
-    const nextStats: Record<string, WindowStats> = {}
-    for (const accountID of accountIDs) {
-      const key = String(accountID)
-      nextStats[key] = serverStats[key] ?? buildDefaultTodayStats()
+    const result = await adminAPI.accounts.getBatchTodayStats(ids, { signal: controller.signal })
+    if (controller.signal.aborted || accountViewDisposed || seq !== todayStatsReqSeq.value || version !== accountListContextVersion) return
+    const next: Record<string, WindowStats> = {}
+    let missing = false
+    for (const id of ids) {
+      const key = String(id)
+      const value = result.stats?.[key]
+      if (value) next[key] = value
+      else {
+        missing = true
+        if (todayStatsByAccountId.value[key]) next[key] = todayStatsByAccountId.value[key]
+      }
     }
-    todayStatsByAccountId.value = nextStats
+    todayStatsByAccountId.value = next
+    todayStatsError.value = missing ? t('admin.accounts.statsRead.missing') : null
   } catch (error) {
-    if (reqSeq !== todayStatsReqSeq.value) return
-    todayStatsError.value = 'Failed'
+    if (controller.signal.aborted || accountViewDisposed || seq !== todayStatsReqSeq.value || version !== accountListContextVersion) return
+    todayStatsError.value = t('admin.accounts.statsRead.failed')
     console.error('Failed to load account today stats:', error)
   } finally {
-    if (reqSeq === todayStatsReqSeq.value) {
-      todayStatsLoading.value = false
-    }
+    if (seq === todayStatsReqSeq.value) todayStatsLoading.value = false
   }
 }
 
@@ -1312,6 +1377,7 @@ const {
 
 const selectingAllResults = ref(false)
 const selectedAllResultIDs = ref<Set<number> | null>(null)
+const allResultsDirectVideoOAuth = ref(false)
 const selectionRequestVersion = ref(0)
 const allResultsSelected = computed(() => {
   const snapshot = selectedAllResultIDs.value
@@ -1323,6 +1389,7 @@ const clearSelection = () => {
   selectionRequestVersion.value++
   selectingAllResults.value = false
   selectedAllResultIDs.value = null
+  allResultsDirectVideoOAuth.value = false
   clearSelectedIds()
 }
 
@@ -1444,7 +1511,8 @@ const upstreamBillingRateContextKey = () => JSON.stringify({
 const applyUpstreamBillingRateSnapshots = async (
   result: NonNullable<Awaited<ReturnType<typeof adminAPI.accounts.getUpstreamBillingRatesWithEtag>>['data']>,
   requestContextKey: string,
-  signal: AbortSignal
+  signal: AbortSignal,
+  readSequence: number
 ) => {
   const nextIDs = result.items.map(item => item.account_id)
   const currentIDs = accounts.value.map(account => account.id)
@@ -1459,7 +1527,8 @@ const applyUpstreamBillingRateSnapshots = async (
       { ...toRaw(params), lite: '1' },
       { signal }
     )
-    if (signal.aborted || loading.value || requestContextKey !== upstreamBillingRateContextKey()) return
+    if (signal.aborted || loading.value || requestContextKey !== upstreamBillingRateContextKey() || readSequence < accountAppliedReadSequence) return
+    accountAppliedReadSequence = readSequence
     pagination.total = page.total
     pagination.pages = page.pages
     mergeAccountsIncrementally(page.items)
@@ -1468,6 +1537,7 @@ const applyUpstreamBillingRateSnapshots = async (
     return
   }
 
+  accountAppliedReadSequence = readSequence
   const itemsByID = new Map(result.items.map(item => [item.account_id, item]))
   let changed = !sameAccountIDOrder(nextIDs, currentIDs)
   const nextAccounts = nextIDs.map(id => {
@@ -1514,8 +1584,10 @@ const refreshUpstreamBillingRates = async (force = false) => {
   )) return
 
   const controller = new AbortController()
-  // A newer compact read must not be overwritten by an older list response.
-  cancelAutoRefreshRequest()
+  // Routine readers do not cancel each other: only a successfully applied
+  // newer response supersedes an older one. Explicit probes may cancel lists.
+  const readSequence = ++accountReadSequence
+  if (force) cancelAutoRefreshRequest()
   upstreamBillingRateAbortController = controller
   upstreamBillingRateRefreshing.value = true
   try {
@@ -1527,15 +1599,18 @@ const refreshUpstreamBillingRates = async (force = false) => {
       buildUpstreamBillingRateFilters(),
       { etag: force ? null : upstreamBillingRateETag.value, signal: controller.signal }
     )
-    if (controller.signal.aborted || loading.value || requestContextKey !== upstreamBillingRateContextKey()) return
+    if (controller.signal.aborted || loading.value || requestContextKey !== upstreamBillingRateContextKey() || readSequence < accountAppliedReadSequence) return
+    upstreamBillingReadError.value = false
     if (result.etag) upstreamBillingRateETag.value = result.etag
     if (!result.notModified && result.data) {
-      await applyUpstreamBillingRateSnapshots(result.data, requestContextKey, controller.signal)
+      await applyUpstreamBillingRateSnapshots(result.data, requestContextKey, controller.signal, readSequence)
     }
   } catch (error) {
+    if (controller.signal.aborted || accountViewDisposed || readSequence < accountAppliedReadSequence) return
     upstreamBillingRateETag.value = null
     const refreshError = error as { name?: string; code?: string }
     if (refreshError.name !== 'AbortError' && refreshError.name !== 'CanceledError' && refreshError.code !== 'ERR_CANCELED') {
+      if (!controller.signal.aborted && !accountViewDisposed) upstreamBillingReadError.value = true
       console.error('Failed to refresh upstream billing rates:', error)
     }
   } finally {
@@ -1544,7 +1619,14 @@ const refreshUpstreamBillingRates = async (force = false) => {
   }
 }
 
-useIntervalFn(() => { void refreshUpstreamBillingRates() }, 5 * 60_000, { immediate: false })
+// Persisted metrics refresh independently of the optional whole-list refresh.
+// This reader never probes upstreams or enables model discovery.
+const refreshVisibleStats = () => {
+  if (accountViewDisposed || document.hidden || loading.value || !accounts.value.length || isAnyModalOpen.value || menu.show || showAccountToolsDropdown.value || showAutoRefreshDropdown.value) return
+  void refreshTodayStatsBatch()
+  void refreshUpstreamBillingRates()
+}
+useIntervalFn(refreshVisibleStats, 30_000)
 
 const saveAccountFilterValues = () => {
   try {
@@ -1609,6 +1691,22 @@ watch(loading, (isLoading, wasLoading) => {
     })
   }
 })
+
+watch(
+  () => accounts.value.map(account => account.id).sort((a, b) => a - b).join(','),
+  () => {
+    todayStatsAbort?.abort()
+    todayStatsReqSeq.value++
+    todayStatsLoading.value = false
+    todayStatsError.value = null
+    const ids = new Set(accounts.value.map(account => String(account.id)))
+    todayStatsByAccountId.value = Object.fromEntries(Object.entries(todayStatsByAccountId.value).filter(([id]) => ids.has(id)))
+    // load() already starts the initial/page read. A declaration-only membership
+    // change has no load() caller, so it must start its own stats read here.
+    if (!loading.value) void refreshTodayStatsBatch()
+  },
+  { flush: 'sync' }
+)
 
 watch(accounts, (rows) => {
   const visibleIDs = new Set(rows.map((row) => String(row.id)))
@@ -1687,7 +1785,7 @@ const shouldReplaceAutoRefreshRow = (current: Account, next: Account) => {
     current.rate_limit_reset_at !== next.rate_limit_reset_at ||
     current.overload_until !== next.overload_until ||
     current.temp_unschedulable_until !== next.temp_unschedulable_until ||
-    buildOpenAIUsageRefreshKey(current) !== buildOpenAIUsageRefreshKey(next) ||
+    buildAccountUsageRefreshKey(current) !== buildAccountUsageRefreshKey(next) ||
     buildGrokUsageRefreshKey(current) !== buildGrokUsageRefreshKey(next)
   )
 }
@@ -1735,8 +1833,7 @@ const refreshAccountsIncrementally = async () => {
   syncAccountListDerivedParams()
   const requestContextVersion = accountListContextVersion
   const controller = new AbortController()
-  // Both readers write the same rows; the newer request owns the update.
-  upstreamBillingRateAbortController?.abort()
+  const readSequence = ++accountReadSequence
   autoRefreshAbortController = controller
   autoRefreshFetching.value = true
   const upgradeStateRefresh = loadConcurrencyUpgradeState()
@@ -1759,7 +1856,7 @@ const refreshAccountsIncrementally = async () => {
     )
 
     // A sort/filter/page change may finish while this refresh is in flight.
-    if (controller.signal.aborted || !autoRefreshEnabled.value || requestContextVersion !== accountListContextVersion) return
+    if (controller.signal.aborted || !autoRefreshEnabled.value || requestContextVersion !== accountListContextVersion || readSequence < accountAppliedReadSequence) return
 
     if (result.etag) {
       autoRefreshETag.value = result.etag
@@ -1767,12 +1864,13 @@ const refreshAccountsIncrementally = async () => {
     if (!result.notModified && result.data) {
       pagination.total = result.data.total || 0
       pagination.pages = result.data.pages || 0
+      accountAppliedReadSequence = readSequence
       mergeAccountsIncrementally(result.data.items || [])
       hasPendingListSync.value = false
     }
     upstreamBillingNow.value = Date.now()
 
-    await refreshTodayStatsBatch()
+    void refreshTodayStatsBatch()
   } catch (error) {
     if (!controller.signal.aborted) console.error('Auto refresh failed:', error)
   } finally {
@@ -1891,6 +1989,7 @@ const refreshCurrentPageUpstreamModels = async () => {
 
 const handleModelSyncVisibilityChange = () => {
   if (document.hidden) upstreamModelAutoSync.cancel()
+  else refreshVisibleStats()
 }
 
 const { pause: pauseAutoRefresh, resume: resumeAutoRefresh } = useIntervalFn(
@@ -2187,6 +2286,25 @@ const loadAccountDetails = async (account: Pick<AccountListItem, 'id'>): Promise
   }
 }
 
+const gatewayModelSyncIds = ref(new Set<number>())
+const syncGatewayModels = async (account: AccountListItem) => {
+  if (gatewayModelSyncIds.value.has(account.id)) return
+  gatewayModelSyncIds.value.add(account.id)
+  try {
+    const result = await adminAPI.accounts.syncUpstreamModels(account.id, { apply: true, whitelist_only: true })
+    if (!result.applied || result.skipped) {
+      appStore.showWarning(t('admin.accounts.syncUpstreamModelsUnverified'))
+      return
+    }
+    appStore.showSuccess(t('admin.accounts.batchUpstream.saved'))
+    reload()
+  } catch (error) {
+    appStore.showError(extractApiErrorMessage(error, t('admin.accounts.syncUpstreamModelsFailed')))
+  } finally {
+    gatewayModelSyncIds.value.delete(account.id)
+  }
+}
+
 const handleEdit = async (a: AccountListItem) => {
   const account = await loadAccountDetails(a)
   if (!account) return
@@ -2427,14 +2545,17 @@ const handleSelectAllResults = async () => {
   const filters = buildBulkEditFilterSnapshot()
   selectingAllResults.value = true
   try {
-    const ids = await fetchAllAccountIds(
-      (page, pageSize, requestFilters) => adminAPI.accounts.list(page, pageSize, requestFilters),
-      filters
-    )
+    let directOAuth = true
+    const ids = await fetchAllAccountIds(async (page, pageSize, requestFilters) => {
+      const result = await adminAPI.accounts.list(page, pageSize, requestFilters)
+      directOAuth = directOAuth && result.items.every(isDirectVideoOAuth)
+      return result
+    }, filters)
     if (requestVersion !== selectionRequestVersion.value) return
 
     setSelectedIds(ids)
     selectedAllResultIDs.value = new Set(ids)
+    allResultsDirectVideoOAuth.value = directOAuth
   } catch (error) {
     if (requestVersion !== selectionRequestVersion.value) return
     console.error('Failed to select all account results:', error)
@@ -2452,7 +2573,13 @@ const collectSelectionMetadata = (rows: Account[]) => {
   return { selectedPlatforms, selectedTypes }
 }
 
+const bulkDirectVideoOAuth = ref(false)
 const openBulkEditSelected = () => {
+  const rows = accounts.value.filter(row => isSelected(row.id))
+  // A partial page cannot establish the identity of every selected account.
+  const covered = rows.length === selIds.value.length || (allResultsSelected.value && allResultsDirectVideoOAuth.value)
+  bulkDirectVideoOAuth.value = covered && rows.every(isDirectVideoOAuth)
+  bulkEditFromFilters.value = false
   bulkEditTarget.value = {
     mode: 'selected',
     accountIds: [...selIds.value],
@@ -2488,6 +2615,8 @@ const openBulkEditFiltered = async () => {
       appStore.showError(t('admin.accounts.bulkEdit.noSelection'))
       return
     }
+    bulkEditFromFilters.value = true
+    bulkDirectVideoOAuth.value = rows.length === accountIds.length && rows.every(isDirectVideoOAuth)
     const { selectedPlatforms, selectedTypes } = collectSelectionMetadata(rows)
     bulkEditTarget.value = {
       mode: 'selected',
@@ -2534,7 +2663,7 @@ const accountMatchesCurrentFilters = (account: Account) => {
     if (filters.status === 'active') {
       if (account.status !== 'active' || isRateLimited || isTempUnschedulable || !account.schedulable) return false
     } else if (filters.status === 'rate_limited') {
-      if (account.status !== 'active' || !isRateLimited || isTempUnschedulable) return false
+      if (!isRateLimited) return false
     } else if (filters.status === 'temp_unschedulable') {
       if (account.status !== 'active' || !isTempUnschedulable) return false
     } else if (filters.status === 'unschedulable') {
@@ -2565,7 +2694,7 @@ const accountMatchesCurrentFilters = (account: Account) => {
 }
 const mergeRuntimeFields = (oldAccount: Account, updatedAccount: Account): Account => ({
   ...updatedAccount,
-  current_concurrency: updatedAccount.current_concurrency ?? oldAccount.current_concurrency,
+  current_concurrency: updatedAccount.current_concurrency !== undefined ? updatedAccount.current_concurrency : oldAccount.current_concurrency,
   current_window_cost: updatedAccount.current_window_cost ?? oldAccount.current_window_cost,
   active_sessions: updatedAccount.active_sessions ?? oldAccount.active_sessions
 })
@@ -2639,6 +2768,45 @@ const handleProbeUpstreamBilling = async (account: Account) => {
 const handleAccountUpdated = (updatedAccount: Account) => {
   patchAccountInList(updatedAccount)
   enterAutoRefreshSilentWindow()
+}
+// Only compare connection settings here. The server guard also covers secrets
+// omitted from lite rows and checks the row version inside the write transaction.
+const upstreamGroupSource = (account: AccountListItem) => JSON.stringify({
+  platform: account.platform, type: account.type, proxy_id: account.proxy_id ?? null,
+  credentials: account.credentials
+})
+const syncUpstreamGroup = async (account: AccountListItem) => {
+  if (syncingUpstreamGroup.has(account.id)) return
+  const original = { name: account.name, notes: account.notes, source: upstreamGroupSource(account) }
+  const contextVersion = accountListContextVersion
+  syncingUpstreamGroup.add(account.id)
+  try {
+    const fields = await adminAPI.accounts.previewUpstreamGroup({ account_id: account.id })
+    const current = accounts.value.find(item => item.id === account.id)
+    if (accountViewDisposed || contextVersion !== accountListContextVersion || !current || upstreamGroupSource(current) !== original.source) return
+    if (!fields.name && !fields.notes) {
+      appStore.showInfo(t('admin.accounts.upstreamBilling.groupUnavailable'))
+      return
+    }
+    if (current.name !== original.name || fields.name === current.name) delete fields.name
+    if (current.notes !== original.notes || fields.notes === current.notes) delete fields.notes
+    if (fields.name || fields.notes) {
+      // An older server cannot provide concurrency protection; never fall back
+      // to the unconditional PATCH that caused delayed previews to overwrite edits.
+      if (!fields.upstream_group_guard) {
+        appStore.showError(t('admin.accounts.upstreamBilling.groupFailed'))
+        return
+      }
+      const updated = await adminAPI.accounts.update(account.id, fields)
+      if (accountViewDisposed || contextVersion !== accountListContextVersion) return
+      if (accounts.value.find(item => item.id === account.id) === current) handleAccountUpdated(updated)
+    }
+    appStore.showSuccess(t('admin.accounts.upstreamBilling.groupSynced'))
+  } catch (error) {
+    if (!accountViewDisposed && contextVersion === accountListContextVersion) appStore.showError(extractApiErrorMessage(error, t('admin.accounts.upstreamBilling.groupFailed')))
+  } finally {
+    syncingUpstreamGroup.delete(account.id)
+  }
 }
 const formatExportTimestamp = () => {
   const now = new Date()
@@ -2745,7 +2913,16 @@ const handleDuplicateAccount = async (a: Account) => {
     duplicatingAccountIDs.delete(a.id)
   }
 }
+const lastManualRefreshAt = new Map<number, number>()
+const MANUAL_REFRESH_WARN_INTERVAL_MS = 60_000
+
 const handleRefresh = async (a: Account) => {
+  // 只提醒不阻拦：短时间内反复手动刷新可能与后台自动刷新竞争同一份轮换令牌
+  const lastAt = lastManualRefreshAt.get(a.id) ?? 0
+  if (Date.now() - lastAt < MANUAL_REFRESH_WARN_INTERVAL_MS) {
+    appStore.showWarning(t('admin.accounts.refreshTokenFrequentWarning'))
+  }
+  lastManualRefreshAt.set(a.id, Date.now())
   try {
     const result = await adminAPI.accounts.refreshCredentials(a.id)
     patchAccountInList(result.account)
@@ -2935,7 +3112,7 @@ onMounted(async () => {
   void loadPerformanceErrorThreshold()
   loadUpstreamBillingProbeGlobalState()
   const [, groupsResult] = await Promise.allSettled([
-    loadProxyCatalog(),
+    loadProxies(),
     adminAPI.groups.getAll()
   ])
   // Catalog requests can finish after scope disposal; never reattach listeners
@@ -2961,6 +3138,8 @@ onMounted(async () => {
 
 onUnmounted(() => {
   accountViewDisposed = true
+  todayStatsAbort?.abort()
+  todayStatsReqSeq.value++
   accountListContextVersion++
   cancelAutoRefreshRequest()
   performanceRequest++

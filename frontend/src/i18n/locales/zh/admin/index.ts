@@ -1,7 +1,6 @@
 import moderationUsers from './moderationUsers'
 import groupCacheTest from './groupCacheTest'
 import requestCapture from './requestCapture'
-import astraGateway from './astraGateway'
 import overview from './overview'
 import channels from './channels'
 import accounts from './accounts'
@@ -12,13 +11,11 @@ import audit from './audit'
 import promptAudit from './promptAudit'
 import safetyPromptAudit from './safetyPromptAudit'
 import plugins from './plugins'
-import harvestFlow from './harvestFlow'
 
-export default {
+const messages = {
   ...moderationUsers,
   ...groupCacheTest,
   ...requestCapture,
-  ...astraGateway,
   ...overview,
   ...channels,
   ...accounts,
@@ -29,5 +26,7 @@ export default {
   ...promptAudit,
   ...safetyPromptAudit,
   ...plugins,
-  ...harvestFlow,
 }
+
+import siteTheme from '@/components/admin/theme/siteTheme.zh'
+export default {...messages,settings:{...messages.settings,siteTheme}}

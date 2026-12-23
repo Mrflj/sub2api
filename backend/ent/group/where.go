@@ -265,6 +265,11 @@ func ClaudeCodeOnly(v bool) predicate.Group {
 	return predicate.Group(sql.FieldEQ(FieldClaudeCodeOnly, v))
 }
 
+// IgnoreClientSystemPrompt applies equality check predicate on the "ignore_client_system_prompt" field. It's identical to IgnoreClientSystemPromptEQ.
+func IgnoreClientSystemPrompt(v bool) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldIgnoreClientSystemPrompt, v))
+}
+
 // FallbackGroupID applies equality check predicate on the "fallback_group_id" field. It's identical to FallbackGroupIDEQ.
 func FallbackGroupID(v int64) predicate.Group {
 	return predicate.Group(sql.FieldEQ(FieldFallbackGroupID, v))
@@ -323,6 +328,16 @@ func ForceOpenaiFast(v bool) predicate.Group {
 // ForceOpenaiUltrafast applies equality check predicate on the "force_openai_ultrafast" field. It's identical to ForceOpenaiUltrafastEQ.
 func ForceOpenaiUltrafast(v bool) predicate.Group {
 	return predicate.Group(sql.FieldEQ(FieldForceOpenaiUltrafast, v))
+}
+
+// ForceOpenaiFastOauthOnly applies equality check predicate on the "force_openai_fast_oauth_only" field. It's identical to ForceOpenaiFastOauthOnlyEQ.
+func ForceOpenaiFastOauthOnly(v bool) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldForceOpenaiFastOauthOnly, v))
+}
+
+// ForceOpenaiUltrafastOauthOnly applies equality check predicate on the "force_openai_ultrafast_oauth_only" field. It's identical to ForceOpenaiUltrafastOauthOnlyEQ.
+func ForceOpenaiUltrafastOauthOnly(v bool) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldForceOpenaiUltrafastOauthOnly, v))
 }
 
 // FreeOpenaiFast applies equality check predicate on the "free_openai_fast" field. It's identical to FreeOpenaiFastEQ.
@@ -2180,6 +2195,16 @@ func ClaudeCodeOnlyNEQ(v bool) predicate.Group {
 	return predicate.Group(sql.FieldNEQ(FieldClaudeCodeOnly, v))
 }
 
+// IgnoreClientSystemPromptEQ applies the EQ predicate on the "ignore_client_system_prompt" field.
+func IgnoreClientSystemPromptEQ(v bool) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldIgnoreClientSystemPrompt, v))
+}
+
+// IgnoreClientSystemPromptNEQ applies the NEQ predicate on the "ignore_client_system_prompt" field.
+func IgnoreClientSystemPromptNEQ(v bool) predicate.Group {
+	return predicate.Group(sql.FieldNEQ(FieldIgnoreClientSystemPrompt, v))
+}
+
 // FallbackGroupIDEQ applies the EQ predicate on the "fallback_group_id" field.
 func FallbackGroupIDEQ(v int64) predicate.Group {
 	return predicate.Group(sql.FieldEQ(FieldFallbackGroupID, v))
@@ -2418,6 +2443,26 @@ func ForceOpenaiUltrafastEQ(v bool) predicate.Group {
 // ForceOpenaiUltrafastNEQ applies the NEQ predicate on the "force_openai_ultrafast" field.
 func ForceOpenaiUltrafastNEQ(v bool) predicate.Group {
 	return predicate.Group(sql.FieldNEQ(FieldForceOpenaiUltrafast, v))
+}
+
+// ForceOpenaiFastOauthOnlyEQ applies the EQ predicate on the "force_openai_fast_oauth_only" field.
+func ForceOpenaiFastOauthOnlyEQ(v bool) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldForceOpenaiFastOauthOnly, v))
+}
+
+// ForceOpenaiFastOauthOnlyNEQ applies the NEQ predicate on the "force_openai_fast_oauth_only" field.
+func ForceOpenaiFastOauthOnlyNEQ(v bool) predicate.Group {
+	return predicate.Group(sql.FieldNEQ(FieldForceOpenaiFastOauthOnly, v))
+}
+
+// ForceOpenaiUltrafastOauthOnlyEQ applies the EQ predicate on the "force_openai_ultrafast_oauth_only" field.
+func ForceOpenaiUltrafastOauthOnlyEQ(v bool) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldForceOpenaiUltrafastOauthOnly, v))
+}
+
+// ForceOpenaiUltrafastOauthOnlyNEQ applies the NEQ predicate on the "force_openai_ultrafast_oauth_only" field.
+func ForceOpenaiUltrafastOauthOnlyNEQ(v bool) predicate.Group {
+	return predicate.Group(sql.FieldNEQ(FieldForceOpenaiUltrafastOauthOnly, v))
 }
 
 // FreeOpenaiFastEQ applies the EQ predicate on the "free_openai_fast" field.

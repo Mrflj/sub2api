@@ -63,6 +63,15 @@ def plan(args):
         tagged_sha = subprocess.check_output(['git', 'rev-parse', '--verify', f'refs/tags/{tag}^{{commit}}'], text=True).strip()
         if sha != tagged_sha:
             raise ValueError('checkout does not match the selected release tag')
+        committed = VERSION_FILE.read_text().strip()
+        if committed != version:
+            # Source builds of the tag (go build, archives, Docker builds without .git)
+            # embed this file, so the tagged commit itself must carry the new version.
+            message = (f'{VERSION_FILE} at {tag} is {committed!r}, expected {version!r}; '
+                       'commit the VERSION bump first, then tag that commit')
+            if not args.allow_version_mismatch:
+                raise ValueError(message)
+            print(f'::warning::{message}')
     if not VERSION_RE.fullmatch(version):
         raise ValueError('invalid VERSION')
     VERSION_FILE.write_text(version + '\n')
@@ -113,6 +122,12 @@ def collect(args):
     digest = sha256(source)
     if checksums.get(name) != digest:
         raise ValueError('archive does not match the build checksum')
+    if args.goos == 'linux':
+        worker_files = ('bootstrap.py','controller.py','enroll.py','ingress.py','node.py','schema.py')
+        with tarfile.open(source, 'r:gz') as archive:
+            names = [m.name for m in archive.getmembers() if m.isfile()]
+            if any(names.count('deploy/lb-controller/'+file) != 1 for file in worker_files):
+                raise ValueError('Linux archive is missing its enrolled worker runtime')
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source, output / name)
@@ -165,6 +180,7 @@ def main():
     p.add_argument('--ref', required=True)
     p.add_argument('--simple', action='store_true')
     p.add_argument('--dry-run', action='store_true')
+    p.add_argument('--allow-version-mismatch', action='store_true')
     p.set_defaults(run=plan)
     p = commands.add_parser('config')
     p.add_argument('mode', choices=['build', 'publish'])

@@ -8,7 +8,7 @@ import zh from '@/i18n/locales/zh/ipAudit'
 enableAutoUnmount(afterEach)
 afterEach(() => { document.body.replaceChildren() })
 vi.mock('../keyRiskApi', () => ({ userKeyRiskApi: { list: vi.fn(), acknowledge: vi.fn() } }))
-const notice = (): UserKeyRiskNotice => ({ event_id: 4, generation: 2, rule: 'cross_user_ip', state: 'pending', key_ids: [11], keys: [{ id: 11, name: '<Production key>' }], first_seen: '2026-11-07T01:00:00Z', last_seen: '2026-11-07T01:01:00Z', attempts: 1, max_reminders: 3, acknowledged_at: null })
+const notice = (): UserKeyRiskNotice => ({ event_id: 4, generation: 2, rule: 'cross_user_ip', state: 'pending', key_ids: [11], keys: [{ id: 11, name: '<Production key>' }], first_seen: '2026-11-07T01:00:00Z', last_seen: '2026-11-07T01:01:00Z', attempts: 1, max_reminders: 3, acknowledged_at: null, ips: [] })
 function render(locale = 'en') {
   // jsdom invalidates computed-style caches only for nodes attached to its document.
   return mount(UserKeyRiskNotices, { attachTo: document.body, global: { plugins: [createI18n({ legacy: false, locale, messages: { en: { ipAudit: en, common: { refresh: 'Refresh', cancel: 'Cancel' } }, zh: { ipAudit: zh, common: { refresh: '刷新', cancel: '取消' } } } })] } })
@@ -41,6 +41,15 @@ describe('Customer risk acknowledgement', () => {
     expect(userKeyRiskApi.acknowledge).toHaveBeenCalledWith(notice())
     expect(w.text()).toContain(en.keyRisk.acknowledged)
     expect(w.findAll('button').some(b => b.text() === en.keyRisk.acknowledge)).toBe(false)
+    w.unmount()
+  })
+  it('renders the latest usage time beside each observed IP', async () => {
+    const latest = '2026-12-22T01:02:03Z'
+    vi.mocked(userKeyRiskApi.list).mockResolvedValue({ items: [{ ...notice(), rule: 'key_ip_spread', ips: ['192.0.2.1'], ip_last_used_at: { '192.0.2.1': latest } }] })
+    const w = render(); await flushPromises()
+    await w.get('[data-test=toggle-risk-notices]').trigger('click')
+    expect(w.get('[data-test=observed-ips]').text()).toContain('192.0.2.1')
+    expect(w.get('[data-test=observed-ips]').text()).toContain(en.keyRisk.latestUse)
     w.unmount()
   })
   it('keeps an unsuccessful confirmation actionable', async () => {

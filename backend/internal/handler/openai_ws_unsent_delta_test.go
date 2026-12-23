@@ -46,6 +46,9 @@ func runUnsentDeltaWithPolicy(t *testing.T, mode string, switchTurn int, fence, 
 	runUnsentDeltaWithLossyPolicy(t, mode, switchTurn, fence, extraInput, clientHistory, false)
 }
 func runUnsentDeltaWithLossyPolicy(t *testing.T, mode string, switchTurn int, fence, extraInput string, clientHistory, lossy bool) {
+	runUnsentDeltaLifecycle(t, mode, switchTurn, fence, extraInput, clientHistory, lossy, false)
+}
+func runUnsentDeltaLifecycle(t *testing.T, mode string, switchTurn int, fence, extraInput string, clientHistory, lossy, nextTool bool) {
 	t.Helper()
 	var mu sync.Mutex
 	var frames [][]byte
@@ -56,9 +59,28 @@ func runUnsentDeltaWithLossyPolicy(t *testing.T, mode string, switchTurn int, fe
 		frames = append(frames, append([]byte(nil), body...))
 		owners = append(owners, auth)
 		n := len(frames)
+		if nextTool && n <= switchTurn {
+			items := gjson.GetBytes(body, "input").Array()
+			found := false
+			for _, item := range items {
+				if item.Get("type").String() == "additional_tools" {
+					var actual, expected any
+					if json.Unmarshal([]byte(item.Raw), &actual) == nil && json.Unmarshal([]byte(issue1084AdditionalTools), &expected) == nil {
+						found = reflect.DeepEqual(expected, actual) && item.Get("tools.0.parameters.properties.ticket.enum.0").Raw == "9007199254740993"
+					}
+					break
+				}
+			}
+			if !found {
+				return [][]byte{[]byte(`{"type":"response.failed","response":{"status":"failed","error":{"code":"SUPPORTED_DECLARATION_NOT_PRESERVED"}}}`)}
+			}
+		}
 		output := fmt.Sprintf(`[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"fixture history %d"}]}]`, n)
 		if n == switchTurn-1 {
 			output = `[{"type":"function_call","call_id":"call_takeover_once","name":"fixture","arguments":"{\"n\":9007199254740993}","status":"completed"}]`
+		}
+		if nextTool && n == switchTurn {
+			output = `[{"type":"function_call","call_id":"call_replacement_once","name":"fixture_replacement","arguments":"{\"ticket\":9007199254740993}","status":"completed"}]`
 		}
 		var events [][]byte
 		if n == switchTurn-1 && fence == "terminal_excludes" {
@@ -156,8 +178,17 @@ func runUnsentDeltaWithLossyPolicy(t *testing.T, mode string, switchTurn int, fe
 		raw, _ := json.Marshal(b)
 		return string(raw)
 	}
-	issue715WSSend(t, h.clientConn, create(`[{"role":"user","content":"Perform fixture exactly once and retain the task"},{"type":"reasoning","encrypted_content":"fixture-history-state","summary":[{"type":"summary_text","text":"fixture readable progress"}]}`+extraInput+`]`, ""))
+	initialInput := `[{"role":"user","content":"Perform fixture exactly once and retain the task"},{"type":"reasoning","encrypted_content":"fixture-history-state","summary":[{"type":"summary_text","text":"fixture readable progress"}]}` + extraInput + `]`
+	var canonical []json.RawMessage
+	require.NoError(t, json.Unmarshal([]byte(initialInput), &canonical))
+	rememberOutput := func(raw []byte) {
+		for _, item := range gjson.GetBytes(raw, "response.output").Array() {
+			canonical = append(canonical, json.RawMessage(item.Raw))
+		}
+	}
+	issue715WSSend(t, h.clientConn, create(initialInput, ""))
 	executions := 0
+	replacementExecutions := 0
 	consume := func(raw []byte) {
 		items := gjson.GetBytes(raw, "response.output").Array()
 		if gjson.GetBytes(raw, "type").String() == "response.output_item.done" {
@@ -165,6 +196,12 @@ func runUnsentDeltaWithLossyPolicy(t *testing.T, mode string, switchTurn int, fe
 		}
 		for _, item := range items {
 			if item.Get("type").String() == "function_call" {
+				if nextTool && item.Get("call_id").String() == "call_replacement_once" {
+					require.Equal(t, "fixture_replacement", item.Get("name").String())
+					require.Equal(t, `{"ticket":9007199254740993}`, item.Get("arguments").String())
+					replacementExecutions++
+					continue
+				}
 				require.Equal(t, "call_takeover_once", item.Get("call_id").String())
 				executions++
 			}
@@ -192,6 +229,7 @@ func runUnsentDeltaWithLossyPolicy(t *testing.T, mode string, switchTurn int, fe
 		}
 	}
 	first := readTurn()
+	rememberOutput(first)
 	consume(first)
 	awaitUsage()
 	require.Equal(t, "response.completed", gjson.GetBytes(first, "type").String())
@@ -201,8 +239,11 @@ func runUnsentDeltaWithLossyPolicy(t *testing.T, mode string, switchTurn int, fe
 		require.NotContains(t, string(first), "call_takeover_once", "the nonempty terminal must exclude the delivered call")
 	}
 	for n := 2; n < switchTurn; n++ {
-		issue715WSSend(t, h.clientConn, create(fmt.Sprintf(`[{"role":"user","content":"fixture next %d"}]`, n), fmt.Sprintf("resp_delta_%d", n-1)))
+		input := fmt.Sprintf(`{"role":"user","content":"fixture next %d"}`, n)
+		canonical = append(canonical, json.RawMessage(input))
+		issue715WSSend(t, h.clientConn, create("["+input+"]", fmt.Sprintf("resp_delta_%d", n-1)))
 		round := readTurn()
+		rememberOutput(round)
 		consume(round)
 		awaitUsage()
 		require.Equal(t, "response.completed", gjson.GetBytes(round, "type").String())
@@ -223,7 +264,13 @@ func runUnsentDeltaWithLossyPolicy(t *testing.T, mode string, switchTurn int, fe
 		_, raw, e := h.clientConn.Read(readCtx)
 		if e == nil {
 			require.Equal(t, "error", gjson.GetBytes(raw, "type").String())
+			if fence == "missing_history" {
+				require.Equal(t, "previous_response_not_found", gjson.GetBytes(raw, "error.code").String())
+				require.EqualValues(t, 400, gjson.GetBytes(raw, "status").Int())
+			}
 			_, _, e = h.clientConn.Read(readCtx)
+		} else if fence == "missing_history" {
+			t.Fatalf("missing continuation must deliver the recovery event: %v", e)
 		}
 		select {
 		case <-finished:
@@ -235,6 +282,40 @@ func runUnsentDeltaWithLossyPolicy(t *testing.T, mode string, switchTurn int, fe
 		mu.Unlock()
 		require.Equal(t, switchTurn-1, n, "unsafe delta cannot emit another generation")
 		require.True(t, e != nil || gjson.GetBytes(raw, "type").String() == "error")
+		if fence == "missing_history" {
+			// Follow Codex's canonical-input retry contract on a new socket.
+			// The completed tool is not run again; only its existing result is sent.
+			canonical = append(canonical, json.RawMessage(`{"type":"function_call_output","call_id":"call_takeover_once","output":"fixture applied exactly once"}`))
+			input, marshalErr := json.Marshal(canonical)
+			require.NoError(t, marshalErr)
+			retryCtx, stop := context.WithTimeout(context.Background(), 8*time.Second)
+			defer stop()
+			retry, _, dialErr := coderws.Dial(retryCtx, h.wsURL, &coderws.DialOptions{HTTPHeader: headers})
+			require.NoError(t, dialErr)
+			defer func() {
+				_ = retry.CloseNow()
+				select {
+				case <-completion:
+				case <-retryCtx.Done():
+					t.Error("canonical retry handler did not finish")
+				}
+			}()
+			issue715WSSend(t, retry, create(string(input), ""))
+			resumed := issue715WSRead(t, retry)
+			require.Equal(t, "response.completed", gjson.GetBytes(resumed, "type").String(), "canonical retry must resume: %s", resumed)
+			consume(resumed)
+			awaitUsage()
+			mu.Lock()
+			sent := append([][]byte(nil), frames...)
+			selected := append([]string(nil), owners...)
+			mu.Unlock()
+			require.Len(t, sent, switchTurn)
+			require.Equal(t, "Bearer fixture-B", selected[switchTurn-1])
+			require.False(t, gjson.GetBytes(sent[switchTurn-1], "previous_response_id").Exists())
+			require.Contains(t, string(sent[switchTurn-1]), "Perform fixture exactly once")
+			require.Contains(t, string(sent[switchTurn-1]), "fixture applied exactly once")
+			require.Equal(t, 1, executions)
+		}
 		return
 	}
 	result := issue715WSRead(t, h.clientConn)
@@ -266,6 +347,40 @@ func runUnsentDeltaWithLossyPolicy(t *testing.T, mode string, switchTurn int, fe
 	require.True(t, gjson.GetBytes(resumed, "tools").IsArray(), "effective tool declarations must survive takeover")
 	for _, item := range gjson.GetBytes(resumed, "input").Array() {
 		require.NotContains(t, item.Get("type").String(), "call", "completed tools must be inert history")
+	}
+	if nextTool {
+		// Check the actual replacement wire, not just a parser projection.
+		require.Contains(t, string(resumed), "fixture replacement tool")
+		require.Equal(t, 1, replacementExecutions)
+		issue715WSSend(t, h.clientConn, create(`[{"type":"function_call_output","call_id":"call_replacement_once","output":"fixture replacement applied exactly once"}]`, fmt.Sprintf("resp_delta_%d", switchTurn)))
+		next := issue715WSRead(t, h.clientConn)
+		consume(next)
+		awaitUsage()
+		require.Equal(t, "response.completed", gjson.GetBytes(next, "type").String())
+		require.Equal(t, fmt.Sprintf("resp_delta_%d", switchTurn+1), gjson.GetBytes(next, "response.id").String())
+		mu.Lock()
+		defer mu.Unlock()
+		require.Len(t, frames, switchTurn+1)
+		for _, owner := range owners[:switchTurn-1] {
+			require.Equal(t, "Bearer fixture-A", owner)
+		}
+		for _, owner := range owners[switchTurn-1:] {
+			require.Equal(t, "Bearer fixture-B", owner, "disabled A must never be reused")
+		}
+		require.Contains(t, string(frames[switchTurn]), "fixture replacement applied exactly once")
+		require.NotContains(t, string(frames[switchTurn]), fmt.Sprintf("resp_delta_%d\"", switchTurn-1))
+		require.Equal(t, 1, executions)
+		require.Equal(t, 1, replacementExecutions)
+		accounts.mu.Lock()
+		disabled := false
+		for _, account := range accounts.accounts {
+			if account.ID == 1 {
+				disabled = !account.Schedulable
+			}
+		}
+		accounts.mu.Unlock()
+		require.True(t, disabled, "A remains disabled")
+		return
 	}
 	if switchTurn == 53 {
 		require.Contains(t, string(resumed), "fixture history 1")

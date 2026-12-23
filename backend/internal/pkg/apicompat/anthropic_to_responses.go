@@ -26,9 +26,14 @@ func AnthropicToResponsesWithMinOutputTokens(req *AnthropicRequest, minOutputTok
 // validation. Callers deferring validation must validate raw selections before
 // conversion and the final effort after applying their policy.
 type AnthropicToResponsesOptions struct {
+	PreserveFileIDs                bool
 	MinOutputTokens                int
 	DeferReasoningEffortValidation bool
 	ResponsesHistoryScope          string
+	// DropForeignThinkingSignatures omits client-carried Anthropic thinking
+	// signatures when the target Responses provider cannot decrypt them. Exact
+	// Responses history restored from ResponsesHistoryScope remains untouched.
+	DropForeignThinkingSignatures bool
 	// OnResponsesHistoryFallback signals visible replay when opaque history
 	// cannot be reused, so callers can discard stale continuation pointers.
 	OnResponsesHistoryFallback func()
@@ -37,7 +42,7 @@ type AnthropicToResponsesOptions struct {
 }
 
 func AnthropicToResponsesWithOptions(req *AnthropicRequest, options AnthropicToResponsesOptions) (*ResponsesRequest, error) {
-	if err := validateAnthropicRequestMedia(req, "responses"); err != nil {
+	if err := validateAnthropicRequestMedia(req, "responses", options.PreserveFileIDs); err != nil {
 		return nil, err
 	}
 	// Compatibility mode omits top_k because Responses has no equivalent.
@@ -56,7 +61,7 @@ func AnthropicToResponsesWithOptions(req *AnthropicRequest, options AnthropicToR
 			return nil, err
 		}
 	}
-	input, err := convertAnthropicToResponsesInputWithHistory(req.System, req.Messages, options.ResponsesHistoryScope, options.OnResponsesHistoryFallback)
+	input, err := convertAnthropicToResponsesInputWithHistoryOptions(req.System, req.Messages, options.ResponsesHistoryScope, options.OnResponsesHistoryFallback, options.DropForeignThinkingSignatures, options.PreserveFileIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -67,10 +72,11 @@ func AnthropicToResponsesWithOptions(req *AnthropicRequest, options AnthropicToR
 	}
 
 	out := &ResponsesRequest{
-		Model:   req.Model,
-		Input:   inputJSON,
-		Stream:  req.Stream,
-		Include: []string{"reasoning.encrypted_content"},
+		DeepSeekRequestFields: req.objects(),
+		Model:                 req.Model,
+		Input:                 inputJSON,
+		Stream:                req.Stream,
+		Include:               []string{"reasoning.encrypted_content"},
 	}
 
 	// Reasoning models (gpt-5.x) served via the Responses API do not accept
@@ -109,7 +115,7 @@ func AnthropicToResponsesWithOptions(req *AnthropicRequest, options AnthropicToR
 
 	// An explicit thinking disable takes precedence over output_config.effort.
 	effort := anthropicReasoningEffort(req)
-	if (openai.IsGPT61SolModelSpelling(req.Model) || openai.IsGPT61TerraModelSpelling(req.Model)) && req.OutputConfig != nil && req.OutputConfig.Effort == "max" && effort != "none" {
+	if (openai.GPT63ModelID(req.Model) != "" || openai.GPT62ModelID(req.Model) != "" || openai.IsGPT61SolModelSpelling(req.Model) || openai.IsGPT61TerraModelSpelling(req.Model)) && req.OutputConfig != nil && req.OutputConfig.Effort == "max" && effort != "none" {
 		effort = "max"
 	}
 	out.Reasoning = &ResponsesReasoning{
@@ -179,11 +185,16 @@ func anthropicParallelToolCalls(raw json.RawMessage) bool {
 
 // convertAnthropicToResponsesInput builds the Responses API input items array
 // from the Anthropic system field and message list.
-func convertAnthropicToResponsesInput(system json.RawMessage, msgs []AnthropicMessage) ([]ResponsesInputItem, error) {
-	return convertAnthropicToResponsesInputWithHistory(system, msgs, "", nil)
+func convertAnthropicToResponsesInput(system json.RawMessage, msgs []AnthropicMessage, preserve ...bool) ([]ResponsesInputItem, error) {
+	return convertAnthropicToResponsesInputWithHistoryOptions(system, msgs, "", nil, false, preserve...)
 }
 
 func convertAnthropicToResponsesInputWithHistory(system json.RawMessage, msgs []AnthropicMessage, scope string, onFallback func()) ([]ResponsesInputItem, error) {
+	return convertAnthropicToResponsesInputWithHistoryOptions(system, msgs, scope, onFallback, false)
+}
+
+func convertAnthropicToResponsesInputWithHistoryOptions(system json.RawMessage, msgs []AnthropicMessage, scope string, onFallback func(), dropForeignThinkingSignatures bool, preserve ...bool) ([]ResponsesInputItem, error) {
+	preserveFiles := len(preserve) > 0 && preserve[0]
 	var out []ResponsesInputItem
 	var historyCalls map[string]struct{ id, outputType string }
 
@@ -231,7 +242,7 @@ func convertAnthropicToResponsesInputWithHistory(system json.RawMessage, msgs []
 				}
 			}
 		}
-		items, err := anthropicMsgToResponsesItems(m)
+		items, err := anthropicMsgToResponsesItemsWithOptions(m, dropForeignThinkingSignatures, preserveFiles)
 		if err != nil {
 			return nil, err
 		}
@@ -282,16 +293,21 @@ func isAnthropicBillingHeaderText(text string) bool {
 
 // anthropicMsgToResponsesItems converts a single Anthropic message into one
 // or more Responses API input items.
-func anthropicMsgToResponsesItems(m AnthropicMessage) ([]ResponsesInputItem, error) {
+func anthropicMsgToResponsesItems(m AnthropicMessage, preserve ...bool) ([]ResponsesInputItem, error) {
+	return anthropicMsgToResponsesItemsWithOptions(m, false, preserve...)
+}
+
+func anthropicMsgToResponsesItemsWithOptions(m AnthropicMessage, dropForeignThinkingSignatures bool, preserve ...bool) ([]ResponsesInputItem, error) {
+	preserveFiles := len(preserve) > 0 && preserve[0]
 	switch m.Role {
 	case "user":
-		return anthropicUserToResponses(m.Content)
+		return anthropicUserToResponses(m.Content, preserveFiles)
 	case "assistant":
-		return anthropicAssistantToResponses(m.Content)
+		return anthropicAssistantToResponsesWithOptions(m.Content, dropForeignThinkingSignatures)
 	case "system":
 		// Mid-conversation system turns (e.g. hook output) keep system-level
 		// authority: Responses uses developer for them, not user.
-		items, err := anthropicUserToResponses(m.Content)
+		items, err := anthropicUserToResponses(m.Content, preserveFiles)
 		for i := range items {
 			if items[i].Role == "user" {
 				items[i].Role = "developer"
@@ -299,14 +315,14 @@ func anthropicMsgToResponsesItems(m AnthropicMessage) ([]ResponsesInputItem, err
 		}
 		return items, err
 	default:
-		return anthropicUserToResponses(m.Content)
+		return anthropicUserToResponses(m.Content, preserveFiles)
 	}
 }
 
 // anthropicUserToResponses handles an Anthropic user message. Content can be a
 // plain string or an array of blocks. tool_result blocks are extracted into
 // function_call_output items. Image blocks are converted to input_image parts.
-func anthropicUserToResponses(raw json.RawMessage) ([]ResponsesInputItem, error) {
+func anthropicUserToResponses(raw json.RawMessage, preserveFiles bool) ([]ResponsesInputItem, error) {
 	// Try plain string.
 	var s string
 	if err := json.Unmarshal(raw, &s); err == nil {
@@ -333,7 +349,7 @@ func anthropicUserToResponses(raw json.RawMessage) ([]ResponsesInputItem, error)
 		if b.Type != "tool_result" {
 			continue
 		}
-		outputText, imageParts := convertToolResultOutput(b)
+		outputText, imageParts := convertToolResultOutput(b, preserveFiles)
 		out = append(out, ResponsesInputItem{
 			Type:   "function_call_output",
 			CallID: toResponsesCallID(b.ToolUseID),
@@ -352,10 +368,14 @@ func anthropicUserToResponses(raw json.RawMessage) ([]ResponsesInputItem, error)
 				parts = append(parts, ResponsesContentPart{Type: "input_text", Text: b.Text})
 			}
 		case "image":
-			if uri := anthropicImageToDataURI(b.Source); uri != "" {
-				parts = append(parts, ResponsesContentPart{Type: "input_image", ImageURL: uri})
+			if part, ok := anthropicMediaToResponsesPart(b, preserveFiles); ok {
+				parts = append(parts, part)
 			}
 		case "document":
+			if part, ok := anthropicMediaToResponsesPart(b, preserveFiles); ok {
+				parts = append(parts, part)
+				continue
+			}
 			part, err := anthropicDocumentToResponses(b)
 			if err != nil {
 				return nil, err
@@ -383,6 +403,10 @@ func anthropicUserToResponses(raw json.RawMessage) ([]ResponsesInputItem, error)
 // multi-turn Grok/Codex prompt cache can reuse prior reasoning prefixes.
 // thinking without signature remains ignored (not accepted as plain text input).
 func anthropicAssistantToResponses(raw json.RawMessage) ([]ResponsesInputItem, error) {
+	return anthropicAssistantToResponsesWithOptions(raw, false)
+}
+
+func anthropicAssistantToResponsesWithOptions(raw json.RawMessage, dropForeignThinkingSignatures bool) ([]ResponsesInputItem, error) {
 	// Try plain string.
 	var s string
 	if err := json.Unmarshal(raw, &s); err == nil {
@@ -406,6 +430,9 @@ func anthropicAssistantToResponses(raw json.RawMessage) ([]ResponsesInputItem, e
 	// assistant message that followed it.
 	for _, b := range blocks {
 		if b.Type != "thinking" {
+			continue
+		}
+		if dropForeignThinkingSignatures {
 			continue
 		}
 		sig := strings.TrimSpace(b.Signature)
@@ -476,8 +503,8 @@ func fromResponsesCallID(id string) string {
 	return id
 }
 
-// anthropicImageToDataURI converts an AnthropicImageSource to a data URI string.
-// Returns "" if the source is nil or has no data.
+// anthropicImageToDataURI returns a URL source unchanged or encodes base64 data
+// as a data URI. Returns "" if the source is nil or has no image data.
 func anthropicImageToDataURI(src *AnthropicImageSource) string {
 	if src != nil && src.Type == "url" && isHTTPMediaURL(src.URL) {
 		return src.URL
@@ -496,7 +523,8 @@ func anthropicImageToDataURI(src *AnthropicImageSource) string {
 // block. Returns the text as a string for the function_call_output Output
 // field, plus any image parts that must be sent in a separate user message
 // (the Responses API output field only accepts strings).
-func convertToolResultOutput(b AnthropicContentBlock) (text string, images []ResponsesContentPart) {
+func convertToolResultOutput(b AnthropicContentBlock, preserve ...bool) (text string, images []ResponsesContentPart) {
+	preserveFiles := len(preserve) > 0 && preserve[0]
 	// OpenAI function results have no is_error field. Preserve the execution
 	// status as result data, without changing successful tool results or images.
 	defer func() {
@@ -533,11 +561,15 @@ func convertToolResultOutput(b AnthropicContentBlock) (text string, images []Res
 				textParts = append(textParts, ib.Text)
 			}
 		case "image":
-			if uri := anthropicImageToDataURI(ib.Source); uri != "" {
-				imageParts = append(imageParts, ResponsesContentPart{Type: "input_image", ImageURL: uri})
+			if part, ok := anthropicMediaToResponsesPart(ib, preserveFiles); ok {
+				imageParts = append(imageParts, part)
 			}
 		case "document":
 			// Request validation already rejected unsupported document sources.
+			if part, ok := anthropicMediaToResponsesPart(ib, preserveFiles); ok {
+				imageParts = append(imageParts, part)
+				continue
+			}
 			if part, err := anthropicDocumentToResponses(ib); err == nil {
 				imageParts = append(imageParts, part)
 			}
@@ -613,6 +645,10 @@ func mapAnthropicEffortToResponses(effort string) string {
 func convertAnthropicToolsToResponses(tools []AnthropicTool) []ResponsesTool {
 	var out []ResponsesTool
 	for _, t := range tools {
+		if IsDeepSeekWebTool(t.Type) {
+			out = append(out, ResponsesTool{Type: t.Type, Name: t.Name, deepSeekDeclaration: t.deepSeekDeclaration})
+			continue
+		}
 		// Anthropic server tools like "web_search_20250305" → OpenAI {"type":"web_search"}
 		if strings.HasPrefix(t.Type, "web_search") {
 			out = append(out, ResponsesTool{Type: "web_search"})
@@ -644,7 +680,12 @@ func boolPtr(v bool) *bool {
 // request until someone edited this line.
 func isReasoningModel(model string) bool {
 	major, ok := openAIModelGeneration(model)
-	return (ok && major >= 5) || openai.IsGPT6SolOrLunaModelSpelling(model)
+	return (ok && major >= 5) ||
+		openai.IsGPT6SolOrLunaModelSpelling(model) ||
+		openai.IsGPT61SolModelSpelling(model) ||
+		openai.IsGPT61TerraModelSpelling(model) ||
+		openai.GPT62ModelID(model) != "" ||
+		openai.GPT63ModelID(model) != ""
 }
 
 // openAIModelGeneration extracts N from a "gpt-N[.M][-suffix]" model id.

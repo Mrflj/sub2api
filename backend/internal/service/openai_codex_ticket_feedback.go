@@ -19,7 +19,7 @@ func (s *OpenAIGatewayService) boundCodexTicket(req *http.Request, account *Acco
 }
 
 func (s *OpenAIGatewayService) boundCodexTicketFromHeader(ctx context.Context, h http.Header, account *Account) *openAICodexTicket {
-	if account != nil && (account.AuthConnectionID != "" || account.HasManagedOpenAIConnections()) {
+	if account != nil && (account.RequireInitialProxy() || account.AuthConnectionID != "" || account.HasManagedOpenAIConnections()) {
 		return nil
 	}
 	if s == nil || h == nil || account == nil || !s.openAICodexTicketEnabledContext(ctx) {
@@ -146,11 +146,10 @@ func (s *OpenAIGatewayService) observeCodexTicketResponse(req *http.Request, res
 				next.HarvestCookiesAt = now
 			}
 		} else if current.Standby.valid(now, targetLen) {
-			recordCodexHarvestTicketReject(account, model, "response_mismatch", len(returned), shape.Blocks)
+
 			next = *current.Standby
 		} else {
 			next.Revoked = true
-			recordCodexHarvestTicketReject(account, model, "response_mismatch", len(returned), shape.Blocks)
 		}
 		s.openaiCodexTickets.Store(openAICodexTicketKey(account.ID, model), &next)
 		if s.accountRepo != nil {

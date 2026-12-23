@@ -124,6 +124,22 @@ type GroupUsageSummary struct {
 	TotalCost     float64 `json:"total_cost"`
 }
 
+// GroupCacheUsageSummary represents rolling cache usage windows for a single group.
+type GroupCacheUsageSummary struct {
+	GroupID int64                 `json:"group_id"`
+	Last24h GroupCacheUsageWindow `json:"last_24h"`
+	Last7d  GroupCacheUsageWindow `json:"last_7d"`
+	Total   GroupCacheUsageWindow `json:"total"`
+}
+
+// GroupCacheUsageWindow represents cache usage within one rolling time window.
+type GroupCacheUsageWindow struct {
+	InputTokens         int64   `json:"input_tokens"`
+	CacheCreationTokens int64   `json:"cache_creation_tokens"`
+	CacheReadTokens     int64   `json:"cache_read_tokens"`
+	CacheHitRate        float64 `json:"cache_hit_rate"`
+}
+
 // GroupStat represents usage statistics for a single group
 type GroupStat struct {
 	GroupID     int64   `json:"group_id"`
@@ -222,6 +238,9 @@ type APIKeyDailyUsagePoint struct {
 
 // UserDashboardStats 用户仪表盘统计
 type UserDashboardStats struct {
+	// Only populated from a published snapshot, never from an admin simulation.
+	UsageDiscountRanks []PrivateUsageRank `json:"usage_discount_ranks,omitempty"`
+	YesterdaySiteRank  *PersonalSiteRank  `json:"yesterday_site_rank,omitempty"`
 	// API Key 统计
 	TotalAPIKeys  int64 `json:"total_api_keys"`
 	ActiveAPIKeys int64 `json:"active_api_keys"`
@@ -341,6 +360,8 @@ type AccountUsageHistory struct {
 	Cost       float64 `json:"cost"`        // 标准计费（total_cost）
 	ActualCost float64 `json:"actual_cost"` // 账号口径费用（total_cost * account_rate_multiplier）
 	UserCost   float64 `json:"user_cost"`   // 用户口径费用（actual_cost，受分组倍率影响）
+	// UpstreamErrors 当日上游错误次数；运维监控关闭时为 nil。
+	UpstreamErrors *int64 `json:"upstream_errors,omitempty"`
 }
 
 // AccountUsageSummary represents summary statistics for an account
@@ -357,7 +378,10 @@ type AccountUsageSummary struct {
 	AvgDailyRequests  float64 `json:"avg_daily_requests"`
 	AvgDailyTokens    float64 `json:"avg_daily_tokens"`
 	AvgDurationMs     float64 `json:"avg_duration_ms"`
-	Today             *struct {
+	// 上游错误次数；运维监控关闭时为 nil。
+	TotalUpstreamErrors *int64 `json:"total_upstream_errors,omitempty"`
+	TodayUpstreamErrors *int64 `json:"today_upstream_errors,omitempty"`
+	Today               *struct {
 		Date     string  `json:"date"`
 		Cost     float64 `json:"cost"`
 		UserCost float64 `json:"user_cost"`
@@ -387,4 +411,24 @@ type AccountUsageStatsResponse struct {
 	Models            []ModelStat           `json:"models"`
 	Endpoints         []EndpointStat        `json:"endpoints"`
 	UpstreamEndpoints []EndpointStat        `json:"upstream_endpoints"`
+}
+
+type PrivateRankChart struct {
+	TopPercent int   `json:"top_percent"`
+	OwnBin     int   `json:"own_bin"`
+	Bars       []int `json:"bars"`
+	Points     []int `json:"points"`
+}
+
+type PrivateUsageRank struct {
+	Chart   *PrivateRankChart `json:"chart,omitempty"`
+	GroupID int64             `json:"group_id,omitempty"`
+	Day     string            `json:"day"`
+	Rank    int               `json:"rank"`
+}
+
+// PersonalSiteRank is a published site-wide spend position, not a group entitlement.
+type PersonalSiteRank struct {
+	Day  string `json:"day"`
+	Rank int    `json:"rank"`
 }

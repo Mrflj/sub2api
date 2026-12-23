@@ -13,6 +13,7 @@ import { FeatureFlags, isFeatureFlagEnabled } from '@/utils/featureFlags'
 import { resolveSiteBillingMode } from '@/utils/siteBillingMode'
 import { lotteryAPI } from '@/api/lottery'
 import { useLotteryStore } from '@/stores/lottery'
+import { applySiteTheme, normalizeSiteTheme, useSiteTheme } from '@/composables/useSiteTheme'
 
 const router = useRouter()
 const route = useRoute()
@@ -47,6 +48,20 @@ function updateDocumentTitle() {
   })
 }
 
+// main.ts applies the site theme before mounting. Apply it again when the public
+// settings bring a different one (first fetch without injected config, or a save).
+// An unchanged theme is left alone so an admin's live preview is not overwritten;
+// the light/dark class is only reset when the site default mode itself changed.
+const { theme: appliedSiteTheme } = useSiteTheme()
+watch(
+  () => JSON.stringify(normalizeSiteTheme(appStore.cachedPublicSettings)),
+  (next) => {
+    if (next === JSON.stringify(appliedSiteTheme.value)) return
+    const theme = normalizeSiteTheme(appStore.cachedPublicSettings)
+    applySiteTheme(theme, { colorMode: theme.theme_default_mode !== appliedSiteTheme.value.theme_default_mode })
+  }
+)
+
 // Watch for site settings changes and update favicon/title
 watch(
   () => appStore.siteLogo,
@@ -78,7 +93,7 @@ watch(
 function onVisibilityChange() {
   if (document.visibilityState === 'visible' && authStore.isAuthenticated) {
     void claimLotteryInvitation()
-    announcementStore.fetchAnnouncements()
+    announcementStore.fetchAnnouncements(false, 60_000)
     supportTicketStore.refresh()
   }
 }

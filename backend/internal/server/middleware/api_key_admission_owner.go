@@ -16,11 +16,33 @@ import (
 )
 
 func nextWithAPIKeyAdmissionOwner(c *gin.Context, apiKeyService *service.APIKeyService, credential string, trustedClientIP string, key *service.APIKey, googleStyle bool) {
+	if apiKeyService != nil && key != nil && (c.Request.Method != "GET" && c.Request.Method != "HEAD" || isResponsesWebSocketRoute(c)) {
+		ctx, done, err := apiKeyService.BeginTeamRequest(c.Request.Context(), key)
+		if err != nil {
+			status, reason, message := infraerrors.Code(err), infraerrors.Reason(err), infraerrors.Message(err)
+			if status >= 500 || status == 0 {
+				status, reason, message = http.StatusServiceUnavailable, "TEAM_ADMISSION_UNAVAILABLE", "Could not confirm request funding"
+			}
+			AbortWithError(c, status, reason, message)
+			return
+		}
+		defer done()
+		c.Request = c.Request.WithContext(ctx)
+	}
 	var lookup func(context.Context, string) (*service.APIKey, error)
 	if apiKeyService != nil {
 		lookup = apiKeyService.GetByKey
 		if isResponsesWebSocketRoute(c) {
 			lookup = apiKeyService.GetByKeyUncached
+		}
+	}
+	if _, ok := c.Get("oauth.principal"); ok {
+		lookup = func(ctx context.Context, token string) (*service.APIKey, error) {
+			p, err := apiKeyService.AppOAuth.Authenticate(ctx, token)
+			if err != nil || !p.Has("inference:invoke") {
+				return nil, service.ErrAPIKeyNotFound
+			}
+			return p.Key, nil
 		}
 	}
 	if apiKeyService != nil && lookup != nil && len(key.ConfiguredGroupIDs()) > 1 && key.GroupID != nil {
@@ -33,13 +55,27 @@ func nextWithAPIKeyAdmissionOwner(c *gin.Context, apiKeyService *service.APIKeyS
 			return apiKeyService.PinAPIKeyGroup(ctx, latest, groupID)
 		}
 	}
+	requestCtx := c.Request.Context()
 	nextWithAPIKeyAdmissionLookup(c, lookup, credential, trustedClientIP, key, googleStyle)
+	// Reconsider failed sessions on their next request; never move a request
+	// after admission/output or reinterpret a live WS connection's history.
+	if requestCtx.Err() == nil {
+		_, streamFailed := service.GetOpsStreamError(c)
+		if c.Writer.Status() >= 500 || c.Writer.Status() == 429 || streamFailed {
+			if value, ok := c.Get("api_key.group_route_request"); ok {
+				if request, ok := value.(*service.GroupRouteRequest); ok {
+					request.ForgetOnFailure(requestCtx)
+				}
+			}
+		}
+	}
 }
 
 // A regional lookup uses the authenticated local stream directly. Sharing the
 // owner/revalidation lifecycle preserves revocation and key-slot cancellation
 // without introducing the primary-backed API Key middleware.
 func nextWithAPIKeyAdmissionLookup(c *gin.Context, lookup func(context.Context, string) (*service.APIKey, error), credential string, trustedClientIP string, key *service.APIKey, googleStyle bool) {
+	c.Request = c.Request.WithContext(service.WithAPIKeyGroupConstraint(c.Request.Context(), key))
 	var writer *apiKeyAdmissionWriter
 	// A WS connection outlives one capacity decision: install the revalidator
 	// (and its lightweight control owner) even when the handshake key is
@@ -98,7 +134,7 @@ func newAPIKeyAuthRevalidator(lookup func(context.Context, string) (*service.API
 		if latest.Status == service.StatusAPIKeyExpired || latest.IsExpired() {
 			return 0, service.NewAPIKeyQueueAuthRejected(service.ErrAPIKeyExpired)
 		}
-		if latest.Status == service.StatusAPIKeyQuotaExhausted || latest.IsQuotaExhausted() {
+		if _, paid := ctx.Value(prepaidVideoRead{}).(*service.VideoPrecharge); !paid && (latest.Status == service.StatusAPIKeyQuotaExhausted || latest.IsQuotaExhausted()) {
 			return 0, service.NewAPIKeyQueueAuthRejected(service.ErrAPIKeyQuotaExhausted)
 		}
 		if latest.User == nil || !latest.User.IsActive() {
@@ -165,6 +201,8 @@ type apiKeyQueueInitialIdentity struct {
 	forcedReasoning    string
 	contextTokenLimit  int
 	allowLongContext   bool
+	primaryOnlyGroupID int64
+	allowedAccountIDs  []int64
 }
 
 func captureAPIKeyQueueIdentity(initial *service.APIKey) apiKeyQueueInitialIdentity {
@@ -173,6 +211,8 @@ func captureAPIKeyQueueIdentity(initial *service.APIKey) apiKeyQueueInitialIdent
 		return identity
 	}
 	identity.keyID = initial.ID
+	identity.primaryOnlyGroupID = initial.PrimaryOnlyGroupID()
+	identity.allowedAccountIDs = slices.Clone(initial.AllowedAccountIDs)
 	identity.userID = initial.UserID
 	identity.modelMapping = maps.Clone(initial.ModelMapping)
 	identity.forcedReasoning = initial.ReasoningEffort
@@ -200,6 +240,9 @@ func captureAPIKeyQueueIdentity(initial *service.APIKey) apiKeyQueueInitialIdent
 // identity. A WS session opened before enforcement must re-enter admission.
 func apiKeyQueueCoreIdentityChanged(initial apiKeyQueueInitialIdentity, latest *service.APIKey) bool {
 	if latest == nil {
+		return true
+	}
+	if initial.primaryOnlyGroupID != latest.PrimaryOnlyGroupID() || !slices.Equal(initial.allowedAccountIDs, latest.AllowedAccountIDs) {
 		return true
 	}
 	// A queued request or persistent socket has already resolved its route

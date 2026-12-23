@@ -105,6 +105,20 @@ function findModelRow(wrapper: ReturnType<typeof mountSelector>, modelId: string
 }
 
 describe('ModelWhitelistSelector', () => {
+  it.each(['new_api', 'sub2api'] as const)('fetches %s gateway preview into an editable whitelist and preserves live aliases', async (kind) => {
+    syncUpstreamModelsPreview.mockResolvedValue({ models: ['live', 'new'], discovery_source: 'upstream' })
+    const credentials = { platform: 'gateway', type: 'gateway', upstream_kind: kind,
+      account_id: 46, api_key: '', base_url: 'https://draft.example', proxy_id: 7 }
+    const wrapper = mountSelector({ platform: 'gateway', modelValue: ['old'],
+      modelMappings: [{ from: 'public', to: 'live' }], syncCredentials: credentials })
+    await syncButton(wrapper).trigger('click')
+    await flushPromises()
+    expect(syncUpstreamModelsPreview).toHaveBeenCalledWith(credentials)
+    expect(syncUpstreamModels).not.toHaveBeenCalled()
+    expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual([['live', 'new']])
+    expect(wrapper.emitted('update:modelMappings')?.at(-1)).toEqual([[{ from: 'public', to: 'live' }]])
+  })
+
   beforeEach(() => {
     copyToClipboard.mockClear()
     showError.mockReset()
@@ -119,7 +133,7 @@ describe('ModelWhitelistSelector', () => {
     resetPlatformCatalog()
   })
 
-  it.each(['anthropic', 'openai', 'gemini', 'antigravity', 'grok', 'kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go', 'command_code', 'cline', 'mistral'])(
+  it.each(['gateway', 'anthropic', 'openai', 'gemini', 'antigravity', 'grok', 'kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go', 'command_code', 'cline', 'mistral'])(
     'supports upstream sync for %s saved accounts and creation previews',
     (platform) => {
       const wrappers = [
@@ -671,6 +685,21 @@ describe('ModelWhitelistSelector', () => {
     expect(syncUpstreamModels).toHaveBeenCalledWith(46)
     expect(wrapper.emitted('update:modelValue')).toEqual([[['grok-4.7']]])
     expect(wrapper.emitted('upstream-sync-finished')).toEqual([[]])
+    wrapper.unmount()
+  })
+
+  it('does not overwrite a whitelist edited while discovery is pending', async () => {
+    const pending = deferred<any>()
+    syncUpstreamModels.mockReturnValue(pending.promise)
+    const wrapper = mountSelector({ platform: 'openai', accountId: 1, modelValue: ['old'] })
+    const sync = wrapper.vm.syncUpstreamModels()
+    await wrapper.setProps({ modelValue: ['manual-choice'], modelMappings: [{ from: 'alias', to: 'manual-choice' }] })
+    pending.resolve({ models: ['upstream-new'], discovery_source: 'upstream' })
+    await sync
+    await flushPromises()
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    expect(wrapper.emitted('update:modelMappings')).toBeUndefined()
+    expect(wrapper.vm.isSyncingUpstream).toBe(false)
     wrapper.unmount()
   })
 

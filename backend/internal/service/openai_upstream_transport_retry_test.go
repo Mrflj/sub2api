@@ -36,8 +36,8 @@ func TestHandleOpenAIUpstreamTransportError_ConfiguredPoolRetry(t *testing.T) {
 		{name: "default_statuses", err: eof, pool: true},
 		{name: "empty_statuses", err: eof, pool: true, codes: []any{}},
 		{name: "502_not_configured", err: eof, pool: true, codes: []any{float64(503)}},
-		{name: "expired_proxy", err: errors.New("username/password authentication failed"), pool: true, codes: []any{float64(502)}, persistent: true},
-		{name: "dns_not_found", err: errors.New("no such host"), pool: true, codes: []any{float64(502)}, persistent: true},
+		{name: "expired_proxy", err: errors.New("username/password authentication failed"), pool: true, codes: []any{float64(502)}, persistent: true, wantRetry: true},
+		{name: "dns_not_found", err: errors.New("no such host"), pool: true, codes: []any{float64(502)}, persistent: true, wantRetry: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			for _, passthrough := range []bool{false, true} {
@@ -76,8 +76,8 @@ func TestHandleOpenAIUpstreamTransportError_ConfiguredPoolRetry(t *testing.T) {
 				require.ErrorAs(t, err, &failover)
 				require.Equal(t, http.StatusBadGateway, failover.StatusCode)
 				require.Equal(t, tt.wantRetry, failover.RetryableOnSameAccount)
-				require.Equal(t, tt.persistent, svc.isOpenAIAccountRuntimeBlocked(account))
-				if tt.persistent {
+				require.Equal(t, tt.persistent && !tt.pool, svc.isOpenAIAccountRuntimeBlocked(account))
+				if tt.persistent && !tt.pool {
 					require.Len(t, repo.tempUnschedCalls, 1)
 				} else {
 					require.Empty(t, repo.tempUnschedCalls)

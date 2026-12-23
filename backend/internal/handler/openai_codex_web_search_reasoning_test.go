@@ -14,6 +14,7 @@ import (
 func TestCodexModelsReasoningUsesNormalMappedAccountInsteadOfSearchOnlyAccount(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	const groupID int64 = 93
+	wantEfforts := []string{"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
 	newAccount := func(id int64, mode, target string, levels []string) service.Account {
 		a := service.Account{
 			ID: id, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
@@ -58,7 +59,7 @@ func TestCodexModelsReasoningUsesNormalMappedAccountInsteadOfSearchOnlyAccount(t
 		for _, level := range envelope.Models[0].Levels {
 			efforts = append(efforts, level.Effort)
 		}
-		require.Equal(t, []string{"low", "high"}, efforts)
+		require.Equal(t, wantEfforts, efforts)
 		etag := response.Header().Get("ETag")
 		require.NotEmpty(t, etag)
 		if firstETag == "" {

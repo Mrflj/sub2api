@@ -1,4 +1,4 @@
-import type { MonitorV3CategoryStatus, MonitorV3CellStatus, MonitorV3Status } from '@/api/channelMonitorV3'
+import type { MonitorV3CategoryStatus, MonitorV3CellStatus, MonitorV3ComponentStatus, MonitorV3Status } from '@/api/channelMonitorV3'
 
 /** Cell and dot colors sampled to match the status-page reference. */
 export const MONITOR_V3_COLORS: Record<MonitorV3Status | MonitorV3CellStatus, string> = {
@@ -10,6 +10,10 @@ export const MONITOR_V3_COLORS: Record<MonitorV3Status | MonitorV3CellStatus, st
 }
 
 export const MONITOR_V3_EMPTY_CELL = 'bg-gray-200 dark:bg-dark-600'
+
+export function componentModels(component: { models?: string[]; model?: string }): string[] {
+  return component.models ?? (component.model ? [component.model] : [])
+}
 
 /** 97.4612 → "97.46%", 88.597 → "88.6%", null → "—". */
 export function formatMonitorV3Availability(value: number | null | undefined): string {
@@ -74,6 +78,22 @@ export function monitorV3CategoryLayout(categories: MonitorV3CategoryStatus[]) {
     category,
     fullWidth: index === categories.length - 1 && categories.length % 2 === 1,
   }))
+}
+
+/** Sorts channel groups by their configured-range availability, keeping unknown values last and ties stable. */
+export function sortMonitorV3ComponentsByAvailability(components: MonitorV3ComponentStatus[]): MonitorV3ComponentStatus[] {
+  return components
+    .map((component, index) => ({ component, index }))
+    .sort((a, b) => {
+      const aValue = a.component.availability
+      const bValue = b.component.availability
+      const aUnknown = aValue == null || !Number.isFinite(aValue)
+      const bUnknown = bValue == null || !Number.isFinite(bValue)
+      if (aUnknown !== bUnknown) return aUnknown ? 1 : -1
+      if (!aUnknown && !bUnknown && aValue !== bValue) return Number(bValue) - Number(aValue)
+      return a.index - b.index
+    })
+    .map(({ component }) => component)
 }
 
 /** 0.98234 → "98.23%". */

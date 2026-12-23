@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -300,6 +301,8 @@ func defaultModelsListCandidateIDs(platform string) []string {
 		return DefaultOpenCodeGoModelIDs()
 	case PlatformTypeSafe:
 		return []string{typesafe.JevLatestModel}
+	case PlatformOllamaCloud:
+		return DefaultOllamaCloudModelIDs()
 	case PlatformComposite:
 		return compositeDefaultModelsListCandidateIDs()
 	default:
@@ -370,6 +373,8 @@ func sanitizeGroupOpenAIFast(group *Group) {
 		if group != nil {
 			group.ForceOpenAIFast = false
 			group.ForceOpenAIUltrafast = false
+			group.ForceOpenAIUltrafastOAuthOnly = false
+			group.ForceOpenAIFastOAuthOnly = false
 			group.FreeOpenAIFast = false
 			group.FreeOpenAIUltrafast = false
 		}
@@ -626,6 +631,7 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		AudioTTSPricePerMillionChars:    audioTTSPricePerMillionChars,
 		AudioSTTPricePerHour:            audioSTTPricePerHour,
 		ClaudeCodeOnly:                  input.ClaudeCodeOnly,
+		IgnoreClientSystemPrompt:        input.IgnoreClientSystemPrompt,
 		StreamOnly:                      input.StreamOnly,
 		CodexCLIOnly:                    input.CodexCLIOnly,
 		BlockSubagents:                  input.BlockSubagents,
@@ -638,6 +644,8 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		AllowLive:                       input.AllowLive,
 		ForceOpenAIFast:                 input.ForceOpenAIFast,
 		ForceOpenAIUltrafast:            input.ForceOpenAIUltrafast,
+		ForceOpenAIUltrafastOAuthOnly:   input.ForceOpenAIUltrafastOAuthOnly,
+		ForceOpenAIFastOAuthOnly:        input.ForceOpenAIFastOAuthOnly,
 		FreeOpenAIFast:                  input.FreeOpenAIFast,
 		FreeOpenAIUltrafast:             input.FreeOpenAIUltrafast,
 		RequireOAuthOnly:                input.RequireOAuthOnly,
@@ -652,6 +660,9 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		MaxReasoningEffort:          maxReasoningEffort,
 		MaxReasoningEffortOverLimit: maxReasoningEffortOverLimit,
 		ReasoningEffortMappings:     reasoningEffortMappings,
+	}
+	if group.Platform != PlatformOpenAI && group.Platform != PlatformAnthropic {
+		group.IgnoreClientSystemPrompt = false
 	}
 	sanitizeGroupMessagesDispatchFields(group)
 	sanitizeGroupOpenAIFast(group)
@@ -979,6 +990,9 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	if input.ClaudeCodeOnly != nil {
 		group.ClaudeCodeOnly = *input.ClaudeCodeOnly
 	}
+	if input.IgnoreClientSystemPrompt != nil {
+		group.IgnoreClientSystemPrompt = *input.IgnoreClientSystemPrompt
+	}
 	if input.StreamOnly != nil {
 		group.StreamOnly = *input.StreamOnly
 	}
@@ -1044,6 +1058,12 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	if input.ForceOpenAIUltrafast != nil {
 		group.ForceOpenAIUltrafast = *input.ForceOpenAIUltrafast
 	}
+	if input.ForceOpenAIUltrafastOAuthOnly != nil {
+		group.ForceOpenAIUltrafastOAuthOnly = *input.ForceOpenAIUltrafastOAuthOnly
+	}
+	if input.ForceOpenAIFastOAuthOnly != nil {
+		group.ForceOpenAIFastOAuthOnly = *input.ForceOpenAIFastOAuthOnly
+	}
 	if input.FreeOpenAIFast != nil {
 		group.FreeOpenAIFast = *input.FreeOpenAIFast
 	}
@@ -1106,6 +1126,9 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 			return nil, infraerrors.Newf(http.StatusBadRequest, "INVALID_REASONING_EFFORT_MAPPING", "%v", err)
 		}
 		group.ReasoningEffortMappings = reasoningEffortMappings
+	}
+	if group.Platform != PlatformOpenAI && group.Platform != PlatformAnthropic {
+		group.IgnoreClientSystemPrompt = false
 	}
 	sanitizeGroupMessagesDispatchFields(group)
 	sanitizeGroupOpenAIFast(group)
@@ -1224,6 +1247,9 @@ func normalizeGroupModelPricing(platform string, pricing []ChannelModelPricing) 
 		if strings.TrimSpace(out[i].Platform) == "" {
 			out[i].Platform = platform
 		}
+		if err := validateImageMinimumCharge(platform, out[i]); err != nil {
+			return nil, infraerrors.BadRequest("INVALID_IMAGE_MINIMUM_CHARGE", err.Error())
+		}
 		for j := range out[i].Models {
 			out[i].Models[j] = strings.TrimSpace(out[i].Models[j])
 		}
@@ -1231,7 +1257,10 @@ func normalizeGroupModelPricing(platform string, pricing []ChannelModelPricing) 
 			return nil, infraerrors.New(http.StatusBadRequest, "GROUP_MODEL_PRICING_MODELS_REQUIRED", "group model pricing entry requires at least one model")
 		}
 	}
-	if err := validatePricingEntries(out); err != nil {
+	if err := validatePricingModelPatterns(out, platform); err != nil {
+		return nil, err
+	}
+	if err := validatePricingEntryFields(out); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -1461,9 +1490,26 @@ func (s *adminServiceImpl) AdminUpdateAPIKeySettings(ctx context.Context, keyID 
 	}
 
 	groupID := input.GroupID
-	fields := APIKeyUpdateFields{GroupID: groupID != nil, ModelMapping: input.ModelMapping != nil, ReasoningEffort: input.ReasoningEffort != nil, AllowLongContext: input.AllowLongContext != nil, ContextTokenLimit: input.ContextTokenLimit != nil, RateLimitUsage: input.ResetRateLimitUsage}
+	if strings.HasPrefix(apiKey.Key, "app:") && groupID != nil {
+		return nil, ErrInsufficientPerms
+	}
+	fields := APIKeyUpdateFields{
+		GroupID:           groupID != nil,
+		AllowedAccountIDs: input.AllowedAccountIDs != nil,
+		ModelMapping:      input.ModelMapping != nil,
+		ReasoningEffort:   input.ReasoningEffort != nil,
+		AllowLongContext:  input.AllowLongContext != nil,
+		ContextTokenLimit: input.ContextTokenLimit != nil,
+		RateLimitUsage:    input.ResetRateLimitUsage,
+	}
 	if fields.IsEmpty() {
 		return &AdminUpdateAPIKeyGroupIDResult{APIKey: apiKey}, nil
+	}
+	if input.AllowedAccountIDs != nil {
+		if err := s.validateNewAPIKeyAccounts(ctx, apiKey.AllowedAccountIDs, *input.AllowedAccountIDs); err != nil {
+			return nil, err
+		}
+		apiKey.AllowedAccountIDs = slices.Clone(*input.AllowedAccountIDs)
 	}
 	if input.ModelMapping != nil {
 		apiKey.ModelMapping = make(map[string]string, len(*input.ModelMapping))
@@ -1516,9 +1562,18 @@ func (s *adminServiceImpl) AdminUpdateAPIKeySettings(ctx context.Context, keyID 
 			}
 		}
 
+		if apiKey.GroupID != nil && *apiKey.GroupID == *groupID {
+			fields.GroupID = false
+		}
 		gid := *groupID
+		ids := []int64{gid}
+		for _, saved := range apiKey.ConfiguredGroupIDs() {
+			if (apiKey.GroupID == nil || saved != *apiKey.GroupID) && saved != gid {
+				ids = append(ids, saved)
+			}
+		}
 		apiKey.GroupID = &gid
-		apiKey.GroupIDs = []int64{gid}
+		apiKey.GroupIDs = ids
 		apiKey.Group = group
 
 		// 专属标准分组：使用事务保证「添加分组权限」与「更新 API Key」的原子性

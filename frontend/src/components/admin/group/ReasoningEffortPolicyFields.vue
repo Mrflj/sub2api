@@ -247,7 +247,11 @@ const reasoningEffortOptions = computed(() =>
   reasoningEffortOptionsForPlatform(props.platform),
 );
 const reasoningEffortSourceOptions = computed(() =>
-  reasoningEffortSourceOptionsForPlatform(props.platform),
+  reasoningEffortSourceOptionsForPlatform(props.platform).map((option) =>
+    option.value === "disabled"
+      ? { ...option, label: t("admin.groups.form.reasoningEffortDisabledSource") }
+      : option,
+  ),
 );
 const reasoningEffortTargetOptions = computed(() =>
   reasoningEffortTargetOptionsForPlatform(props.platform).map((option) =>

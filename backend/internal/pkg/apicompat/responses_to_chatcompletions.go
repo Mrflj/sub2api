@@ -31,20 +31,30 @@ func ResponsesToChatCompletions(resp *ResponsesResponse, model string) *ChatComp
 		ServiceTier: resp.ServiceTier,
 	}
 
-	var contentText string
-	var refusalText string
-	var reasoningText string
+	var contentParts, refusalParts, reasoningParts []string
 	var toolCalls []ChatToolCall
+	var annotations []ChatAnnotation
+	textRuneOffset := 0
 
 	for _, item := range resp.Output {
 		switch item.Type {
 		case "message":
 			for _, part := range item.Content {
 				switch {
-				case part.Type == "output_text" && part.Text != "":
-					contentText += part.Text
+				case part.Type == "output_text":
+					if len(part.Annotations) > 0 {
+						for _, ann := range part.Annotations {
+							if chatAnn, ok := responsesAnnotationToChat(ann, textRuneOffset); ok {
+								annotations = append(annotations, chatAnn)
+							}
+						}
+					}
+					if part.Text != "" {
+						contentParts = append(contentParts, part.Text)
+						textRuneOffset += len([]rune(part.Text))
+					}
 				case part.Type == "refusal" && part.Refusal != "":
-					refusalText += part.Refusal
+					refusalParts = append(refusalParts, part.Refusal)
 				}
 			}
 		case "function_call":
@@ -56,23 +66,44 @@ func ResponsesToChatCompletions(resp *ResponsesResponse, model string) *ChatComp
 					Arguments: item.Arguments,
 				},
 			})
+		case "custom_tool_call":
+			if !resp.RenderCustomToolCalls || (resp.XAIServerSideSearch && IsServerSideSearchCall(item.Type, item.CallID)) {
+				continue
+			}
+			toolCalls = append(toolCalls, ChatToolCall{
+				ID:   item.CallID,
+				Type: "function",
+				Function: ChatFunctionCall{
+					Name:      item.Name,
+					Arguments: item.Input,
+				},
+			})
 		case "reasoning":
-			reasoningText += responsesReasoningText(item)
+			if text := responsesReasoningText(item); text != "" {
+				reasoningParts = append(reasoningParts, text)
+			}
 		case "web_search_call":
 			// silently consumed — results already incorporated into text output
 		}
 	}
 
-	msg := ChatMessage{Role: "assistant", Refusal: refusalText}
+	msg := ChatMessage{
+		Role:             "assistant",
+		Refusal:          strings.Join(refusalParts, ""),
+		ReasoningContent: strings.Join(reasoningParts, ""),
+	}
 	if len(toolCalls) > 0 {
 		msg.ToolCalls = toolCalls
 	}
-	if contentText != "" {
-		raw, _ := json.Marshal(contentText)
-		msg.Content = raw
+	if len(annotations) > 0 {
+		msg.Annotations = annotations
 	}
-	if reasoningText != "" {
-		msg.ReasoningContent = reasoningText
+	if len(contentParts) > 0 {
+		raw, _ := json.Marshal(strings.Join(contentParts, ""))
+		msg.Content = raw
+	} else {
+		// Emit an explicit null for a buffered assistant message with no text.
+		msg.Content = json.RawMessage("null")
 	}
 
 	finishReason := responsesStatusToChatFinishReason(resp.Status, resp.IncompleteDetails, toolCalls)
@@ -155,6 +186,8 @@ func ResponsesEventToChatChunks(evt *ResponsesStreamEvent, state *ResponsesEvent
 		return resToChatHandleCreated(evt, state)
 	case "response.output_text.delta":
 		return resToChatHandleTextDelta(evt, state)
+	case "response.output_text.annotation.added":
+		return resToChatHandleTextAnnotationAdded(evt, state)
 	case "response.refusal.delta":
 		return resToChatHandleRefusalDelta(evt, state)
 	case "response.output_item.added":
@@ -254,6 +287,40 @@ func resToChatHandleTextDelta(evt *ResponsesStreamEvent, state *ResponsesEventTo
 	state.SawText = true
 	content := evt.Delta
 	return []ChatCompletionsChunk{makeChatDeltaChunk(state, ChatDelta{Content: &content})}
+}
+
+func resToChatHandleTextAnnotationAdded(evt *ResponsesStreamEvent, state *ResponsesEventToChatState) []ChatCompletionsChunk {
+	if evt == nil || evt.Annotation == nil {
+		return nil
+	}
+	chatAnn, ok := responsesAnnotationToChat(*evt.Annotation, 0)
+	if !ok {
+		return nil
+	}
+	return []ChatCompletionsChunk{makeChatDeltaChunk(state, ChatDelta{
+		Annotations: []ChatAnnotation{chatAnn},
+	})}
+}
+
+func responsesAnnotationToChat(ann ResponsesAnnotation, runeOffset int) (ChatAnnotation, bool) {
+	if ann.Type != "url_citation" || strings.TrimSpace(ann.URL) == "" {
+		return ChatAnnotation{}, false
+	}
+	startIdx := ann.StartIndex
+	endIdx := ann.EndIndex
+	if runeOffset > 0 && (startIdx > 0 || endIdx > 0) {
+		startIdx += runeOffset
+		endIdx += runeOffset
+	}
+	return ChatAnnotation{
+		Type: "url_citation",
+		URLCitation: &ChatURLCitation{
+			URL:        ann.URL,
+			Title:      ann.Title,
+			StartIndex: startIdx,
+			EndIndex:   endIdx,
+		},
+	}, true
 }
 
 func resToChatHandleRefusalDelta(evt *ResponsesStreamEvent, state *ResponsesEventToChatState) []ChatCompletionsChunk {
@@ -520,6 +587,9 @@ type bufferedFuncCall struct {
 // so that non-streaming handlers can reconstruct output when the terminal event
 // (response.completed / response.done) carries an empty output array.
 type BufferedResponseAccumulator struct {
+	// tool_search_call items arrive complete on output_item.done.
+	toolSearchCalls []ResponsesOutput
+
 	text                 strings.Builder
 	refusal              strings.Builder
 	reasoning            strings.Builder
@@ -583,6 +653,10 @@ func (a *BufferedResponseAccumulator) ProcessEvent(event *ResponsesStreamEvent) 
 				_, _ = a.funcCalls[idx].Args.WriteString(completed)
 			}
 		}
+	case "response.output_item.done":
+		if event.Item != nil && event.Item.Type == "tool_search_call" {
+			a.toolSearchCalls = append(a.toolSearchCalls, *event.Item)
+		}
 	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
 		if event.Delta != "" {
 			_, _ = a.reasoning.WriteString(event.Delta)
@@ -592,7 +666,7 @@ func (a *BufferedResponseAccumulator) ProcessEvent(event *ResponsesStreamEvent) 
 
 // HasContent reports whether any content has been accumulated.
 func (a *BufferedResponseAccumulator) HasContent() bool {
-	return a.text.Len() > 0 || a.refusal.Len() > 0 || len(a.funcCalls) > 0 || a.reasoning.Len() > 0
+	return a.text.Len() > 0 || a.refusal.Len() > 0 || len(a.funcCalls) > 0 || len(a.toolSearchCalls) > 0 || a.reasoning.Len() > 0
 }
 
 // BuildOutput constructs a []ResponsesOutput from the accumulated delta
@@ -647,6 +721,7 @@ func (a *BufferedResponseAccumulator) BuildOutput() []ResponsesOutput {
 			Arguments:             a.funcCalls[i].Args.String(),
 		})
 	}
+	out = append(out, a.toolSearchCalls...)
 
 	return out
 }
@@ -658,6 +733,8 @@ func (a *BufferedResponseAccumulator) SupplementResponseOutput(resp *ResponsesRe
 	if resp == nil {
 		return
 	}
+	resp.RenderCustomToolCalls = true
+	resp.XAIServerSideSearch = a.XAIServerSideSearch
 	if len(resp.Output) == 0 {
 		if a.HasContent() {
 			resp.Output = a.BuildOutput()

@@ -157,7 +157,7 @@ func TestRegionalUnlimitedUserTracksWithoutAdmissionBudget(t *testing.T) {
 			expectLoadRead := func() {
 				columns := []string{"lease_id", "version", "identity", "state", "user_id", "source", "fresh"}
 				mock.ExpectQuery("FROM regional_live_handoffs").WillReturnRows(sqlmock.NewRows(columns))
-				mock.ExpectQuery("SELECT .* FROM regional_.*").WillReturnRows(sqlmock.NewRows([]string{"used"}).AddRow(2))
+				mock.ExpectQuery("SELECT .* FROM regional_.*").WillReturnRows(sqlmock.NewRows([]string{"resource_id", "used"}).AddRow(42, 2))
 				mock.ExpectQuery("FROM regional_live_handoffs").WillReturnRows(sqlmock.NewRows(columns))
 			}
 			expectLoadRead()

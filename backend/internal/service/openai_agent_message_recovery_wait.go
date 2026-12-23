@@ -49,6 +49,12 @@ func (s *defaultOpenAIAccountScheduler) checkOpenAIAgentRecoveryCooldown(ctx con
 	if account.OverloadUntil != nil && account.OverloadUntil.After(now) && account.OverloadUntil.After(retryAt) {
 		retryAt, reason = *account.OverloadUntil, "owner_overloaded"
 	}
+	// A transient upstream failure can park just this account and mapped model
+	// without setting either of the persisted account-level deadlines.
+	model := canonicalOpenAIAccountSchedulingModel(account, req.RequestedModel)
+	if until := s.service.getOpenAIAccountModelTransientState().blockedUntil(account.ID, model, now); until.After(retryAt) {
+		retryAt, reason = until, "owner_overloaded"
+	}
 	pausedWSOwner := !account.Schedulable && req.RequiredTransport == OpenAIUpstreamTransportResponsesWebsocketV2Ingress
 	if retryAt.IsZero() && !pausedWSOwner {
 		return nil
@@ -73,7 +79,7 @@ func (s *defaultOpenAIAccountScheduler) checkOpenAIAgentRecoveryCooldown(ctx con
 		rejection = "managed_connection_route"
 	case !account.IsOpenAI():
 		rejection = "platform_mismatch"
-	case !s.service.openAIAccountMatchesSchedulingGroup(account, req.GroupID):
+	case !s.service.openAIAccountMatchesRequestGroup(ctx, account, req.GroupID):
 		rejection = "group_mismatch"
 	case req.RequirePrivacySet && !account.IsPrivacySet():
 		rejection = "privacy_not_set"

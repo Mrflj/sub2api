@@ -487,7 +487,7 @@ func (r *usageLogRepository) getModelStatsWithFiltersBySource(ctx context.Contex
 			COALESCE(SUM(input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens), 0) as total_tokens,
 			COALESCE(SUM(total_cost), 0) as cost,
 			COALESCE(SUM(actual_cost), 0) as actual_cost,
-			COALESCE(SUM(COALESCE(account_stats_cost, total_cost) * COALESCE(account_rate_multiplier, 1)), 0) as account_cost
+			COALESCE(SUM(COALESCE(account_stats_cost, usage_free_tier_quote(customer_cost_details, rate_multiplier), total_cost) * COALESCE(account_rate_multiplier, 1)), 0) as account_cost
 		FROM usage_logs
 		WHERE created_at >= $1 AND created_at < $2
 	`, modelExpr)
@@ -569,7 +569,7 @@ func (r *usageLogRepository) getGroupStatsWithFilters(ctx context.Context, start
 			COALESCE(SUM(ul.input_tokens + ul.output_tokens + ul.cache_creation_tokens + ul.cache_read_tokens), 0) as total_tokens,
 			COALESCE(SUM(ul.total_cost), 0) as cost,
 			COALESCE(SUM(ul.actual_cost), 0) as actual_cost,
-			COALESCE(SUM(COALESCE(ul.account_stats_cost, ul.total_cost) * COALESCE(ul.account_rate_multiplier, 1)), 0) as account_cost
+			COALESCE(SUM(COALESCE(ul.account_stats_cost, usage_free_tier_quote(ul.customer_cost_details, ul.rate_multiplier), ul.total_cost) * COALESCE(ul.account_rate_multiplier, 1)), 0) as account_cost
 		FROM usage_logs ul
 		LEFT JOIN groups g ON g.id = ul.group_id
 		WHERE ul.created_at >= $1 AND ul.created_at < $2
@@ -659,7 +659,7 @@ func (r *usageLogRepository) GetUserBreakdownStats(ctx context.Context, startTim
 			COALESCE(SUM(ul.input_tokens + ul.output_tokens + ul.cache_creation_tokens + ul.cache_read_tokens), 0) as total_tokens,
 			COALESCE(SUM(ul.total_cost), 0) as cost,
 			COALESCE(SUM(ul.actual_cost), 0) as actual_cost,
-			COALESCE(SUM(COALESCE(ul.account_stats_cost, ul.total_cost) * COALESCE(ul.account_rate_multiplier, 1)), 0) as account_cost
+			COALESCE(SUM(COALESCE(ul.account_stats_cost, usage_free_tier_quote(ul.customer_cost_details, ul.rate_multiplier), ul.total_cost) * COALESCE(ul.account_rate_multiplier, 1)), 0) as account_cost
 		FROM usage_logs ul
 		LEFT JOIN users u ON u.id = ul.user_id
 		WHERE ul.created_at >= $1 AND ul.created_at < $2
@@ -756,6 +756,52 @@ func (r *usageLogRepository) GetUserBreakdownStats(ctx context.Context, startTim
 // GetAllGroupUsageSummary 返回所有分组在服务端配置时区内的今日、昨日与当前保留记录累计金额。
 func (r *usageLogRepository) GetAllGroupUsageSummary(ctx context.Context, todayStart time.Time) ([]usagestats.GroupUsageSummary, error) {
 	return r.getAllGroupUsageSummaryFromRollups(ctx, todayStart)
+}
+
+func (r *usageLogRepository) GetGroupCacheUsageSummary(ctx context.Context, since24h, since7d time.Time) ([]usagestats.GroupCacheUsageSummary, error) {
+	// Use one resolution per window. Cumulative means retained daily rollups.
+	// No anonymous request should scan the raw usage log.
+	query := `SELECT m.group_id,
+		SUM(CASE WHEN m.bucket_seconds=300 THEN m.input_tokens ELSE 0 END),
+		SUM(CASE WHEN m.bucket_seconds=300 THEN m.cache_creation_tokens ELSE 0 END),
+		SUM(CASE WHEN m.bucket_seconds=300 THEN m.cache_read_tokens ELSE 0 END),
+		SUM(CASE WHEN m.bucket_seconds=3600 THEN m.input_tokens ELSE 0 END),
+		SUM(CASE WHEN m.bucket_seconds=3600 THEN m.cache_creation_tokens ELSE 0 END),
+		SUM(CASE WHEN m.bucket_seconds=3600 THEN m.cache_read_tokens ELSE 0 END),
+		SUM(CASE WHEN m.bucket_seconds=86400 THEN m.input_tokens ELSE 0 END),
+		SUM(CASE WHEN m.bucket_seconds=86400 THEN m.cache_creation_tokens ELSE 0 END),
+		SUM(CASE WHEN m.bucket_seconds=86400 THEN m.cache_read_tokens ELSE 0 END)
+		FROM channel_monitor_v2_metrics_rollup m
+		JOIN groups g ON g.id=m.group_id AND g.deleted_at IS NULL AND g.status='active' AND NOT g.is_exclusive
+		WHERE (m.bucket_seconds=300 AND m.bucket_start >= $1)
+			OR (m.bucket_seconds=3600 AND m.bucket_start >= $2)
+			OR m.bucket_seconds=86400
+		GROUP BY m.group_id`
+	rows, err := r.sql.QueryContext(ctx, query, since24h, since7d)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var results []usagestats.GroupCacheUsageSummary
+	for rows.Next() {
+		var row usagestats.GroupCacheUsageSummary
+		if err := rows.Scan(&row.GroupID, &row.Last24h.InputTokens, &row.Last24h.CacheCreationTokens, &row.Last24h.CacheReadTokens, &row.Last7d.InputTokens, &row.Last7d.CacheCreationTokens, &row.Last7d.CacheReadTokens, &row.Total.InputTokens, &row.Total.CacheCreationTokens, &row.Total.CacheReadTokens); err != nil {
+			return nil, err
+		}
+		row.Last24h.CacheHitRate = cacheHitRate(row.Last24h.InputTokens, row.Last24h.CacheCreationTokens, row.Last24h.CacheReadTokens)
+		row.Last7d.CacheHitRate = cacheHitRate(row.Last7d.InputTokens, row.Last7d.CacheCreationTokens, row.Last7d.CacheReadTokens)
+		row.Total.CacheHitRate = cacheHitRate(row.Total.InputTokens, row.Total.CacheCreationTokens, row.Total.CacheReadTokens)
+		results = append(results, row)
+	}
+	return results, rows.Err()
+}
+
+func cacheHitRate(inputTokens, cacheCreationTokens, cacheReadTokens int64) float64 {
+	total := inputTokens + cacheCreationTokens + cacheReadTokens
+	if total <= 0 || cacheReadTokens <= 0 {
+		return 0
+	}
+	return float64(cacheReadTokens) / float64(total) * 100
 }
 
 // resolveModelDimensionExpression maps model source type to a safe SQL expression.

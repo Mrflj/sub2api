@@ -52,9 +52,11 @@ func SkipAudit(c *gin.Context) {
 // scalar, non-secret operation summaries. Request bodies and arbitrary maps
 // are never accepted through this channel.
 var auditExtraAllowedKeys = map[string]struct{}{
+	"admin_key_id": {}, "full_access": {}, "full_access_before": {},
 	"source": {}, "target_channel_id": {}, "reason_code": {}, "readback": {}, "remaining_count": {}, "target_user_id": {},
 	"anonymous_api_enabled": {},
 	"result":                {}, "error_code": {}, "enabled": {}, "blocking_enabled": {},
+	"mcp_grant_id": {}, "mcp_tool": {},
 	"config_version": {}, "endpoint_count": {}, "scanner_count": {},
 	"all_groups": {}, "group_count": {}, "guard_endpoint_id": {},
 	"http_status": {}, "latency_ms": {}, "token_applied": {}, "retryable": {},
@@ -111,6 +113,7 @@ func truncateAuditExtraString(value string, limit int) string {
 
 // auditSensitiveReads 需要审计的敏感 GET 读取（method+FullPath → 动作名）。
 var auditSensitiveReads = map[string]string{
+	"GET /api/v1/admin/account-ops/relogin/config":                            "admin.relogin.config.read",
 	"GET /api/v1/admin/ops/ai/actions":                                        "admin.ops.ai.actions.read",
 	"GET /api/v1/admin/ops/ai/runs":                                           "admin.ops.ai.runs.read",
 	"GET /api/v1/admin/ops/ai/runs/:id":                                       "admin.ops.ai.run.read",
@@ -133,6 +136,7 @@ var auditSensitiveReads = map[string]string{
 	"GET /api/v1/admin/settings/ip-risk/anonymous-bans": "admin.ip_risk.anonymous.bans.read",
 	"GET /api/v1/admin/settings/ip-risk/bans":           "admin.ip_risk.bans.read",
 	"GET /api/v1/admin/users/:id/api-keys":              "admin.users.api_keys.read",
+	"GET /api/v1/admin/users/:id/team-deposit-review":   "admin.users.team_deposit_review.read",
 	"GET /api/v1/admin/groups/:id/api-keys":             "admin.groups.api_keys.read",
 	"GET /api/v1/admin/backups/s3-config":               "admin.backups.s3_config.read",
 	"GET /api/v1/admin/data-management/s3/config":       "admin.data_management.s3_config.read",
@@ -173,6 +177,7 @@ var auditActionOverrides = map[string]string{
 // auditBodyOmittedRoutes 请求体几乎整体由凭证构成的路由（如整块粘贴 auth JSON 的导入接口）。
 // 这类 body 的凭证内嵌在普通字符串值里，键级脱敏无法覆盖，整体不入库。
 var auditBodyOmittedRoutes = map[string]struct{}{
+	"POST /api/v1/admin/users/:id/team-deposit-review":                                     {},
 	"POST /api/v1/usage/settled-debits":                                                    {},
 	"PUT /api/v1/admin/providers/:id/profit-channel":                                       {},
 	"POST /api/v1/admin/providers/:id/profit-charges/sync":                                 {},
@@ -188,7 +193,8 @@ var auditBodyOmittedRoutes = map[string]struct{}{
 	"POST /api/v1/admin/accounts/:id/export-session":                                       {},
 	"PUT /api/v1/admin/account-ops/webhooks/:id":                                           {},
 	"PUT /api/v1/admin/account-ops/config":                                                 {},
-	"POST /api/v1/admin/account-ops/token-guard/two-fa-login":                              {},
+	"PUT /api/v1/admin/account-ops/relogin/config":                                         {},
+	"POST /api/v1/admin/account-ops/relogin/two-fa-login":                                  {},
 	"POST /api/v1/auth/passkey/login/finish":                                               {},
 	"POST /api/v1/user/passkeys/register/finish":                                           {},
 	"POST /api/v1/admin/accounts/import/codex-session":                                     {},
@@ -202,7 +208,7 @@ var auditBodyOmittedRoutes = map[string]struct{}{
 }
 
 // NewAuditLogMiddleware 创建审计中间件。
-// 记录范围：变更类请求（POST/PUT/PATCH/DELETE）+ 白名单内的敏感 GET 读取。
+// 记录范围：变更类请求（POST/PUT/PATCH/DELETE）+ 白名单内的敏感 GET 读取 + MCP OAuth 的全部读取。
 // 挂载位置：admin / user / admin-payment 组挂在各自认证中间件之后（只审计已认证请求，
 // 未过认证的 401/403 不入库）；auth 组（登录/注册/刷新）无前置认证，天然记录失败尝试。
 func NewAuditLogMiddleware(auditService *service.AuditLogService) AuditLogMiddleware {
@@ -221,6 +227,10 @@ func NewAuditLogMiddleware(auditService *service.AuditLogService) AuditLogMiddle
 			if v, ok := auditSensitiveReads[routeKey]; ok {
 				record = true
 				action = v
+			} else if c.GetString("auth_method") == service.AuditAuthMethodMCPOAuth {
+				// Machine credentials can read user data in bulk; every MCP tool
+				// call is attributable to its grant via audit extra fields.
+				record = true
 			}
 		}
 		if !record {

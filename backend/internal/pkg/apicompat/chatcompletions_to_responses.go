@@ -1,8 +1,10 @@
 package apicompat
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
@@ -22,14 +24,25 @@ func ChatCompletionsToResponses(req *ChatCompletionsRequest) (*ResponsesRequest,
 }
 
 // ChatCompletionsToResponsesWithMinOutputTokens converts a Chat Completions
-// request using the supplied max_output_tokens floor.
+// request using the supplied max_output_tokens floor. Pass zero for a bridge
+// with no minimum output limit.
 func ChatCompletionsToResponsesWithMinOutputTokens(req *ChatCompletionsRequest, minOutputTokens int) (*ResponsesRequest, error) {
+	return chatCompletionsToResponses(req, minOutputTokens, false)
+}
+
+// ChatCompletionsToResponsesForAnthropic preserves Anthropic cache extensions,
+// positive token limits and stop sequences in the intermediate request for
+// Anthropic Messages. Never send its result to an OpenAI endpoint: it skips
+// the Responses max_output_tokens floor and carries stop, which the Responses
+// API does not accept.
+func ChatCompletionsToResponsesForAnthropic(req *ChatCompletionsRequest) (*ResponsesRequest, error) {
+	return chatCompletionsToResponses(req, 0, true)
+}
+
+func chatCompletionsToResponses(req *ChatCompletionsRequest, minOutputTokens int, anthropicBridge bool) (*ResponsesRequest, error) {
 	if err := validateChatRequestMedia(req); err != nil {
 		return nil, err
 	}
-	// Compatibility mode maps supported controls below and omits frequency_penalty,
-	// presence_penalty, seed, logit_bias and stop, which have no Responses equivalent.
-	// Responses produces one choice regardless of n; do not fan out extra requests.
 	// Use one effective effort without changing the caller's field provenance.
 	// Legacy Responses ingress still distinguishes native reasoning from the
 	// flat Chat alias when deciding which top-level fields to replace.
@@ -37,7 +50,7 @@ func ChatCompletionsToResponsesWithMinOutputTokens(req *ChatCompletionsRequest, 
 	if err := openai.ValidateGPT61ReasoningEffort(req.Model, effort); err != nil {
 		return nil, err
 	}
-	input, err := convertChatMessagesToResponsesInput(req.Messages)
+	input, err := convertChatMessagesToResponsesInput(req.Messages, anthropicBridge)
 	if err != nil {
 		return nil, err
 	}
@@ -48,15 +61,16 @@ func ChatCompletionsToResponsesWithMinOutputTokens(req *ChatCompletionsRequest, 
 	}
 
 	out := &ResponsesRequest{
-		Model:              req.Model,
-		Instructions:       req.Instructions,
-		Input:              inputJSON,
-		Stream:             true, // upstream always streams
-		Include:            []string{"reasoning.encrypted_content"},
-		ServiceTier:        req.ServiceTier,
-		PromptCacheOptions: req.PromptCacheOptions,
-		ParallelToolCalls:  req.ParallelToolCalls,
-		TopLogprobs:        req.TopLogprobs,
+		Model:                 req.Model,
+		Instructions:          req.Instructions,
+		Input:                 inputJSON,
+		Stream:                true, // upstream always streams
+		Include:               []string{"reasoning.encrypted_content"},
+		ServiceTier:           req.ServiceTier,
+		PromptCacheOptions:    req.PromptCacheOptions,
+		ParallelToolCalls:     req.ParallelToolCalls,
+		DeepSeekRequestFields: req.objects(),
+		TopLogprobs:           req.TopLogprobs,
 	}
 	if req.Logprobs != nil && *req.Logprobs {
 		out.Include = append(out.Include, "message.output_text.logprobs")
@@ -109,9 +123,18 @@ func ChatCompletionsToResponsesWithMinOutputTokens(req *ChatCompletionsRequest, 
 		out.Text.Verbosity = req.Verbosity
 	}
 
+	// The Responses API has no stop parameter. Only the Anthropic bridge keeps
+	// the Chat value, for stop_sequences.
+	if anthropicBridge {
+		out.Stop = normalizedRawJSON(req.Stop)
+	}
+
 	// tools[] and legacy functions[] → ResponsesTool[]
 	if len(req.Tools) > 0 || len(req.Functions) > 0 {
-		out.Tools = convertChatToolsToResponses(req.Tools, req.Functions)
+		out.Tools = convertChatToolsToResponses(req.Tools, req.Functions, anthropicBridge)
+	}
+	if hasChatWebSearchOptions(req.WebSearchOptions) && !hasResponsesWebSearchTool(out.Tools) {
+		out.Tools = append(out.Tools, ResponsesTool{Type: "web_search"})
 	}
 
 	// tool_choice: strings and Responses-shaped objects pass through; a named
@@ -132,7 +155,7 @@ func ChatCompletionsToResponsesWithMinOutputTokens(req *ChatCompletionsRequest, 
 
 // convertChatMessagesToResponsesInput converts the Chat Completions messages
 // array into a Responses API input items array.
-func convertChatMessagesToResponsesInput(msgs []ChatMessage) ([]ResponsesInputItem, error) {
+func convertChatMessagesToResponsesInput(msgs []ChatMessage, anthropicCache bool) ([]ResponsesInputItem, error) {
 	var out []ResponsesInputItem
 	legacyIDs := legacyFunctionCallIDs{msgs: msgs}
 	for _, m := range msgs {
@@ -146,7 +169,7 @@ func convertChatMessagesToResponsesInput(msgs []ChatMessage) ([]ResponsesInputIt
 		case m.Role == "function" && m.ToolCallID == "":
 			m.ToolCallID = legacyIDs.claim(m.Name)
 		}
-		items, err := chatMessageToResponsesItems(m)
+		items, err := chatMessageToResponsesItems(m, anthropicCache)
 		if err != nil {
 			return nil, err
 		}
@@ -209,32 +232,32 @@ func (ids *legacyFunctionCallIDs) claim(name string) string {
 
 // chatMessageToResponsesItems converts a single ChatMessage into one or more
 // ResponsesInputItem values.
-func chatMessageToResponsesItems(m ChatMessage) ([]ResponsesInputItem, error) {
+func chatMessageToResponsesItems(m ChatMessage, anthropicCache bool) ([]ResponsesInputItem, error) {
 	switch m.Role {
 	case "system", "developer":
-		return chatSystemToResponses(m)
+		return chatSystemToResponses(m, anthropicCache)
 	case "user":
-		return chatUserToResponses(m)
+		return chatUserToResponses(m, anthropicCache)
 	case "assistant":
-		return chatAssistantToResponses(m)
+		return chatAssistantToResponses(m, anthropicCache)
 	case "tool":
-		return chatToolToResponses(m)
+		return chatToolToResponses(m, anthropicCache)
 	case "function":
-		return chatFunctionToResponses(m)
+		return chatFunctionToResponses(m, anthropicCache)
 	default:
-		return chatUserToResponses(m)
+		return chatUserToResponses(m, anthropicCache)
 	}
 }
 
 // chatSystemToResponses converts a system or developer message, keeping its
 // role: the Responses API accepts both, and developer must not be demoted to
 // a user turn.
-func chatSystemToResponses(m ChatMessage) ([]ResponsesInputItem, error) {
+func chatSystemToResponses(m ChatMessage, anthropicCache bool) ([]ResponsesInputItem, error) {
 	parsed, err := parseChatMessageContent(m.Content)
 	if err != nil {
 		return nil, err
 	}
-	content, err := marshalChatInputContent(parsed)
+	content, err := marshalChatInputContent(parsed, anthropicCache)
 	if err != nil {
 		return nil, err
 	}
@@ -243,12 +266,12 @@ func chatSystemToResponses(m ChatMessage) ([]ResponsesInputItem, error) {
 
 // chatUserToResponses converts a user message, handling both plain strings and
 // multi-modal content arrays.
-func chatUserToResponses(m ChatMessage) ([]ResponsesInputItem, error) {
+func chatUserToResponses(m ChatMessage, anthropicCache bool) ([]ResponsesInputItem, error) {
 	parsed, err := parseChatMessageContent(m.Content)
 	if err != nil {
 		return nil, fmt.Errorf("parse user content: %w", err)
 	}
-	content, err := marshalChatInputContent(parsed)
+	content, err := marshalChatInputContent(parsed, anthropicCache)
 	if err != nil {
 		return nil, err
 	}
@@ -259,7 +282,7 @@ func chatUserToResponses(m ChatMessage) ([]ResponsesInputItem, error) {
 // text content and tool_calls, the text is emitted as an assistant message
 // first, then each tool_call becomes a function_call item. If the content is
 // empty/nil and there are tool_calls, only function_call items are emitted.
-func chatAssistantToResponses(m ChatMessage) ([]ResponsesInputItem, error) {
+func chatAssistantToResponses(m ChatMessage, anthropicCache bool) ([]ResponsesInputItem, error) {
 	var items []ResponsesInputItem
 	content := ""
 
@@ -283,6 +306,38 @@ func chatAssistantToResponses(m ChatMessage) ([]ResponsesInputItem, error) {
 
 	if content != "" {
 		parts := []ResponsesContentPart{{Type: "output_text", Text: content}}
+		if anthropicCache {
+			var original []json.RawMessage
+			if json.Unmarshal(m.Content, &original) == nil {
+				hasCache := false
+				for _, raw := range original {
+					var part ChatContentPart
+					if json.Unmarshal(raw, &part) == nil && part.CacheControl != nil {
+						hasCache = true
+					}
+				}
+				if hasCache {
+					parts = nil
+					if m.ReasoningContent != "" {
+						parts = append(parts, ResponsesContentPart{Type: "output_text", Text: "<thinking>" + m.ReasoningContent + "</thinking>"})
+					}
+					for _, raw := range original {
+						// Use the existing parser for reasoning and other supported
+						// assistant fragments; only their block boundary changes.
+						one, _ := json.Marshal([]json.RawMessage{raw})
+						text, err := parseAssistantContent(one)
+						if err != nil {
+							return nil, err
+						}
+						var part ChatContentPart
+						_ = json.Unmarshal(raw, &part)
+						if text != "" {
+							parts = append(parts, ResponsesContentPart{Type: "output_text", Text: text, CacheControl: part.CacheControl})
+						}
+					}
+				}
+			}
+		}
 		partsJSON, err := json.Marshal(parts)
 		if err != nil {
 			return nil, err
@@ -302,6 +357,9 @@ func chatAssistantToResponses(m ChatMessage) ([]ResponsesInputItem, error) {
 			Name:      tc.Function.Name,
 			Arguments: args,
 		})
+		if anthropicCache {
+			items[len(items)-1].CacheControl = tc.CacheControl
+		}
 	}
 
 	return items, nil
@@ -379,23 +437,23 @@ func parseAssistantContent(raw json.RawMessage) (string, error) {
 
 // chatToolToResponses converts a tool result message (role=tool) into a
 // function_call_output item.
-func chatToolToResponses(m ChatMessage) ([]ResponsesInputItem, error) {
-	return chatResultToResponses(m, m.ToolCallID)
+func chatToolToResponses(m ChatMessage, anthropicCache bool) ([]ResponsesInputItem, error) {
+	return chatResultToResponses(m, m.ToolCallID, anthropicCache)
 }
 
 // chatFunctionToResponses converts a legacy function result message
 // (role=function) into a function_call_output item. ToolCallID holds the ID
 // assigned to the matching legacy call (see legacyFunctionCallIDs); without a
 // matching call the Name field is used as call_id.
-func chatFunctionToResponses(m ChatMessage) ([]ResponsesInputItem, error) {
+func chatFunctionToResponses(m ChatMessage, anthropicCache bool) ([]ResponsesInputItem, error) {
 	callID := m.ToolCallID
 	if callID == "" {
 		callID = m.Name
 	}
-	return chatResultToResponses(m, callID)
+	return chatResultToResponses(m, callID, anthropicCache)
 }
 
-func chatResultToResponses(m ChatMessage, callID string) ([]ResponsesInputItem, error) {
+func chatResultToResponses(m ChatMessage, callID string, anthropicCache bool) ([]ResponsesInputItem, error) {
 	parsed, err := parseChatMessageContent(m.Content)
 	if err != nil {
 		return nil, err
@@ -420,7 +478,10 @@ func chatResultToResponses(m ChatMessage, callID string) ([]ResponsesInputItem, 
 		output = "(empty)"
 	}
 	items := []ResponsesInputItem{{Type: "function_call_output", CallID: callID, Output: output}}
-	if len(media) > 0 {
+	if anthropicCache {
+		items[0].CacheControl = m.CacheControl
+	}
+	if len(media) > 0 && !anthropicCache {
 		parts := append([]ResponsesContentPart{{Type: "input_text", Text: fmt.Sprintf(toolOutputMediaAttribution, callID)}}, media...)
 		content, err := json.Marshal(parts)
 		if err != nil {
@@ -463,11 +524,26 @@ func parseChatMessageContent(raw json.RawMessage) (chatMessageContent, error) {
 	return chatMessageContent{}, fmt.Errorf("parse content as string or parts array")
 }
 
-func marshalChatInputContent(content chatMessageContent) (json.RawMessage, error) {
+func marshalChatInputContent(content chatMessageContent, anthropicCache bool) (json.RawMessage, error) {
 	if content.Text != nil {
 		return json.Marshal(*content.Text)
 	}
-	parts, err := convertChatContentPartsToResponses(content.Parts)
+	for _, part := range content.Parts {
+		if part.Type != "input_audio" {
+			continue
+		}
+		if anthropicCache {
+			return nil, fmt.Errorf("input_audio requires native Responses")
+		}
+		a := part.InputAudio
+		if a == nil || (a.Format != "wav" && a.Format != "mp3") || a.Data == "" {
+			return nil, fmt.Errorf("input_audio requires base64 data and wav or mp3 format")
+		}
+		if n, err := io.Copy(io.Discard, base64.NewDecoder(base64.StdEncoding.Strict(), strings.NewReader(a.Data))); err != nil || n == 0 {
+			return nil, fmt.Errorf("invalid input_audio base64 data")
+		}
+	}
+	parts, err := convertChatContentPartsToResponsesWithCacheControl(content.Parts, anthropicCache)
 	if err != nil {
 		return nil, err
 	}
@@ -481,8 +557,13 @@ func marshalChatInputContent(content chatMessageContent) (json.RawMessage, error
 }
 
 func convertChatContentPartsToResponses(parts []ChatContentPart) ([]ResponsesContentPart, error) {
+	return convertChatContentPartsToResponsesWithCacheControl(parts, false)
+}
+
+func convertChatContentPartsToResponsesWithCacheControl(parts []ChatContentPart, anthropicCache bool) ([]ResponsesContentPart, error) {
 	var responseParts []ResponsesContentPart
 	for _, p := range parts {
+		before := len(responseParts)
 		switch p.Type {
 		case "text":
 			if p.Text != "" || len(p.PromptCacheBreakpoint) > 0 {
@@ -491,6 +572,14 @@ func convertChatContentPartsToResponses(parts []ChatContentPart) ([]ResponsesCon
 					Type:                  "input_text",
 					Text:                  p.Text,
 				})
+			}
+		case "input_audio":
+			if a := p.InputAudio; a != nil {
+				mime := "audio/wav"
+				if a.Format == "mp3" {
+					mime = "audio/mpeg"
+				}
+				responseParts = append(responseParts, ResponsesContentPart{Type: "input_audio", AudioURL: "data:" + mime + ";base64," + a.Data, PromptCacheBreakpoint: p.PromptCacheBreakpoint})
 			}
 		case "image_url":
 			if p.ImageURL != nil && p.ImageURL.URL != "" && !isEmptyBase64DataURI(p.ImageURL.URL) {
@@ -510,11 +599,20 @@ func convertChatContentPartsToResponses(parts []ChatContentPart) ([]ResponsesCon
 					FileData:              p.File.FileData,
 					FileID:                p.File.FileID,
 				})
+			} else if p.FileID != "" {
+				responseParts = append(responseParts, ResponsesContentPart{
+					PromptCacheBreakpoint: p.PromptCacheBreakpoint,
+					Type:                  "input_file",
+					FileID:                p.FileID,
+				})
 			}
 		case "video_url", "input_video", "video":
 			return nil, unsupportedRequestConversion("Chat content type %q cannot be converted to Responses; this target protocol has no equivalent media input", p.Type)
-		case "input_audio", "audio":
+		case "audio":
 			return nil, unsupportedRequestConversion("Chat audio content type %q is not implemented by this conversion; use a native audio-capable endpoint", p.Type)
+		}
+		if anthropicCache && len(responseParts) > before {
+			responseParts[len(responseParts)-1].CacheControl = p.CacheControl
 		}
 	}
 	return responseParts, nil
@@ -552,13 +650,15 @@ func stringPtr(s string) *string {
 
 // convertChatToolsToResponses maps Chat Completions tool definitions and legacy
 // function definitions to Responses API tool definitions.
-func convertChatToolsToResponses(tools []ChatTool, functions []ChatFunction) []ResponsesTool {
+func convertChatToolsToResponses(tools []ChatTool, functions []ChatFunction, anthropicCache bool) []ResponsesTool {
 	var out []ResponsesTool
 
 	for _, t := range tools {
 		toolType := strings.ToLower(strings.TrimSpace(t.Type))
-		if toolType == "x_search" {
-			out = append(out, ResponsesTool{
+		var rt ResponsesTool
+		switch {
+		case toolType == "x_search":
+			rt = ResponsesTool{
 				Type:                     "x_search",
 				AllowedXHandles:          t.AllowedXHandles,
 				ExcludedXHandles:         t.ExcludedXHandles,
@@ -566,22 +666,34 @@ func convertChatToolsToResponses(tools []ChatTool, functions []ChatFunction) []R
 				ToDate:                   t.ToDate,
 				EnableImageUnderstanding: t.EnableImageUnderstanding,
 				EnableVideoUnderstanding: t.EnableVideoUnderstanding,
-			})
+			}
+		case strings.HasPrefix(toolType, "web_search"), toolType == "google_search", toolType == "code_execution":
+			if strings.HasPrefix(toolType, "web_search") || toolType == "google_search" {
+				rt = ResponsesTool{Type: "web_search"}
+			} else {
+				rt = ResponsesTool{Type: toolType}
+			}
+		case IsDeepSeekWebTool(t.Type):
+			// DeepSeek server tools keep their complete declaration shape.
+			rt = ResponsesTool{Type: t.Type, Name: t.Name, deepSeekDeclaration: t.deepSeekDeclaration}
+		case t.Type == "function" && t.Function != nil:
+			rt = ResponsesTool{
+				Type:        "function",
+				Name:        t.Function.Name,
+				Description: t.Function.Description,
+				Parameters:  t.Function.Parameters,
+				Strict:      defaultStrictFalse(t.Function.Strict),
+			}
+		default:
 			continue
 		}
-		if toolType == "web_search" || toolType == "code_execution" {
-			out = append(out, ResponsesTool{Type: toolType})
-			continue
-		}
-		if t.Type != "function" || t.Function == nil {
-			continue
-		}
-		rt := ResponsesTool{
-			Type:        "function",
-			Name:        t.Function.Name,
-			Description: t.Function.Description,
-			Parameters:  t.Function.Parameters,
-			Strict:      defaultStrictFalse(t.Function.Strict),
+		// Bind the marker to this accepted tool before appending: names can be
+		// duplicated or discarded, and filtered tools change output positions.
+		if anthropicCache {
+			rt.CacheControl = t.CacheControl
+			if rt.CacheControl == nil && rt.Type == "function" {
+				rt.CacheControl = t.Function.CacheControl
+			}
 		}
 		out = append(out, rt)
 	}
@@ -595,10 +707,28 @@ func convertChatToolsToResponses(tools []ChatTool, functions []ChatFunction) []R
 			Parameters:  f.Parameters,
 			Strict:      defaultStrictFalse(f.Strict),
 		}
+		if anthropicCache {
+			rt.CacheControl = f.CacheControl
+		}
 		out = append(out, rt)
 	}
 
 	return out
+}
+
+func hasChatWebSearchOptions(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	return len(trimmed) > 0 && trimmed != "null" && strings.HasPrefix(trimmed, "{")
+}
+
+func hasResponsesWebSearchTool(tools []ResponsesTool) bool {
+	for _, t := range tools {
+		toolType := strings.ToLower(strings.TrimSpace(t.Type))
+		if strings.HasPrefix(toolType, "web_search") || toolType == "google_search" {
+			return true
+		}
+	}
+	return false
 }
 
 func defaultStrictFalse(src *bool) *bool {

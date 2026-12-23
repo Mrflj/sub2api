@@ -165,7 +165,7 @@ func TestGatewayAnthropicTopKCompatibility(t *testing.T) {
 					} else {
 						account = newAnthropicAPIKeyAccountForTest()
 						svc := &GatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream, rateLimitService: &RateLimitService{}}
-						result, forwardErr := svc.forwardAnthropicAPIKeyPassthrough(context.Background(), c, account, body, model, model, stream, time.Now())
+						result, forwardErr := svc.forwardAnthropicAPIKeyCompatibility(context.Background(), c, account, body, model, model, stream, time.Now())
 						err = forwardErr
 						if result != nil {
 							outputTokens = result.Usage.OutputTokens
@@ -239,7 +239,7 @@ func TestGatewayAnthropicTopKCompatibilityPersistsAcrossStatusRetry(t *testing.T
 				require.NoError(t, err)
 				input.Parsed = parsed
 			}
-			result, err := svc.forwardAnthropicAPIKeyPassthroughWithInput(context.Background(), c, account, input)
+			result, err := svc.forwardAnthropicAPIKeyCompatibilityWithInput(context.Background(), c, account, input)
 			require.NoError(t, err)
 			require.Equal(t, 200, rec.Code)
 			require.Len(t, upstream.bodies, 3)

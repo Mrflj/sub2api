@@ -42,21 +42,50 @@ func bindOpenAIPriorityObservation(c *gin.Context, group *int64, model string, b
 }
 
 func clientRequestedUsageFields(c *gin.Context, mapping service.ChannelMappingResult, fallbackModel, upstreamModel string) service.ChannelUsageFields {
-	fields := mapping.ToUsageFields(clientRequestedModel(c, fallbackModel), upstreamModel)
+	requestedModel := clientRequestedModel(c, fallbackModel)
+	fields := mapping.ToUsageFields(requestedModel, upstreamModel)
 	if c != nil && c.Request != nil {
 		fields.APIKeyMappedModel = service.APIKeyMappedModelFromContext(c.Request.Context())
+		fields.ModelMappingChain = prependAPIKeyModelMapping(
+			fields.ModelMappingChain,
+			requestedModel,
+			fields.APIKeyMappedModel,
+		)
 	}
 	return fields
 }
 
-func runContentModeration(c *gin.Context, reqLog *zap.Logger, svc *service.ContentModerationService, apiKey *service.APIKey, subject middleware2.AuthSubject, protocol string, model string, body []byte) *service.ContentModerationDecision {
-	if svc == nil || c == nil || c.Request == nil {
+// prependAPIKeyModelMapping adds the API key's model rewrite to the usage
+// mapping chain. Channel and upstream mappings are already represented by
+// chain, so the key target belongs immediately after the requested model.
+func prependAPIKeyModelMapping(chain, requestedModel, apiKeyModel string) string {
+	requestedModel = strings.TrimSpace(requestedModel)
+	apiKeyModel = strings.TrimSpace(apiKeyModel)
+	if requestedModel == "" || apiKeyModel == "" || apiKeyModel == requestedModel {
+		return chain
+	}
+
+	parts := strings.Split(chain, "→")
+	if len(parts) == 0 || strings.TrimSpace(parts[0]) != requestedModel {
+		if strings.TrimSpace(chain) == "" {
+			return requestedModel + "→" + apiKeyModel
+		}
+		return requestedModel + "→" + apiKeyModel + "→" + chain
+	}
+	if len(parts) > 1 && strings.TrimSpace(parts[1]) == apiKeyModel {
+		return chain
+	}
+	return requestedModel + "→" + apiKeyModel + "→" + strings.Join(parts[1:], "→")
+}
+
+func runContentModerationWithInput(ctx context.Context, reqLog *zap.Logger, svc *service.ContentModerationService, input service.ContentModerationCheckInput) *service.ContentModerationDecision {
+	if svc == nil || ctx == nil {
 		return nil
 	}
-	input := buildContentModerationInput(c, apiKey, subject, protocol, model, body)
 	if reqLog != nil {
-		reqLog.Info("content_moderation.gateway_check_start",
+		reqLog.Debug("content_moderation.gateway_check_start",
 			zap.String("request_id", input.RequestID),
+			zap.Int64("account_id", input.AccountID),
 			zap.Int64("user_id", input.UserID),
 			zap.Int64("api_key_id", input.APIKeyID),
 			zap.String("api_key_name", input.APIKeyName),
@@ -66,10 +95,10 @@ func runContentModeration(c *gin.Context, reqLog *zap.Logger, svc *service.Conte
 			zap.String("provider", input.Provider),
 			zap.String("protocol", input.Protocol),
 			zap.String("model", input.Model),
-			zap.Int("body_bytes", len(body)),
+			zap.Int("body_bytes", len(input.Body)),
 		)
 	}
-	decision, err := svc.Check(c.Request.Context(), input)
+	decision, err := svc.Check(ctx, input)
 	if err != nil {
 		if reqLog != nil {
 			reqLog.Warn("content_moderation.check_failed", zap.Error(err))
@@ -77,8 +106,13 @@ func runContentModeration(c *gin.Context, reqLog *zap.Logger, svc *service.Conte
 		return nil
 	}
 	if reqLog != nil && decision != nil {
-		reqLog.Info("content_moderation.gateway_check_done",
+		logFn := reqLog.Debug
+		if decision.Blocked || decision.Flagged {
+			logFn = reqLog.Info
+		}
+		logFn("content_moderation.gateway_check_done",
 			zap.String("request_id", input.RequestID),
+			zap.Int64("account_id", input.AccountID),
 			zap.Bool("allowed", decision.Allowed),
 			zap.Bool("blocked", decision.Blocked),
 			zap.Bool("flagged", decision.Flagged),

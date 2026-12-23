@@ -875,6 +875,20 @@ func (_u *GroupUpdate) SetNillableClaudeCodeOnly(v *bool) *GroupUpdate {
 	return _u
 }
 
+// SetIgnoreClientSystemPrompt sets the "ignore_client_system_prompt" field.
+func (_u *GroupUpdate) SetIgnoreClientSystemPrompt(v bool) *GroupUpdate {
+	_u.mutation.SetIgnoreClientSystemPrompt(v)
+	return _u
+}
+
+// SetNillableIgnoreClientSystemPrompt sets the "ignore_client_system_prompt" field if the given value is not nil.
+func (_u *GroupUpdate) SetNillableIgnoreClientSystemPrompt(v *bool) *GroupUpdate {
+	if v != nil {
+		_u.SetIgnoreClientSystemPrompt(*v)
+	}
+	return _u
+}
+
 // SetFallbackGroupID sets the "fallback_group_id" field.
 func (_u *GroupUpdate) SetFallbackGroupID(v int64) *GroupUpdate {
 	_u.mutation.ResetFallbackGroupID()
@@ -1096,6 +1110,34 @@ func (_u *GroupUpdate) SetForceOpenaiUltrafast(v bool) *GroupUpdate {
 func (_u *GroupUpdate) SetNillableForceOpenaiUltrafast(v *bool) *GroupUpdate {
 	if v != nil {
 		_u.SetForceOpenaiUltrafast(*v)
+	}
+	return _u
+}
+
+// SetForceOpenaiFastOauthOnly sets the "force_openai_fast_oauth_only" field.
+func (_u *GroupUpdate) SetForceOpenaiFastOauthOnly(v bool) *GroupUpdate {
+	_u.mutation.SetForceOpenaiFastOauthOnly(v)
+	return _u
+}
+
+// SetNillableForceOpenaiFastOauthOnly sets the "force_openai_fast_oauth_only" field if the given value is not nil.
+func (_u *GroupUpdate) SetNillableForceOpenaiFastOauthOnly(v *bool) *GroupUpdate {
+	if v != nil {
+		_u.SetForceOpenaiFastOauthOnly(*v)
+	}
+	return _u
+}
+
+// SetForceOpenaiUltrafastOauthOnly sets the "force_openai_ultrafast_oauth_only" field.
+func (_u *GroupUpdate) SetForceOpenaiUltrafastOauthOnly(v bool) *GroupUpdate {
+	_u.mutation.SetForceOpenaiUltrafastOauthOnly(v)
+	return _u
+}
+
+// SetNillableForceOpenaiUltrafastOauthOnly sets the "force_openai_ultrafast_oauth_only" field if the given value is not nil.
+func (_u *GroupUpdate) SetNillableForceOpenaiUltrafastOauthOnly(v *bool) *GroupUpdate {
+	if v != nil {
+		_u.SetForceOpenaiUltrafastOauthOnly(*v)
 	}
 	return _u
 }
@@ -1936,6 +1978,9 @@ func (_u *GroupUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	if value, ok := _u.mutation.ClaudeCodeOnly(); ok {
 		_spec.SetField(group.FieldClaudeCodeOnly, field.TypeBool, value)
 	}
+	if value, ok := _u.mutation.IgnoreClientSystemPrompt(); ok {
+		_spec.SetField(group.FieldIgnoreClientSystemPrompt, field.TypeBool, value)
+	}
 	if value, ok := _u.mutation.FallbackGroupID(); ok {
 		_spec.SetField(group.FieldFallbackGroupID, field.TypeInt64, value)
 	}
@@ -2000,6 +2045,12 @@ func (_u *GroupUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if value, ok := _u.mutation.ForceOpenaiUltrafast(); ok {
 		_spec.SetField(group.FieldForceOpenaiUltrafast, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.ForceOpenaiFastOauthOnly(); ok {
+		_spec.SetField(group.FieldForceOpenaiFastOauthOnly, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.ForceOpenaiUltrafastOauthOnly(); ok {
+		_spec.SetField(group.FieldForceOpenaiUltrafastOauthOnly, field.TypeBool, value)
 	}
 	if value, ok := _u.mutation.FreeOpenaiFast(); ok {
 		_spec.SetField(group.FieldFreeOpenaiFast, field.TypeBool, value)
@@ -3212,6 +3263,20 @@ func (_u *GroupUpdateOne) SetNillableClaudeCodeOnly(v *bool) *GroupUpdateOne {
 	return _u
 }
 
+// SetIgnoreClientSystemPrompt sets the "ignore_client_system_prompt" field.
+func (_u *GroupUpdateOne) SetIgnoreClientSystemPrompt(v bool) *GroupUpdateOne {
+	_u.mutation.SetIgnoreClientSystemPrompt(v)
+	return _u
+}
+
+// SetNillableIgnoreClientSystemPrompt sets the "ignore_client_system_prompt" field if the given value is not nil.
+func (_u *GroupUpdateOne) SetNillableIgnoreClientSystemPrompt(v *bool) *GroupUpdateOne {
+	if v != nil {
+		_u.SetIgnoreClientSystemPrompt(*v)
+	}
+	return _u
+}
+
 // SetFallbackGroupID sets the "fallback_group_id" field.
 func (_u *GroupUpdateOne) SetFallbackGroupID(v int64) *GroupUpdateOne {
 	_u.mutation.ResetFallbackGroupID()
@@ -3433,6 +3498,34 @@ func (_u *GroupUpdateOne) SetForceOpenaiUltrafast(v bool) *GroupUpdateOne {
 func (_u *GroupUpdateOne) SetNillableForceOpenaiUltrafast(v *bool) *GroupUpdateOne {
 	if v != nil {
 		_u.SetForceOpenaiUltrafast(*v)
+	}
+	return _u
+}
+
+// SetForceOpenaiFastOauthOnly sets the "force_openai_fast_oauth_only" field.
+func (_u *GroupUpdateOne) SetForceOpenaiFastOauthOnly(v bool) *GroupUpdateOne {
+	_u.mutation.SetForceOpenaiFastOauthOnly(v)
+	return _u
+}
+
+// SetNillableForceOpenaiFastOauthOnly sets the "force_openai_fast_oauth_only" field if the given value is not nil.
+func (_u *GroupUpdateOne) SetNillableForceOpenaiFastOauthOnly(v *bool) *GroupUpdateOne {
+	if v != nil {
+		_u.SetForceOpenaiFastOauthOnly(*v)
+	}
+	return _u
+}
+
+// SetForceOpenaiUltrafastOauthOnly sets the "force_openai_ultrafast_oauth_only" field.
+func (_u *GroupUpdateOne) SetForceOpenaiUltrafastOauthOnly(v bool) *GroupUpdateOne {
+	_u.mutation.SetForceOpenaiUltrafastOauthOnly(v)
+	return _u
+}
+
+// SetNillableForceOpenaiUltrafastOauthOnly sets the "force_openai_ultrafast_oauth_only" field if the given value is not nil.
+func (_u *GroupUpdateOne) SetNillableForceOpenaiUltrafastOauthOnly(v *bool) *GroupUpdateOne {
+	if v != nil {
+		_u.SetForceOpenaiUltrafastOauthOnly(*v)
 	}
 	return _u
 }
@@ -4303,6 +4396,9 @@ func (_u *GroupUpdateOne) sqlSave(ctx context.Context) (_node *Group, err error)
 	if value, ok := _u.mutation.ClaudeCodeOnly(); ok {
 		_spec.SetField(group.FieldClaudeCodeOnly, field.TypeBool, value)
 	}
+	if value, ok := _u.mutation.IgnoreClientSystemPrompt(); ok {
+		_spec.SetField(group.FieldIgnoreClientSystemPrompt, field.TypeBool, value)
+	}
 	if value, ok := _u.mutation.FallbackGroupID(); ok {
 		_spec.SetField(group.FieldFallbackGroupID, field.TypeInt64, value)
 	}
@@ -4367,6 +4463,12 @@ func (_u *GroupUpdateOne) sqlSave(ctx context.Context) (_node *Group, err error)
 	}
 	if value, ok := _u.mutation.ForceOpenaiUltrafast(); ok {
 		_spec.SetField(group.FieldForceOpenaiUltrafast, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.ForceOpenaiFastOauthOnly(); ok {
+		_spec.SetField(group.FieldForceOpenaiFastOauthOnly, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.ForceOpenaiUltrafastOauthOnly(); ok {
+		_spec.SetField(group.FieldForceOpenaiUltrafastOauthOnly, field.TypeBool, value)
 	}
 	if value, ok := _u.mutation.FreeOpenaiFast(); ok {
 		_spec.SetField(group.FieldFreeOpenaiFast, field.TypeBool, value)

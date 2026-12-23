@@ -1,16 +1,23 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import axios from 'axios'
-import type { AxiosInstance } from 'axios'
+import type { AxiosInstance, InternalAxiosRequestConfig } from 'axios'
 
 // 需要在导入 client 之前设置 mock
 vi.mock('@/i18n', () => ({
   getLocale: () => 'zh-CN',
 }))
 
+const { proxyPoolShowError, proxyPoolToasts } = vi.hoisted(() => ({
+  proxyPoolShowError: vi.fn(), proxyPoolToasts: [] as Array<{ type: string; message: string }>
+}))
+vi.mock('@/stores/app', () => ({ useAppStore: () => ({ showError: proxyPoolShowError, toasts: proxyPoolToasts }) }))
+
 describe('API Client', () => {
   let apiClient: AxiosInstance
 
   beforeEach(async () => {
+    proxyPoolShowError.mockReset()
+    proxyPoolToasts.length = 0
     localStorage.clear()
     sessionStorage.clear()
     window.history.replaceState({}, '', '/')
@@ -23,6 +30,21 @@ describe('API Client', () => {
   afterEach(() => {
     vi.restoreAllMocks()
     vi.unstubAllEnvs()
+  })
+
+  it('shows actionable IP-pool exhaustion once and rejects before retrying OAuth', async () => {
+    const message = '无法自动分配 IP，请补充 IP 代理池后再添加 OAuth 账号'
+    const adapter = vi.fn(async (config: InternalAxiosRequestConfig) => { throw { config, response: {
+      status: 409, data: { reason: 'OAUTH_INITIAL_PROXY_POOL_EXHAUSTED', message: 'pool exhausted' }, headers: {}
+    } } })
+    apiClient.defaults.adapter = adapter
+    await expect(apiClient.post('/admin/openai/refresh-token', {})).rejects.toMatchObject({ status: 409, message })
+    expect(proxyPoolShowError).toHaveBeenCalledTimes(1)
+    expect(proxyPoolShowError).toHaveBeenCalledWith(message, 10000)
+    expect(adapter).toHaveBeenCalledTimes(1)
+    proxyPoolToasts.push({ type: 'error', message })
+    await expect(apiClient.post('/admin/accounts', {})).rejects.toMatchObject({ message })
+    expect(proxyPoolShowError).toHaveBeenCalledTimes(1)
   })
 
   // --- 请求拦截器 ---
@@ -577,6 +599,33 @@ describe('API Client', () => {
   // --- 网络错误 ---
 
   describe('网络错误', () => {
+    it('429 结构化错误携带 Retry-After 秒数，缺失或非秒数时为 undefined', async () => {
+      const rateLimited = (headers: Record<string, string>) => vi.fn().mockRejectedValue({
+        response: {
+          status: 429,
+          headers,
+          data: { code: 'RATE_LIMITED', message: 'Too many requests, please slow down and try again later' },
+        },
+        config: { url: '/usage' },
+        code: 'ERR_BAD_REQUEST',
+      })
+
+      apiClient.defaults.adapter = rateLimited({ 'retry-after': '37' })
+      await expect(apiClient.get('/usage')).rejects.toEqual(
+        expect.objectContaining({ status: 429, code: 'RATE_LIMITED', retry_after_seconds: 37 })
+      )
+
+      apiClient.defaults.adapter = rateLimited({})
+      await expect(apiClient.get('/usage')).rejects.toEqual(
+        expect.objectContaining({ status: 429, retry_after_seconds: undefined })
+      )
+
+      apiClient.defaults.adapter = rateLimited({ 'retry-after': 'Wed, 21 Oct 2026 07:28:00 GMT' })
+      await expect(apiClient.get('/usage')).rejects.toEqual(
+        expect.objectContaining({ status: 429, retry_after_seconds: undefined })
+      )
+    })
+
     it.each(['ERR_NETWORK', 'ECONNABORTED', 'ETIMEDOUT', undefined])('网络错误保留错误码 %s', async (code) => {
       const adapter = vi.fn().mockRejectedValue({
         code,

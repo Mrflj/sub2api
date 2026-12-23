@@ -51,6 +51,22 @@ func TestOpenAICompatibleTextTargetAllowsCompositeProviders(t *testing.T) {
 	}
 }
 
+// ollama_cloud 目标不会经 DetectModelPlatform 的模型名前缀产生（无 ollama 前缀，
+// fail closed），只能来自 composite 路由已解析的 context；这里预置解析结果后
+// 断言文本目标白名单放行 ollama_cloud。
+func TestOpenAICompatibleTextTargetAllowsOllamaCloudResolvedRoute(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	for _, path := range []string{"/v1/messages", "/v1/chat/completions", "/v1/responses", "/v1/responses/input_tokens", "/v1/messages/count_tokens"} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("POST", path, nil)
+		c.Request = c.Request.WithContext(service.WithResolvedTargetPlatform(c.Request.Context(), service.PlatformOllamaCloud))
+		apiKey := &service.APIKey{Group: &service.Group{Platform: service.PlatformComposite}}
+
+		require.True(t, openAICompatibleTextTargetAllowed(c, apiKey, "gpt-oss:20b"), "path=%s", path)
+	}
+}
+
 // WS ingress 对 CN 账号既过不了 transport 过滤、HTTP 桥也没有 Responses 转换，
 // 放行只会把明确的策略拒绝换成 "no available account"，因此 WS 白名单保持 openai+grok。
 func TestResponsesWebSocketCompositePlatformGuardKeepsOpenAIAndGrokOnly(t *testing.T) {
@@ -261,6 +277,46 @@ func TestAnthropicReasoningEffortPolicyForConcreteAndCompositeTargets(t *testing
 	require.NoError(t, err)
 	require.False(t, changed)
 	require.Equal(t, body, got)
+}
+
+func TestDisabledReasoningEffortOnlyForOpenAITarget(t *testing.T) {
+	for _, group := range []string{service.PlatformOpenAI, service.PlatformComposite, service.PlatformAnthropic} {
+		for _, target := range []string{service.PlatformOpenAI, service.PlatformAnthropic, service.PlatformGrok} {
+			if group != service.PlatformComposite && target != group {
+				continue
+			}
+			t.Run(group+"/"+target, func(t *testing.T) {
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest("POST", "/v1/responses", nil)
+				if group == service.PlatformComposite {
+					c.Request = c.Request.WithContext(service.WithResolvedTargetPlatform(c.Request.Context(), target))
+				}
+				key := &service.APIKey{Group: &service.Group{Platform: group, ReasoningEffortMappings: []service.ReasoningEffortMapping{
+					{From: "disabled", To: "low"}, {From: "high", To: "medium"},
+				}}}
+				body := []byte(`{"model":"public-alias","reasoning":{"effort":"disabled"}}`)
+				got, changed, err := applyOpenAIReasoningEffortPolicyForRequest(c, key, body)
+				require.NoError(t, err)
+				require.Equal(t, target == service.PlatformOpenAI, changed)
+				if target == service.PlatformOpenAI {
+					require.Equal(t, "low", gjson.GetBytes(got, "reasoning.effort").String())
+				} else {
+					require.Equal(t, body, got)
+				}
+				if target == service.PlatformAnthropic {
+					body = []byte(`{"thinking":{"type":"disabled"},"output_config":{"effort":"disabled"}}`)
+					got, changed, err = applyAnthropicReasoningEffortPolicyForRequest(c, key, body)
+					require.NoError(t, err)
+					require.False(t, changed)
+					require.Equal(t, body, got)
+					got, _, err = applyAnthropicReasoningEffortPolicyForRequest(c, key, []byte(`{"output_config":{"effort":"high"}}`))
+					require.NoError(t, err)
+					require.Equal(t, "medium", gjson.GetBytes(got, "output_config.effort").String())
+				}
+				require.Equal(t, "disabled", key.Group.ReasoningEffortMappings[0].From)
+			})
+		}
+	}
 }
 
 func TestAnthropicCompositePolicyClampsUnsupportedMinimalToLow(t *testing.T) {

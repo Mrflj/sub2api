@@ -4,6 +4,7 @@ setupPiniaBeforeEach(() => setActivePinia(createPinia()))
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import ScheduledTestsPanel from '../ScheduledTestsPanel.vue'
+import PelicanTestFields from '../PelicanTestFields.vue'
 import { adminAPI } from '@/api/admin'
 vi.mock('vue-i18n', async () => ({ ...await vi.importActual<typeof import('vue-i18n')>('vue-i18n'), useI18n: () => ({ t: (key: string) => key }) }))
 vi.mock('@/stores/app', () => ({ useAppStore: () => ({ showError: vi.fn(), showSuccess: vi.fn() }) }))
@@ -49,6 +50,28 @@ describe('shared scheduled test plans for Pelican', () => {
     wrapper.unmount()
     await vi.advanceTimersByTimeAsync(30000)
     expect(adminAPI.scheduledTests.listByAccount).toHaveBeenCalledTimes(1)
+  })
+  it('binds the correct model to each form and saves max and ultra', async () => {
+    const saved = { ...plan, model_id: 'gpt-6.3-astra', pelican_config: { ...config, reasoning_effort: 'max' } }
+    vi.mocked(adminAPI.scheduledTests.listByAccount).mockResolvedValue([saved] as any)
+    vi.mocked(adminAPI.scheduledTests.create).mockResolvedValue(saved as any)
+    vi.mocked(adminAPI.scheduledTests.update).mockResolvedValue(saved as any)
+    const wrapper = mountPanel(); await flushPromises()
+    const vm = wrapper.vm as any
+    vm.showAddForm = true
+    vm.newPlan.model_id = 'astra-public'
+    await wrapper.vm.$nextTick()
+    const create = wrapper.getComponent(PelicanTestFields)
+    expect(create.props()).toMatchObject({ accountId: 42, modelId: 'astra-public' })
+    create.vm.$emit('update:modelValue', { ...config, reasoning_effort: 'ultra' })
+    await vm.handleCreate()
+    expect(adminAPI.scheduledTests.create).toHaveBeenCalledWith(expect.objectContaining({ model_id: 'astra-public', pelican_config: { ...config, reasoning_effort: 'ultra' } }))
+    vm.startEdit(saved); await wrapper.vm.$nextTick()
+    const edit = wrapper.getComponent(PelicanTestFields)
+    expect(edit.props()).toMatchObject({ accountId: 42, modelId: saved.model_id, modelValue: saved.pelican_config })
+    await vm.handleEdit()
+    expect(adminAPI.scheduledTests.update).toHaveBeenCalledWith(4, expect.objectContaining({ model_id: saved.model_id, pelican_config: saved.pelican_config }))
+    wrapper.unmount()
   })
   it('persists candy question kind in new and edited plans', async () => {
     vi.mocked(adminAPI.scheduledTests.create).mockResolvedValue(plan as any)

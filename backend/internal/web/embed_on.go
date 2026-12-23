@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
 
@@ -32,6 +33,11 @@ var frontendFS embed.FS
 // PublicSettingsProvider is an interface to fetch public settings
 type PublicSettingsProvider interface {
 	GetPublicSettingsForInjection(ctx context.Context) (any, error)
+}
+
+type PublicTransitPageSettingsProvider interface {
+	PublicSettingsProvider
+	GetPublicTransitRuntime(ctx context.Context) service.PublicTransitRuntime
 }
 
 // FrontendServer serves the embedded frontend with settings injection
@@ -94,6 +100,20 @@ func (s *FrontendServer) Middleware() gin.HandlerFunc {
 			return
 		}
 
+		if strings.TrimRight(path, "/") == service.PublicTransitPagePath {
+			c.Header("Cache-Control", "no-store")
+			if !s.publicTransitPageEnabled(c.Request.Context()) {
+				c.AbortWithStatus(http.StatusNotFound)
+				return
+			}
+			// Do not expose the general SPA config or use its shared HTML cache.
+			config := []byte(`{"public_transit_enabled":true,"public_transit_page_enabled":true}`)
+			page := replaceNoncePlaceholder(s.injectSettings(config), middleware.GetNonceFromContext(c))
+			c.Data(http.StatusOK, "text/html; charset=utf-8", page)
+			c.Abort()
+			return
+		}
+
 		cleanPath := strings.TrimPrefix(path, "/")
 		if cleanPath == "" {
 			cleanPath = "index.html"
@@ -115,6 +135,17 @@ func (s *FrontendServer) Middleware() gin.HandlerFunc {
 		s.fileServer.ServeHTTP(c.Writer, c.Request)
 		c.Abort()
 	}
+}
+
+func (s *FrontendServer) publicTransitPageEnabled(ctx context.Context) bool {
+	if s == nil || s.settings == nil {
+		return false
+	}
+	provider, ok := s.settings.(PublicTransitPageSettingsProvider)
+	if !ok {
+		return false
+	}
+	return provider.GetPublicTransitRuntime(ctx).PageEnabled
 }
 
 func (s *FrontendServer) fileExists(path string) bool {
@@ -147,7 +178,11 @@ func (s *FrontendServer) serveIndexHTML(c *gin.Context) {
 	nonce := middleware.GetNonceFromContext(c)
 
 	// Check cache first
+	_, tenantRequest := service.SubsiteTenantFromContext(c.Request.Context())
 	cached := s.cache.Get()
+	if tenantRequest {
+		cached = nil
+	}
 	if cached != nil {
 		// A matching ETag is only enough for 304 when the response has no
 		// per-request nonce. Otherwise the browser would reuse HTML carrying a
@@ -194,12 +229,16 @@ func (s *FrontendServer) serveIndexHTML(c *gin.Context) {
 	}
 
 	rendered := s.injectSettings(settingsJSON)
-	s.cache.Set(rendered, settingsJSON)
+	if !tenantRequest {
+		s.cache.Set(rendered, settingsJSON)
+	}
 
 	// Replace nonce placeholder with actual nonce before serving
 	content := replaceNoncePlaceholder(rendered, nonce)
 
-	cached = s.cache.Get()
+	if !tenantRequest {
+		cached = s.cache.Get()
+	}
 	if cached != nil {
 		c.Header("ETag", cached.ETag)
 	}
@@ -317,6 +356,10 @@ func ServeEmbeddedFrontend() gin.HandlerFunc {
 
 	return func(c *gin.Context) {
 		path := c.Request.URL.Path
+		if strings.TrimRight(path, "/") == service.PublicTransitPagePath {
+			c.AbortWithStatus(http.StatusNotFound)
+			return
+		}
 
 		if shouldBypassEmbeddedFrontend(path) {
 			c.Next()
@@ -362,9 +405,12 @@ func tryServeOverrideFile(c *gin.Context, overrideDir, cleanPath string) bool {
 func shouldBypassEmbeddedFrontend(path string) bool {
 	trimmed := strings.TrimSpace(path)
 	return strings.HasPrefix(trimmed, "/api/") ||
+		trimmed == "/.well-known/oauth-protected-resource" ||
+		trimmed == "/.well-known/oauth-protected-resource/api/v1/mcp" ||
+		trimmed == "/.well-known/oauth-authorization-server" ||
+		trimmed == service.PublicTransitWellKnownPath ||
 		strings.HasPrefix(trimmed, "/v1/") ||
 		strings.HasPrefix(trimmed, "/v1beta/") ||
-		strings.HasPrefix(trimmed, "/v3/") ||
 		strings.HasPrefix(trimmed, "/backend-api/") ||
 		strings.HasPrefix(trimmed, "/antigravity/") ||
 		strings.HasPrefix(trimmed, "/setup/") ||

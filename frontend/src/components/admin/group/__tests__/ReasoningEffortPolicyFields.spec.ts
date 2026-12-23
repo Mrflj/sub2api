@@ -13,9 +13,9 @@ vi.mock("vue-i18n", async () => {
 });
 
 describe("ReasoningEffortPolicyFields", () => {
-  it("offers none only in the mapping source selector", () => {
+  it.each(["none", "disabled"])("offers %s only in the mapping source selector", (source) => {
     const mapping = createReasoningEffortMappingRow({
-      from: "none",
+      from: source,
       to: "low",
     });
     const wrapper = mount(ReasoningEffortPolicyFields, {
@@ -45,20 +45,20 @@ describe("ReasoningEffortPolicyFields", () => {
         .map((option) => option.attributes("data-value"));
 
     expect(optionValues("edit-group-reasoning-max-effort")).not.toContain(
-      "none",
+      source,
     );
     expect(optionValues("edit-group-reasoning-max-effort")).not.toContain(
       "deny",
     );
     expect(
       optionValues(`edit-group-reasoning-${mapping.pairs[0].id}-from`),
-    ).toContain("none");
+    ).toContain(source);
     expect(
       optionValues(`edit-group-reasoning-${mapping.pairs[0].id}-from`),
     ).not.toContain("deny");
     expect(
       optionValues(`edit-group-reasoning-${mapping.pairs[0].id}-to`),
-    ).not.toContain("none");
+    ).not.toContain(source);
     expect(
       optionValues(`edit-group-reasoning-${mapping.pairs[0].id}-to`),
     ).toContain("deny");

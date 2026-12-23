@@ -183,6 +183,12 @@ func TestOpenAIAgentPreservedHistoryHTTP429Stops(t *testing.T) {
 				}
 			}
 			h.Responses(c)
+			if stop == "quota" {
+				// The upstream now permits a full-history request rejected before
+				// execution to use the ordinary account failover budget.
+				require.Equal(t, []int64{1, 2}, upstream.ids, rec.Body.String())
+				return
+			}
 			require.Len(t, upstream.ids, 1, rec.Body.String())
 			require.EqualValues(t, 1, upstream.ids[0])
 		})

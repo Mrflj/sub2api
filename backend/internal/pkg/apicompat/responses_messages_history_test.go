@@ -62,6 +62,28 @@ func TestResponsesHistoryExactStatelessReplay(t *testing.T) {
 	require.Equal(t, "gAAAA_fixture", converted.Content[0].Signature)
 }
 
+func TestResponsesHistoryExactReplaySurvivesForeignThinkingDrop(t *testing.T) {
+	original := historyFixture(t)
+	converted := ResponsesToAnthropic(original, "claude-alias")
+	require.True(t, AttachResponsesHistory(converted, original, historyTestScope))
+	content, err := json.Marshal(converted.Content)
+	require.NoError(t, err)
+	request := &AnthropicRequest{
+		Model: "gpt-6.1-sol",
+		Messages: []AnthropicMessage{
+			{Role: "user", Content: json.RawMessage(`"continue"`)},
+			{Role: "assistant", Content: content},
+		},
+	}
+	replay, err := AnthropicToResponsesWithOptions(request, AnthropicToResponsesOptions{
+		ResponsesHistoryScope:         historyTestScope,
+		DropForeignThinkingSignatures: true,
+	})
+	require.NoError(t, err)
+	require.Contains(t, string(replay.Input), "gAAAA_fixture")
+	require.Contains(t, string(replay.Input), "function_call")
+}
+
 func TestResponsesHistoryDoesNotAlterLegacyOrForeignProviderHistory(t *testing.T) {
 	original := historyFixture(t)
 	legacy := ResponsesToAnthropic(original, "claude-alias")

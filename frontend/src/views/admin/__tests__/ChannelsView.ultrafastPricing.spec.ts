@@ -1,3 +1,5 @@
+vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ user: { id: 41 } }) }))
+vi.mock('@/components/common/NewFeatureBadge.vue', () => ({ default: { props: ['noticeId'], template: '<span :data-notice-id="noticeId" />' } }))
 import { defineComponent } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -20,7 +22,6 @@ vi.mock('@/api/admin/channels', () => ({
   default: { getModelDefaultPricing: vi.fn().mockResolvedValue({ found: false }) }
 }))
 vi.mock('@/stores/app', () => ({ useAppStore: () => ({ showSuccess: vi.fn(), showError }) }))
-vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ user: null }) }))
 vi.mock('vue-router', async () => ({
   ...await vi.importActual<typeof import('vue-router')>('vue-router'),
   useRoute: () => ({ query: {} })
